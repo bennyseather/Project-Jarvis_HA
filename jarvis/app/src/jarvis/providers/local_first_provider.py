@@ -492,6 +492,14 @@ class LocalFirstReasoningProvider:
                 if observations[0].get('reread_appointment_locations') and not calendar_role_instruction:
                     from jarvis.assistant_primary_writing import APPOINTMENT_REPLY_GUIDANCE
                     calendar_role_instruction=APPOINTMENT_REPLY_GUIDANCE
+                if observations[0].get('calendar_reads'):
+                    reference['calendar_reply_focus'] = (
+                        'Decide which details answer the literal request. For a simple schedule overview, '
+                        'give only the relevant appointments for the requested people and day, with each '
+                        'calendar title copied exactly as a quoted name and its verified local time or all-day status. '
+                        'Write the surrounding prose in the selected language. Preserve any limits of the read. '
+                        'For questions about location, preparation, changes or other details, use the relevant '
+                        'source fields and their qualifications. A location in a record is not itself a request for a location.')
                 frames.append({'role':'user','content':json.dumps(reference,ensure_ascii=False,separators=(',',':'))})
         if frames[0].get('role')!='system':raise ValueError('Structured system frame is required')
         if incomplete_household_goal:
@@ -607,6 +615,57 @@ class LocalFirstReasoningProvider:
                     frames.append({key: value for key, value in message.items() if key != 'thinking'})
             frames.append({'role': 'user', 'content': 'Current reference data: ' +
                            json.dumps(recovery, ensure_ascii=False, default=str)})
+        if (self.policy.assistant_profile == 'qwen9b_primary_v10' and 'reply_with_sources' in names
+                and len(messages) == 4 and messages[1].get('role') == 'user'
+                and messages[1]['content'] == current_user_request
+                and messages[3].get('tool_name') == 'calendar_lookup'):
+            calls = messages[2].get('tool_calls') or []
+            if (len(calls) == 1 and calls[0]['function']['name'] == 'calendar_lookup'
+                    and isinstance(calls[0]['function'].get('arguments'), dict)
+                    and calls[0]['function']['arguments'].get('view') == 'titles_and_times'):
+                packet = json.loads(messages[3]['content'])
+                info = packet.get('data') or {}
+                scope = info.get('query_scope') or {}
+                rows = info.get('events') or []
+                coverage = packet.get('coverage') or {}
+                if (packet.get('status') == 'ok' and not packet.get('error') and not info.get('cursor')
+                        and not any(coverage.get(k) for k in ('truncated','failures','refresh_limited'))
+                        and scope.get('last_included_date') == str(scope.get('start',''))[:10]
+                        and rows and info.get('calendar_original_fields') and packet.get('evidence_handle')
+                        and not packet.get('pending_required_inputs')
+                        and all(isinstance(row,dict) and row.get('event_handle') and row.get('title') for row in rows)):
+                    fields = ('event_handle','title','start','end','all_day','timezone','members','source_id')
+                    from datetime import datetime
+                    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+                    appointments = []
+                    for row in rows:
+                        entry = {key: row[key] for key in fields if key in row}
+                        if not row.get('all_day'):
+                            try:
+                                start = datetime.fromisoformat(row['start'])
+                                if start.tzinfo is None:
+                                    return frames, schema, names
+                                zone = ZoneInfo(row.get('timezone') or scope.get('timezone') or 'Europe/Oslo')
+                                entry['local_start_clock'] = start.astimezone(zone).strftime('%H:%M')
+                            except (KeyError, TypeError, ValueError, ZoneInfoNotFoundError):
+                                return frames, schema, names
+                        appointments.append(entry)
+                    agenda = {'request':current_user_request,'selected_read':calls[0]['function']['arguments'],
+                              'outcome_ids':calls[0].get('outcome_ids',[]),'evidence_handle':packet['evidence_handle'],
+                              'query_scope':scope,'coverage':coverage,
+                              'appointments':appointments,
+                              'full_record_access':info['calendar_original_fields']}
+                    # Compact only the calendar observation. Keep all trusted instructions,
+                    # checked school-day boundaries, outcome ownership and presentation constraints.
+                    if (len(frames) >= 4 and frames[3].get('role') == 'user'
+                            and frames[3].get('content', '').startswith('TOOL OBSERVATION')):
+                        frames[3] = {'role':'user','content':'TOOL OBSERVATION (calendar reference data): ' +
+                                     json.dumps(agenda,ensure_ascii=False,default=str)}
+                        frames[0]['content'] += (
+                            '\nFor your selected titles-and-times overview, give each matching appointment '
+                            'on its own line with its exact title and its local_start_clock verbatim in HH:MM. '
+                            'Select only the requested people and day. Preserve coverage and school-day boundaries. '
+                            'Choose the next tool yourself. Full record access remains available.')
         return frames,schema,names
 
     def structured_request_bytes(self, **kwargs):
@@ -658,7 +717,14 @@ class LocalFirstReasoningProvider:
                     if key=='maxLength' and isinstance(item,int) and item>=2000:return True
                     return (self.assistant_outcome_ledger and key=='pattern' and isinstance(item,str)
                         and re.fullmatch(re.escape(word_prefix)+r'[0-9]+'+re.escape('}$'),item))
-                return {k:grammar_schema(v) for k,v in value.items() if not unsupported(k,v)}
+                projected = {k:grammar_schema(v) for k,v in value.items() if not unsupported(k,v)}
+                # Ask this model to choose a view when generating a fresh lookup.
+                # The public tool continues to accept previously valid lookup arguments.
+                if (self.policy.assistant_profile == 'qwen9b_primary_v10'
+                        and set(value.get('properties', {})) == {'query_reference', 'view'}
+                        and value['properties']['view'].get('enum') == ['titles_and_times', 'full_details']):
+                    projected['required'] = list(dict.fromkeys([*value.get('required', []), 'view']))
+                return projected
             if isinstance(value,list):return [grammar_schema(v) for v in value]
             return value
         started=time.monotonic()

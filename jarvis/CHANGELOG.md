@@ -1,3 +1,7 @@
+## 0.45.153
+
+- Answer single-day calendar overviews faster by checking each appointment title and start time before requesting another draft.
+
 ## 0.45.152
 
 - Add the opt-in local Qwen 9B assistant for one subject per conversation and related follow-ups.

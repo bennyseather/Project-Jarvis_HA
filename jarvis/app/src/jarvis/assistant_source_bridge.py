@@ -553,9 +553,50 @@ async def review_native_calculation(coordinator, original_review, arguments, sta
         return result
 
 
+def agenda_lists_selected_events(answer, packet):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+    import re
+    data = packet['data']
+    scope = data['query_scope']
+    members = set(scope.get('member_ids') or [])
+    body = answer.casefold()
+    entries = []
+    for row in data['events']:
+        if members and not members.intersection(row.get('members') or []):
+            continue
+        if row.get('all_day') or not row.get('title'):
+            return False
+        try:
+            instant = datetime.fromisoformat(row['start'])
+            if instant.tzinfo is None:
+                return False
+            local = instant.astimezone(ZoneInfo(row.get('timezone') or scope.get('timezone') or 'Europe/Oslo'))
+        except (TypeError, ValueError, KeyError, ZoneInfoNotFoundError):
+            return False
+        title = row['title'].casefold()
+        if local.date().isoformat() != scope['last_included_date'] or body.count(title) != 1:
+            return False
+        entries.append((body.index(title), len(title), local.strftime('%H:%M')))
+    entries.sort()
+    # Allow the clock either before or after its title, using the same ordering throughout.
+    def contains_clock(segment, clock):
+        return re.search(r'(?<![0-9:])' + re.escape(clock) + r'(?![0-9:])', segment) is not None
+    after = all(contains_clock(body[pos+length:entries[i+1][0] if i+1<len(entries) else len(body)], clock)
+                for i,(pos,length,clock) in enumerate(entries))
+    before = all(contains_clock(body[sum(entries[i-1][:2]) if i else 0:pos], clock)
+                 for i,(pos,length,clock) in enumerate(entries))
+    return bool(entries) and (before or after)
+
+
 async def compose_review(coordinator, original_review, arguments, state, *, callback=None):
     await author_missing_calculation_question(coordinator, arguments, state)
-    await author_dated_reply(coordinator, arguments, state)
+    # For a complete agenda selected by Qwen, review its own answer first.
+    # All original source checks and recovery on rejection still run below.
+    handle = state.turn.get('agenda_evidence_handle')
+    dated = selected_dated_reply(coordinator, arguments, state) if handle else None
+    if not dated or dated[0] != handle or not agenda_lists_selected_events(arguments.get('answer', ''), dated[1]):
+        await author_dated_reply(coordinator, arguments, state)
     selected = selected_calendar_input(coordinator, arguments, state)
     if selected is None:
         return await review_native_calculation(coordinator, original_review, arguments, state)

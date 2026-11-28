@@ -18,6 +18,28 @@ class TransportTests(unittest.TestCase):
             'evidence_handles':[],'receipt_handles':[],'focus_event_handles':[],'focus_member_ids':[]}
         self.p._post=Mock(return_value={'done':True,'model':'qwen3.5:4b','message':{'content':json.dumps(self.answer)}})
 
+    def test_compact_agenda_preserves_source_bound_school_context_and_writing(self):
+        provider = LocalFirstReasoningProvider(LocalReasoningPolicy(model='qwen3.5:9b-q4_K_M',
+            assistant_profile='qwen9b_primary_v10', context_tokens=16384, fallback_to_openai=False), logging.getLogger('fixture'))
+        request = 'What does Mia have after school?'
+        original = ('Trusted caller context\nFRESH SOURCE DATA '
+                    '{"current_checked_days":[{"school_time_boundaries":["no_recorded_usual_finish"]}]}'
+                    '\nEND REFERENCE DATA. Keep the recorded school boundary.\nWRITING: use the selected language.')
+        packet = {'status':'ok', 'evidence_handle':'proof', 'data':{'query_scope':{
+            'start':'2026-11-09', 'last_included_date':'2026-11-09'}, 'calendar_original_fields':'page',
+            'events':[{'event_handle':'event','title':'Choir','start':'2026-11-09T09:15:00+01:00'}]}}
+        messages = [{'role':'system','content':original},{'role':'user','content':request},
+            {'role':'assistant','tool_calls':[{'function':{'name':'calendar_lookup',
+             'arguments':{'view':'titles_and_times','query_reference':'query'}}}]},
+            {'role':'tool','tool_name':'calendar_lookup','content':json.dumps(packet)}]
+        tools = [{'type':'function','function':{'name':'reply_with_sources','parameters':{
+            'type':'object','properties':{},'required':[],'additionalProperties':False}}}]
+        frames, _, _ = provider._structured_envelope(messages=messages, tools=tools, outcome_ids=[],
+                                                      current_user_request=request)
+        self.assertIn(original, frames[0]['content'])
+        self.assertIn('local_start_clock', frames[3]['content'])
+        self.assertIn('calendar_lookup', frames[2]['content'])
+
     def test_primary_selected_shortening_limits_are_visible_and_budgeted_without_changing_old_profiles(self):
         from copy import deepcopy
         limits={'primary_selected_presentation':'shorten','maximum_words':21,'aim_for_words':14,'previous_reply_words':29}

@@ -838,8 +838,8 @@ class AssistantTools:
                 refs=available(state)
                 if not refs:raise ToolError('calendar_query_not_declared',LOOKUP_UNAVAILABLE,status='conflict')
                 definition['function']['description']='Execute ONE of YOUR declared calendar selectors by its opaque query_reference. This is the actual fresh read; the declaration was not evidence. Returned continuation references retain scope and outcome ownership.'
-                definition['function']['parameters']={'type':'object','properties':{'query_reference':{
-                    'type':'string','enum':refs,'maxLength':512}},'required':['query_reference'],'additionalProperties':False}
+                from jarvis.assistant_queries import lookup_parameters
+                definition['function']['parameters']=lookup_parameters(refs)
                 definition['primary_query_bindings']={ref:lookup_bindings(state,ref) for ref in refs}
         from jarvis.assistant_queries import REVISION_TOOL,revision_selector
         if name==REVISION_TOOL:

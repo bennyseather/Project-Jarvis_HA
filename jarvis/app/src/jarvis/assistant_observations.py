@@ -155,6 +155,15 @@ def render_tool_observation(name,arguments,value,state,messages):
     from jarvis.assistant_required_inputs import pending_reads
     view['pending_required_inputs']=pending_reads(state)
     if name=='calendar_lookup':
+        data = value.get('data') or {}
+        scope = data.get('query_scope') or {}
+        coverage = value.get('coverage') or {}
+        handle = value.get('evidence_handle')
+        if (arguments.get('view') == 'titles_and_times' and handle and value.get('status') == 'ok'
+                and not value.get('error') and data.get('events') and not data.get('cursor')
+                and not any(coverage.get(key) for key in ('truncated', 'failures', 'refresh_limited'))
+                and scope.get('start') and scope.get('last_included_date') == scope['start'][:10]):
+            state.turn['agenda_evidence_handle'] = handle
         from jarvis.assistant_governed_operations import calendar_edit_targets
         targets=calendar_edit_targets(state)
         if targets:view['calendar_edit_targets']=targets

@@ -344,6 +344,14 @@ def calendar_page_bindings(state, pages):
     return bindings
 
 
+def lookup_parameters(refs):
+    return {'type':'object','properties':{
+        'query_reference':{'type':'string','enum':refs,'maxLength':512},
+        'view':{'type':'string','enum':['titles_and_times','full_details'],
+                'description':'For a schedule overview (what is planned, what is on, or when), choose titles_and_times. Choose full_details when the question asks for information beyond appointment names and start times, such as location or preparation.'}},
+        'required':['query_reference'],'additionalProperties':False}
+
+
 def prepare(name,arguments,state,invocation):
     """Return a literal selected read and provenance for host dispatch."""
     if not current_turn(state):raise ToolError('query_expired','The primary query turn expired. No source was read.',status='conflict')
@@ -352,8 +360,7 @@ def prepare(name,arguments,state,invocation):
     if name=='calendar_lookup':
         refs=available(state)
         if not refs:raise ToolError('calendar_query_not_declared',LOOKUP_UNAVAILABLE,status='conflict')
-        validate(arguments,{'type':'object','properties':{'query_reference':{'type':'string','enum':refs}},
-            'required':['query_reference'],'additionalProperties':False})
+        validate(arguments,lookup_parameters(refs))
         ref=arguments['query_reference'];row=state.turn['primary_queries'][ref]
         if not current_row(state,row):
             raise ToolError('query_expired','The query belongs to an earlier turn or generation. No source was read.',status='conflict')
