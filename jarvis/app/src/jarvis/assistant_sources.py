@@ -1,0 +1,1447 @@
+"""Attributed information tools. Qwen owns language; these adapters own sources."""
+from __future__ import annotations
+
+import asyncio
+from collections import OrderedDict
+from copy import deepcopy
+from dataclasses import asdict, is_dataclass
+from datetime import datetime, timedelta
+import json
+import math
+import re
+import time
+from zoneinfo import ZoneInfo
+
+from jarvis.assistant_date_claims import WEEKDAY_PERIODS, weekday_occurrence_start
+from jarvis.assistant_protocol import ToolError, digest, result, redact_data
+from jarvis.calendar_context import current_calendar_access
+from jarvis.household_speaker import age_fields, shared_knowledge_enabled
+
+ZONE = ZoneInfo('Europe/Oslo')
+CALENDARS = {'family':'calendar.familiekalender', 'work':'calendar.work_reach', 'travel':'calendar.jarvis_travels'}
+
+
+def plain(value):
+    if is_dataclass(value):
+        value = asdict(value)
+    return json.loads(json.dumps(value, ensure_ascii=False, default=lambda x: getattr(x, 'value', str(x))))
+
+
+class SourceTools:
+    def __init__(self, owner, inference=None):
+        self.owner, self.container, self.profile = owner, owner.container, owner.profile
+        self.inference = inference
+        self.note_cache = OrderedDict()
+
+    def request_time(self,state):
+        value=state.turn.get('requested_at')
+        return (datetime.fromisoformat(value) if value else self.owner.now()).astimezone(ZONE)
+
+    async def explain_notes(self, rows, *, allow_inference=True):
+        """Attach a checked source translation; keep the exact originals.
+
+        This is source preparation, independent of the user's intent/language.
+        It never supplies an appointment, permission or new practical advice.
+        The bounded cache is private RAM and keyed by model and full source.
+        """
+        if getattr(self.owner.provider,'assistant_primary_note_translation',False):
+            self.require_household()
+            return  # Original notes remain intact for the primary and its self-check.
+        from jarvis.organiser_english import NORWEGIAN
+        method=getattr(getattr(self.owner,'provider',None),'organiser_summary',None)
+        if not self.inference or not callable(method):allow_inference=False
+        deadline=time.monotonic()+18
+        for row in rows:
+            self.require_household()
+            if row['source_id'] not in self.allowed:
+                raise ToolError('calendar_forbidden','Calendar access changed',status='forbidden')
+            row.pop('organiser_translation',None)
+            source=redact_data(row.get('notes',''))
+            if not source or not NORWEGIAN.search(source):continue
+            key=digest([getattr(getattr(self.owner.provider,'policy',None),'model',''),source])
+            cached=self.note_cache.pop(key,None)
+            if not cached or time.monotonic()-cached[0]>(600 if cached[1]['status']=='checked' else 30):
+                if not allow_inference:continue
+                try:
+                    remaining=deadline-time.monotonic()
+                    if len(source)>3000 or remaining<1:raise ValueError('notes_bound')
+                    text=await self.inference(method,source=source,timeout_seconds=remaining)
+                    cached=(time.monotonic(),{'status':'checked','language':'en','text':text,
+                        'basis':'Same-model translation and bilingual check of these original notes; not independent verification.'})
+                except asyncio.CancelledError:raise
+                except Exception:
+                    cached=(time.monotonic(),{'status':'unavailable','language':'en',
+                        'basis':'Checked translation unavailable; original organiser notes remain authoritative.'})
+            self.require_household()
+            if row['source_id'] not in self.allowed:
+                raise ToolError('calendar_forbidden','Calendar access changed',status='forbidden')
+            self.note_cache[key]=cached
+            while len(self.note_cache)>32:self.note_cache.popitem(last=False)
+            row['organiser_translation']=deepcopy(cached[1])
+
+    def require_household(self):
+        access = current_calendar_access.get()
+        if not access.actor or not access.read or not shared_knowledge_enabled(self.profile._data):
+            raise ToolError('household_read_forbidden', 'This session does not have household read access', status='forbidden')
+
+    @property
+    def allowed(self):
+        return frozenset(getattr(self.container, 'proactive_allowed_entities', ()))
+
+    def people(self, members):
+        valid = {p['id'] for p in self.profile._data['members']}
+        if not isinstance(members, list) or not set(members) <= valid:
+            raise ToolError('unknown_member', 'Choose member IDs returned by the household directory')
+        return set(members) or valid
+
+    def source(self, name, revision, **kw):
+        return {'source_id':name, 'revision':str(revision), 'observed_at':self.owner.now().isoformat(), **kw}
+
+    @staticmethod
+    def calendar_information(entity):
+        name=next((k for k,v in CALENDARS.items() if v==entity),None)
+        return {'source_kind':'Work Reach mirror' if name=='work' else 'connected calendar',
+            'ownership':'shared household' if name=='family' else 'Benny owner calendar' if name in ('work','travel') else 'not inferred',
+            'upstream_completeness':'Not established by an HA event read. Read existing refresh telemetry with calendar_health; this does not provide corporate-mailbox access.'}
+
+    def sources_list(self, a, state):
+        self.require_household()
+        rows = []
+        entities = sorted(e for e in self.allowed if e.startswith('calendar.'))
+        for entity in entities:
+            name = next((k for k,v in CALENDARS.items() if v == entity), 'calendar')
+            rows.append({'source_handle':state.handle('source', {'entity':entity, 'name':name}),
+                         'source_id':entity, 'kind':'calendar', 'status':'authorised_connectivity_checked_on_read',
+                         **self.calendar_information(entity),
+                         'owner_member_ids':['benny'] if name in ('work','travel') else [],
+                         'shared_with_member_ids':[p['id'] for p in self.profile._data['members']] if name=='family' else [],
+                         'scope': 'shared household' if name=='family' else 'Benny owner calendar' if name in ('work','travel') else 'connected calendar, ownership not inferred'})
+        documentation={'status':'unavailable','search_tool':'docs_search','read_tool':'docs_read',
+            'meaning':'Documentation is a separate admitted source, not the household profile or calendar.'}
+        catalogue=getattr(self,'documentation',None)
+        if catalogue is not None:
+            try:
+                catalogue.load()
+                documentation.update(status='available',document_count=len(catalogue.documents))
+            except (ToolError,ValueError,OSError):
+                documentation['meaning']='The admitted documentation catalogue could not be read. This does not mean the requested document does not exist.'
+        home={}
+        for entity in sorted(self.allowed):
+            domain=entity.split('.')[0]
+            if domain=='calendar':continue
+            home.setdefault(domain,[]).append(entity)
+        # The same bounded name directory is supplied for every turn. It is
+        # policy metadata, not a state read or a choice based on user wording.
+        names=[]
+        for offset in range(4):
+            for domain,entities in sorted(home.items()):
+                if offset<len(entities) and len(names)<96:
+                    names.append({'entity_id':entities[offset],'domain':domain})
+        return result({'sources':rows, 'documentation':documentation,
+                       'home_entity_directory':{'entries':names,'total':sum(map(len,home.values())),
+                           'omitted':sum(map(len,home.values()))-len(names),
+                           'meaning':'Permitted entity names/IDs only. These can name household devices, not people. Discover full names with home_discover, then read state with home_read; no current state has been observed here.'},
+                       'other_sources':['shared household profile','retained memory','confirmed activity catalogue','dated preparation reports','permitted HA state','documentation','public research','football'],
+                       'missing_coverage':'Unconnected personal calendars and excluded tenant spaces are not covered.'})
+
+    async def calendar_health(self,a,state):
+        self.require_household()
+        from jarvis.calendar_freshness import collect,SOURCES
+        requested=a.get('source_handles',[])
+        entities=set()
+        for handle in requested:
+            entity=handle if handle in CALENDARS.values() else state.get(handle,'source')['entity']
+            if entity not in self.allowed or entity not in CALENDARS.values():
+                raise ToolError('calendar_forbidden','Choose an authorised calendar with existing refresh telemetry.',status='forbidden')
+            entities.add(entity)
+        if not requested:entities={e for e in CALENDARS.values() if e in self.allowed}
+        names=[name for name,row in SOURCES.items() if row[0] in entities]
+        records=await collect(self.container.home_assistant,names,self.owner.now(),include_metadata=True) if names else {}
+        # Access can be revoked while the bounded read is in flight.
+        self.require_household()
+        if not entities<=self.allowed:
+            raise ToolError('calendar_forbidden','Calendar access changed during the health read.',status='forbidden')
+        rows=[]
+        for name in names:
+            record=records.get(name,{'entity_id':SOURCES[name][0],'name':SOURCES[name][2],
+                'status':'unknown','last_success':None,'last_attempt':None,'last_failure':None,
+                'basis':'Refresh telemetry is not available from this client.'})
+            record=deepcopy(record);combined=record.pop('status')
+            refresh=record.pop('receipt_status',combined if combined in ('fresh','stale','failed','refreshing','incomplete') else 'unknown')
+            source_state=record.pop('source_state','unknown')
+            monitored=record.pop('monitoring_enabled',None)
+            rows.append({**record,'refresh_status':refresh,
+                'source_availability':'available' if source_state in ('on','off') else 'unavailable' if source_state=='unavailable' else 'unknown',
+                'refresh_monitoring':'configured' if monitored is True else 'not_configured' if monitored is False else 'unknown',
+                'meaning':'Refresh status describes the last Jarvis-requested source refresh; availability describes the current HA calendar response. A failed refresh does not show that an appointment was deleted or never added.',
+                'ownership':'shared household' if name=='family' else 'Benny owner calendar',
+                'source_kind':'Work Reach mirror' if name=='work' else 'connected calendar'})
+        return result({'calendars':rows,'observed_at':self.owner.now().isoformat()},
+            status='ok' if rows else 'ok_empty',
+            sources=[self.source('calendar_refresh_telemetry',digest(rows))],coverage={
+                'scope':'Existing Jarvis-requested refresh receipts and source connectivity only.',
+                'limitations':'A fresh receipt does not prove upstream publication or a complete calendar. '
+                    'Unknown telemetry is not a calendar outage. No corporate mailbox was read and no refresh was requested.'})
+
+    async def included_calendar_health(self,entities,state):
+        """Package bounded provenance for only the primary-selected calendars."""
+        if not getattr(self.owner.provider,'assistant_compact_context',False):return None
+        known=sorted(set(entities)&set(CALENDARS.values()))
+        if not known:return None
+        health=await self.calendar_health({'source_handles':known},state)
+        state.last_trace.append({'tool':'calendar_health','status':health['status'],
+            'included_with_selected_calendar_read':True})
+        state.turn.setdefault('read_observations',[]).append({'tool':'calendar_health','status':health['status'],
+            'data':deepcopy(health['data']),'coverage':deepcopy(health['coverage']),
+            'basis':'Actual telemetry read included with the primary-selected calendar read'})
+        return health
+
+    def observed_read(self,name,value,state):
+        """Credit an actual nested source read, not an inferred tool alias."""
+        if getattr(self.owner.provider,'assistant_compact_context',False):
+            state.turn.setdefault('read_observations',[]).append({'tool':name,
+                'status':value['status'],'data':deepcopy(value.get('data')),
+                'coverage':deepcopy(value.get('coverage')),'error':deepcopy(value.get('error')),
+                'basis':'Actual source read, including when called inside a combined tool'})
+        return value
+
+    def household_read(self, a, state):
+        self.require_household()
+        selected = self.people(a.get('member_ids', []))
+        today=self.owner.now().astimezone(ZONE).date()
+        as_of=today
+        if a.get('as_of_date'):
+            from datetime import date
+            try:
+                as_of=date.fromisoformat(a['as_of_date'])
+                if abs((as_of-today).days)>730:raise ValueError()
+            except (TypeError,ValueError):raise ToolError('invalid_age_date','Choose a valid age date within two years of today')
+        context = self.profile.context()
+        context['confirmed_routine_overrides']=[deepcopy(r) for r in self.profile._data.get('routine_overrides',[])
+            if r['person'] in selected and (r['kind']!='no_school' or r['on']>=today.isoformat() or a.get('as_of_date')==r['on'])]
+        names = {p['preferred_name'] for p in self.profile._data['members'] if p['id'] in selected}
+        context['household_profiles'] = [p for p in context.get('household_profiles',[]) if p['id'] in selected]
+        for p in context['household_profiles']:
+            raw = next(r for r in self.profile._data['members'] if r['id']==p['id'])
+            calculated=age_fields(raw.get('birth_date',{}),today=as_of)
+            p.update(calculated)
+            if raw['preferred_name'] in context.get('approved_personal_details',{}):
+                context['approved_personal_details'][raw['preferred_name']].update(calculated)
+        context['approved_personal_details'] = {k:v for k,v in context.get('approved_personal_details',{}).items() if k in names}
+        context['confirmed_activity_profiles'] = [p for p in context.get('confirmed_activity_profiles',[]) if p['person'] in selected]
+        # The profile's local day affects birthday/age facts; wall-clock ticks
+        # are observation metadata, not a new version of those same facts.
+        context['household_local_date'] = today.isoformat()
+        context['age_as_of']=as_of.isoformat()
+        # Exact topic selection is a projection, never another intent parser.
+        topics = set(a.get('topics', []))
+        keys = {'household_profiles','approved_personal_details','shared_facts','knowledge_policy','household_local_date','age_as_of'}
+        if topics & {'all','routine','routines','school','work'}:
+            keys.update(k for k in context if 'routine' in k or 'household' in k)
+        if topics & {'all','rooms','relationships','directory'}:
+            keys.add('directory')
+        if topics & {'all','activities'}:
+            keys.add('confirmed_activity_profiles')
+        if topics & {'all','notes','preferences'}:
+            keys.add('shared_household_notes')
+        data = {k:v for k,v in context.items() if k in keys}
+        # One person-focused read spans the existing authorised knowledge
+        # sources; a preference need not live in the static profile file.
+        details = self.owner.store.relevant(' '.join(a.get('topics',[])),sorted(selected),maximum=8)
+        if details:
+            data['retained_details'] = [{k:v for k,v in r.items() if k!='id'} |
+                {'memory_handle':state.handle('memory',{'id':r['id'],'revision':digest(r)})} for r in details]
+        manager = getattr(self.container,'personality_manager',None)
+        if manager and topics & {'all','personality','style'}:
+            data['personality'] = manager.profile().context()
+        if getattr(self.owner.provider,'assistant_agent_api',False):
+            data['profile_read_scope']={
+                'requested_sections':sorted(topics),'returned_sections':sorted(data),
+                'not_returned_sections':sorted(set(context)-set(data)),
+                'meaning':'Only the requested usual/profile sections were read. An unreturned section is not an empty search. No dated calendar appointments were read here.'}
+        return result(data, sources=[self.source('household_profile', self.profile._data['revision']),
+                                     self.source('household_memory',self.owner.store.revision)])
+
+    def memory_search(self, a, state):
+        self.require_household()
+        members = self.people(a.get('member_ids', []))
+        query = a['query']
+        memories = self.owner.store.relevant(query, sorted(members), maximum=5000,include_historical=True)
+        if not a.get('include_historical',False):
+            memories=[m for m in memories if m.get('status') not in ('superseded','retracted')]
+        if query=='*' and not a.get('member_ids'):
+            known_ids={r['id'] for r in memories}
+            memories.extend(m for m in self.owner.store.memories(include_historical=True) if not m.get('subjects') and m['id'] not in known_ids
+                and (a.get('include_historical') or m.get('status') not in ('superseded','retracted')))
+        rows = []
+        for item in memories:
+            row = deepcopy(item)
+            row.pop('id',None)
+            row['_reference']={'kind':'memory','value':{'id':item['id'], 'revision':digest(item)}}
+            rows.append(row)
+        # Older explicit knowledge/episodes remain reachable, not copied away.
+        terms = set(re.findall(r'[^\W_]+',query.casefold()))
+        legacy_revisions={}
+        for name in ('memory_store','knowledge_store'):
+            store = getattr(self.container,name,None)
+            if not store:
+                continue
+            records=store.list_records()
+            legacy_revisions[name]=digest([plain(r) for r in records])
+            for record in records:
+                value = plain(record)
+                if isinstance(value,dict):
+                    if value.get('status','active')!='active' and not a.get('include_historical'):continue
+                    expiry=value.get('expires_at')
+                    expired=bool(expiry and datetime.fromisoformat(expiry.replace('Z','+00:00'))<=self.owner.now())
+                    if expired and not a.get('include_historical'):continue
+                if isinstance(value,dict) and (query=='*' or terms.intersection(re.findall(r'[^\W_]+',str(value.get('content','')).casefold()))):
+                    # Approved records, not credentials or arbitrary store metadata.
+                    content = value.get('content','')
+                    from jarvis.companion_store import secret
+                    if not secret(content):
+                        rows.append({'kind':name, 'content':content, 'source':value.get('source'),
+                                     'created_at':value.get('created_at'),'status':value.get('status'),
+                                     'currently_applicable':not expired and value.get('status','active')=='active',
+                                     '_reference':{'kind':'legacy_memory','value':{'store':name,'id':value.get('memory_id') or value.get('knowledge_id'),'revision':digest(value)}}})
+        revision=digest([self.owner.store.revision,legacy_revisions])
+        query_key=digest([query,sorted(members),bool(a.get('include_historical'))])
+        offset=0
+        if a.get('cursor'):
+            page=state.get(a['cursor'],'memory_search_cursor')
+            if page['revision']!=revision or page['query']!=query_key:
+                raise ToolError('memory_search_changed','Retained details or the query changed; start the search again')
+            offset=page['offset']
+        selected=deepcopy(rows[offset:offset+30])
+        for row in selected:
+            ref=row.pop('_reference');row['memory_handle']=state.handle(ref['kind'],ref['value'])
+        cursor=state.handle('memory_search_cursor',{'query':query_key,'revision':revision,'offset':offset+30}) if offset+30<len(rows) else ''
+        return result({'memories':selected,'cursor':cursor}, status='ok' if selected else 'ok_empty',
+                      sources=[self.source('household_memory',self.owner.store.revision)]+[self.source(k,v) for k,v in legacy_revisions.items()],
+                      coverage={'returned':len(selected),'total_matches':len(rows),'truncated':bool(cursor),'retention':'until corrected/deleted; validity is separate'})
+
+    def activity_read(self, a, state):
+        self.require_household()
+        member = a['member_id']
+        self.people([member])
+        rows = deepcopy([r for r in self.profile._data.get('activity_profiles',[]) if r['person']==member])
+        if a.get('activity_handle'):
+            selected=state.get(a['activity_handle'],'activity')
+            rows=[row for row in rows if row['id']==selected]
+        for row in rows:
+            row['activity_handle'] = state.handle('activity', row['id'])
+            row['basis'] = 'Confirmed usual knowledge, not an appointment or proof of attendance'
+            row['equipment_labels']=self.equipment_labels(row.get('equipment',[]))
+        return result({'scope':'usual_activity_defaults_only','dated_organiser_notes':'not_read_here',
+            'activities':rows}, status='ok' if rows else 'ok_empty',
+            sources=[self.source('activity_profiles',self.profile._data['revision'])])
+
+    @staticmethod
+    def equipment_labels(items):
+        # Localisation of existing source values only: no guessed kit, intent
+        # routing, translated proper names or automatic profile edits.
+        known={'sheet music':{'en-GB':'sheet music','nb-NO':'noter','nn-NO':'notar'},
+            'instrument':{'en-GB':'instrument','nb-NO':'instrument','nn-NO':'instrument'},
+            'water':{'en-GB':'water','nb-NO':'vann','nn-NO':'vatn'},
+            'water bottle':{'en-GB':'water bottle','nb-NO':'vannflaske','nn-NO':'vassflaske'}}
+        return [{'source':item,**known[item.casefold()]} for item in items if item.casefold() in known]
+
+    def time_resolve(self, a, state):
+        # Qwen proposes explicit intervals. No phrase parser can change them.
+        now = self.request_time(state)
+        period=a.get('period')
+        if period and period!='explicit':
+            day=now.replace(hour=0,minute=0,second=0,microsecond=0)
+            monday=day-timedelta(days=day.weekday())
+            if period in ('today','tomorrow'):
+                start=day+timedelta(days=period=='tomorrow');end=start+timedelta(days=1)
+            elif period in ('this_week','next_week'):
+                start=monday+timedelta(days=7*(period=='next_week'));end=start+timedelta(days=7)
+            elif period in ('this_weekend','next_weekend'):
+                start=monday+timedelta(days=5+7*(period=='next_weekend'));end=start+timedelta(days=2)
+            elif period in ('next_weekday','weekday_this_week','upcoming_weekday'):
+                if 'weekday' not in a:
+                    raise ToolError('weekday_missing','Use weekday0=Monday through6=Sunday',missing=['weekday'])
+                start=weekday_occurrence_start(day,a['weekday'],period)
+                end=start+timedelta(days=1)
+            else:
+                ref=state.get(a.get('task_handle',''),'task')
+                anchor=datetime.fromisoformat(ref['start']).astimezone(ZONE).replace(hour=0,minute=0,second=0,microsecond=0)
+                start=anchor-timedelta(days=anchor.weekday())+timedelta(days=7)
+                end=start+timedelta(days=7)
+            value={'start':start.isoformat(),'end':end.isoformat(),'original_phrase':a['original_phrase'],'period':period}
+            handle=state.handle('date_range',value)
+            state.turn['date_handles']=list(dict.fromkeys(state.turn.get('date_handles',[])+[handle]))
+            return result({'date_handle':handle,**value,
+                           'start_weekday':start.strftime('%A'),'timezone':'Europe/Oslo'})
+        if not a.get('proposed_start') or not a.get('proposed_end'):
+            raise ToolError('date_parameters_missing','Choose period and weekday for relative dates, or proposed_start/end for explicit dates',missing=['period'])
+        start, end = self.range(a['proposed_start'], a['proposed_end'])
+        value={'start':start.isoformat(),'end':end.isoformat(),'original_phrase':a['original_phrase'],'period':'explicit'}
+        handle=state.handle('date_range',value)
+        state.turn['date_handles']=list(dict.fromkeys(state.turn.get('date_handles',[])+[handle]))
+        return result({'date_handle':handle,**value,'end_exclusive':end.isoformat(),'weekday':start.strftime('%A'),'timezone':'Europe/Oslo'})
+
+    def date_weekday(self,a,state):
+        weekdays=['Monday','Tuesday','Wednesday','Thursday','Friday','Saturday','Sunday']
+        return self.time_resolve({'period':WEEKDAY_PERIODS[a['occurrence']],
+            'weekday':weekdays.index(a['weekday']),'original_phrase':a['occurrence']+' '+a['weekday'],'timezone':'Europe/Oslo'},state)
+
+    def date_period(self,a,state):
+        args={'period':a['period'],'original_phrase':a['period'],'timezone':'Europe/Oslo'}
+        if a.get('task_handle'):args['task_handle']=a['task_handle']
+        elif a['period']=='following_week' and state.tasks:args['task_handle']=state.tasks[-1]['task_handle']
+        return self.time_resolve(args,state)
+
+    def date_days_ahead(self,a,state):
+        start=self.request_time(state);end=start+timedelta(days=a['days'])
+        return self.date_validate({'start':start.isoformat(),'end':end.isoformat()},state)
+
+    def date_validate(self,a,state):
+        return self.time_resolve({'period':'explicit','proposed_start':a['start'],'proposed_end':a['end'],
+            'original_phrase':'Explicit supplied interval','timezone':'Europe/Oslo'},state)
+
+    async def calendar_lookup(self,a,state):
+        from jarvis.assistant_agent_api import calendar_lookup
+        return await calendar_lookup(self,a,state)
+
+    async def calendar_weekday(self,a,state):
+        interval=self.date_weekday(a,state)['data']
+        return await self.calendar_search({**{k:v for k,v in a.items() if k in ('member_ids','source_handles','query')},
+            'date_handle':interval['date_handle']},state)
+
+    async def calendar_period(self,a,state):
+        interval=self.date_period(a,state)['data']
+        return await self.calendar_search({**{k:v for k,v in a.items() if k in ('member_ids','source_handles','query')},
+            'date_handle':interval['date_handle']},state)
+
+    async def calendar_upcoming(self,a,state):
+        interval=self.date_days_ahead({'days':a.get('days',31)},state)['data']
+        return await self.calendar_search({**{k:v for k,v in a.items() if k in ('member_ids','source_handles','query')},
+            'date_handle':interval['date_handle']},state)
+
+    async def calendar_date(self,a,state):
+        from datetime import date
+        try:
+            day=date.fromisoformat(a['date'])
+            if day.isoformat()!=a['date']:raise ValueError()
+        except (ValueError,TypeError):
+            raise ToolError('invalid_calendar_date','Choose the explicit YYYY-MM-DD date yourself; no calendar was read') from None
+        start=datetime(day.year,day.month,day.day,tzinfo=ZONE)
+        interval=self.date_validate({'start':start.isoformat(),'end':(start+timedelta(days=1)).isoformat()},state)['data']
+        return await self.calendar_search({**{k:v for k,v in a.items() if k in ('member_ids','source_handles','query')},
+            'date_handle':interval['date_handle']},state)
+
+    async def calendar_window(self,a,state):
+        interval=self.date_validate(a,state)['data']
+        return await self.calendar_search({**{k:v for k,v in a.items() if k in ('member_ids','source_handles','query')},
+            'date_handle':interval['date_handle']},state)
+
+    def range(self, start, end, maximum=32):
+        try:
+            a, b = (datetime.fromisoformat(x.replace('Z','+00:00')) for x in (start,end))
+            if not a.tzinfo or not b.tzinfo or not 0 < b.timestamp()-a.timestamp() <= maximum*86400+3600:
+                raise ValueError()
+            if abs((a.astimezone(ZONE).date()-self.owner.now().astimezone(ZONE).date()).days)>730:
+                raise ValueError()
+            return a.astimezone(ZONE), b.astimezone(ZONE)
+        except (ValueError,TypeError):
+            raise ToolError('invalid_interval','Give explicit timezone-aware start/end within a bounded calendar window')
+
+    async def calendar_search(self, a, state):
+        self.require_household()
+        a=deepcopy(a)
+        if not any(a.get(k) for k in ('date_handle','start','end')) and len(state.turn.get('date_handles',[]))==1:
+            a['date_handle']=state.turn['date_handles'][0]
+        if a.get('date_handle'):
+            interval=state.get(a['date_handle'],'date_range')
+            start,end=self.range(interval['start'],interval['end'])
+        elif a.get('start') and a.get('end'):
+            start,end = self.range(a['start'],a['end'])
+        else:
+            raise ToolError('calendar_interval_required','Resolve the requested relative date with date_weekday or date_period first; then use its date_handle',missing=['date_handle'])
+        selected = self.people(a.get('member_ids', []))
+        entities = [h if h in self.allowed and h.startswith('calendar.') else state.get(h,'source')['entity'] for h in a.get('source_handles',[])] or sorted(e for e in self.allowed if e.startswith('calendar.'))
+        if (getattr(self.owner.provider,'assistant_compact_context',False) and not a.get('source_handles')
+                and 'benny' not in selected):
+            # These calendars' records are already assigned to their known
+            # owner below. Avoid fetching unrelated owner-only sources for an
+            # explicitly selected different member; shared/unknown sources stay.
+            entities=[entity for entity in entities if entity not in {CALENDARS['work'],CALENDARS['travel']}]
+        if any(e not in self.allowed for e in entities):
+            raise ToolError('calendar_forbidden','That calendar is not shared',status='forbidden')
+        rows, failures = [], []
+        planner = getattr(self.profile,'_planner',None)
+        for entity in entities:
+            try:
+                raw = await self.fetch_calendar(entity,start,end)
+                from jarvis.calendar_membership import identity
+                state.calendar_observations=(state.calendar_observations+[{'source_id':entity,'start':start.isoformat(),'end':end.isoformat(),
+                    'keys':{identity(e):digest(e) for e in raw if e.get('status')!='cancelled'},'status':'ok'}])[-32:]
+                for original in raw:
+                    if original.get('status')=='cancelled':
+                        continue
+                    row = self.event(original,entity,planner)
+                    if row['members'] and not selected.intersection(row['members']):
+                        continue
+                    if datetime.fromisoformat(row['end'])<=start or datetime.fromisoformat(row['start'])>=end:
+                        continue
+                    rows.append(row)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                failures.append({'source_id':entity,'status':'unavailable','code':type(exc).__name__})
+                state.calendar_observations=(state.calendar_observations+[{'source_id':entity,'start':start.isoformat(),'end':end.isoformat(),'status':'unavailable'}])[-32:]
+        rows.sort(key=lambda r:(r['start'],r['title']))
+        state.turn.setdefault('calendar_queries',[]).append({'start':start.isoformat(),'end':end.isoformat(),
+            'members':sorted(selected),'sources':entities,'complete':not failures})
+        # Only explicit activity equivalence may coalesce distinct source events.
+        unique = []
+        for row in rows:
+            equivalent = next((r for r in unique if row.get('equivalence') and row['equivalence']==r.get('equivalence')
+                              and row['start']==r['start'] and row['end']==r['end'] and row['members']==r['members']),None)
+            if equivalent:
+                equivalent['notes'] += '\n'+row['notes']
+                equivalent.setdefault('_equivalents',[]).append(row)
+            else:
+                unique.append(row)
+        scope=digest([start.isoformat(),end.isoformat(),sorted(selected),sorted(entities)])
+        routines=self.calendar_school_context(selected,start,end) if state.turn.get('primary_focus_enabled') else {}
+        revision=digest([[(r['source_id'],r['key'],r['revision']) for r in rows],failures,
+            routines] if routines else [[(r['source_id'],r['key'],r['revision']) for r in rows],failures])
+        offset=0
+        if a.get('cursor'):
+            cursor=state.get(a['cursor'],'calendar_cursor')
+            if cursor['scope']!=scope or cursor['revision']!=revision:
+                raise ToolError('calendar_page_changed','The calendar window, profile or source changed; restart this search before continuing')
+            offset=cursor['offset']
+        page=deepcopy(unique[offset:offset+16])
+        await self.explain_notes(page)
+        def reference(row):
+            return {'entity':row['source_id'],'key':row['key'],'revision':row['revision'],'raw_revision':row['raw_revision'],
+                'start':start.isoformat(),'end':end.isoformat(),'event':deepcopy(row)}
+        for row in page:
+            equivalents=row.pop('_equivalents',[])
+            if equivalents:
+                row['equivalent_event_handles']=[state.handle('event',reference(other)) for other in equivalents]
+            ref=reference(row)
+            ref['equivalent_event_handles']=row.get('equivalent_event_handles',[])
+            row['event_handle']=state.handle('event',ref)
+        cursor=state.handle('calendar_cursor',{'scope':scope,'revision':revision,'offset':offset+16,
+            'arguments':{'start':start.isoformat(),'end':end.isoformat(),'member_ids':sorted(selected),'source_handles':entities}}) if offset+16<len(unique) else ''
+        task = {'members':sorted(selected),'start':start.isoformat(),'end':end.isoformat(),
+                'goal':a.get('query',''), 'events':[{'handle':r['event_handle'],'title':r['title'],'start':r['start'],'end':r['end']} for r in page]}
+        task['task_handle']=state.handle('task',{'members':sorted(selected),'start':start.isoformat(),'end':end.isoformat()})
+        if not a.get('_bootstrap') and (not state.tasks or digest(state.tasks[-1])!=digest(task)):
+            state.tasks = (state.tasks+[task])[-12:]
+        last_day=end-timedelta(microseconds=1)
+        human=lambda value:value.strftime('%A ')+str(value.day)+value.strftime(' %B %Y')
+        health=await self.included_calendar_health(entities,state)
+        refresh_limited=bool(health and any(row['refresh_status'] in ('failed','stale','incomplete')
+            or row['source_availability']=='unavailable' for row in health['data']['calendars']))
+        limitations=[{'source_id':row['entity_id'],'refresh_status':row['refresh_status'],
+            'source_availability':row['source_availability']} for row in health['data']['calendars']
+            if row['refresh_status'] in ('failed','stale','incomplete') or row['source_availability']=='unavailable'] if health else []
+        return result({**({'source_limitations':limitations} if health else {}),
+                      'query_scope':{'start':start.isoformat(),'start_weekday':start.strftime('%A'),
+                          'end_exclusive':end.isoformat(),'end_exclusive_weekday':end.strftime('%A'),
+                          'last_included_date':last_day.date().isoformat(),'last_included_weekday':last_day.strftime('%A'),
+                          'human_included_dates':human(start)+' through '+human(last_day),
+                          'member_ids':sorted(selected),'source_ids':entities,'timezone':'Europe/Oslo',
+                          'meaning':'Only these connected calendars, people and dates were searched. An empty result is not a claim about other sources or dates.'},
+                      'events':page,'cursor':cursor,'next_page_tool':'calendar_continue' if cursor else '',
+                      **routines,
+                      **({'source_health':health['data']} if health else {})},
+                      status='partial' if failures or refresh_limited else 'ok' if page else 'ok_empty',
+                      sources=[self.source(e,digest([r['revision'] for r in rows if r['source_id']==e]),valid_for=[start.isoformat(),end.isoformat()]) for e in entities if not any(f['source_id']==e for f in failures)]+(health['sources'] if health else [])+
+                          ([self.source('household_profile',self.profile._data['revision'])] if routines else []),
+                      coverage={'failures':failures,'total_returned':len(unique),'truncated':offset+16<len(unique),
+                                **({'upstream_creation_or_deletion':'not_determined_by_this_read','refresh_limited':refresh_limited} if health else {}),
+                                'source_information':{e:self.calendar_information(e) for e in entities},
+                                'missing_event_meaning':'Not returned in this scoped read is not proof that an appointment was never created, deleted, or absent upstream. Check ownership, query scope and calendar_health before diagnosing missing appointments.',
+                                'scope':'Connected calendars only; routines are separate; unassigned events remain visible.'})
+
+    def calendar_school_context(self,selected,start,end):
+        """Read usual school context for the primary's exact calendar people.
+
+        Use the existing field-authorised profile projection, not raw personal
+        fields or a language-intent guess. This is additional actual local
+        source data; it never supplies attendance, a dated event or family credit.
+        """
+        self.require_household()
+        start,end=self.range(start.isoformat(),end.isoformat())
+        last_day=(end-timedelta(microseconds=1)).date()
+        weekday_names=('monday','tuesday','wednesday','thursday','friday','saturday','sunday')
+        queried_weekdays=set();day=start.date()
+        while day<=last_day:
+            queried_weekdays.add(weekday_names[day.weekday()]);day+=timedelta(days=1)
+        context=self.profile.context()
+        details=context.get('approved_personal_details',{})
+        schools={}
+        for member in self.profile._data['members']:
+            if member['id'] not in selected:continue
+            approved=details.get(member['preferred_name'],{})
+            schools[member['preferred_name']]={key:deepcopy(approved[key])
+                for key in ('school','school_routine') if key in approved}
+            school=schools[member['preferred_name']].get('school')
+            if isinstance(school,dict) and isinstance(school.get('weekly_hours'),dict):
+                # This is the primary-selected query's local date projection,
+                # not an inference from its question or an attendance record.
+                school['weekly_hours']={day:hours for day,hours in school['weekly_hours'].items()
+                    if day in queried_weekdays}
+        # Include recorded dated exceptions for this requested window, even
+        # when the window is not today. Other people and dates stay out.
+        last=last_day.isoformat()
+        overrides=[deepcopy(row) for row in self.profile._data.get('routine_overrides',[])
+            if row['person'] in selected and row['kind']=='no_school'
+            and start.date().isoformat()<=row['on']<=last]
+        day_rows=[]
+        if start.date()==last_day:
+            weekday=weekday_names[last_day.weekday()]
+            for member in self.profile._data['members']:
+                fields=schools.get(member['preferred_name'])
+                if not fields:continue
+                school=fields.get('school')
+                weekly_hours=school.get('weekly_hours') if isinstance(school,dict) else None
+                hours=weekly_hours.get(weekday) if isinstance(weekly_hours,dict) else None
+                finish=hours.get('end') if isinstance(hours,dict) else None
+                status='recorded_usual_finish' if finish else 'no_recorded_usual_finish'
+                if any(row['person']==member['id'] and row['on']==last and row.get('value') is True for row in overrides):
+                    status='recorded_no_school_exception'
+                day_rows.append({'member_id':member['id'],'date':last,'weekday':weekday,
+                    'usual_finish':finish,'boundary_status':status})
+        return {'approved_personal_details':schools,'confirmed_routine_overrides':overrides,
+            **({'school_query_days':day_rows} if day_rows else {}),
+            'school_context_scope':{'profile_revision':str(self.profile._data['revision']),
+                'member_ids':sorted(selected),'start':start.isoformat(),'end_exclusive':end.isoformat(),
+                'weekly_hours_projection':'Only weekdays intersecting this local query; full timetable remains in household_read.',
+                'meaning':'Usual school timetable and recorded exceptions only. Attendance and holidays remain unconfirmed. '
+                    'An unlisted weekday has no recorded usual school-finish boundary; do not invent an after-school window. '
+                    'school_query_days is a literal date/weekday projection; a missing finish does not prove no school. '
+                    'This profile read supplies no dated calendar appointment.'}}
+
+    async def calendar_continue(self,a,state):
+        cursor=state.get(a['cursor'],'calendar_cursor')
+        return await self.calendar_search({**cursor['arguments'],'cursor':a['cursor']},state)
+
+    async def fetch_calendar(self, entity, start, end):
+        client = self.container.home_assistant
+        if callable(getattr(client,'get_calendar_events',None)):
+            raw = await asyncio.wait_for(client.get_calendar_events(entity,start,end),12)
+        else:
+            data = await asyncio.wait_for(client.call_service_response('calendar','get_events',
+                {'entity_id':entity,'start_date_time':start.isoformat(),'end_date_time':end.isoformat()}),12)
+            raw = data[entity]['events']
+        if not isinstance(raw,list) or len(raw)>1000:
+            raise ToolError('calendar_response','Calendar result exceeded its supported bound')
+        return raw
+
+    async def bootstrap(self, state, *, include_calendar=True):
+        """Small shared context for every turn, independent of user phrasing.
+
+        Source assembly, not classification. Other periods/sources remain
+        tool-readable; this neither predicts intent nor caches action consent.
+        """
+        self.require_household()
+        if getattr(self.owner.provider,'assistant_directory_bootstrap',False):
+            # Source availability is broad, but a cold conversation need not
+            # dump every member's unrelated facts into the model's context.
+            # Qwen chooses the member/topic through the same permitted tools.
+            known=[m for m in self.owner.store.memories(include_historical=True)
+                if m.get('status') not in ('superseded','retracted')]
+            preview=[]
+            for memory in known:
+                row={k:memory.get(k) for k in ('kind','subjects','quote','status','valid_from','valid_until','temporal_state')}
+                if len(preview)>=6 or len(json.dumps(preview+[row],ensure_ascii=False).encode())>4800:break
+                preview.append(row)
+            people=[]
+            for person in self.profile._data['members']:
+                fields=[fact['key'] for fact in person.get('facts',[]) if fact.get('key')]
+                if person.get('birth_date'):fields+=['birth_date','calculated_age']
+                if person.get('schedule'):fields+=['usual_schedule']
+                schedule=person.get('schedule')
+                if (isinstance(schedule,dict) and isinstance(schedule.get('school'),dict)
+                        and schedule['school'].get('weekly_hours')):
+                    fields+=['usual_school_timetable']
+                people.append({'id':person['id'],'preferred_name':person['preferred_name'],
+                    'profile_fields':list(dict.fromkeys(fields))})
+            directory=result({'household_directory':people,
+                'retained_details_preview':preview,
+                'personal_facts_read_tool':'household_read','retained_details_read_tool':'memory_search'},
+                sources=[self.source('household_profile',self.profile._data['revision']),
+                         self.source('household_memory',self.owner.store.revision)],
+                coverage={'scope':'Profile field directory plus a bounded attributed memory preview. Read full personal facts with household_read and other retained knowledge with memory_search. This is not a negative search.',
+                    'retained_preview_shown':len(preview),'retained_total':len(known),'retained_preview_complete':len(preview)==len(known)})
+            catalogue=self.sources_list({},state)
+            if getattr(self.owner.provider,'assistant_outcome_ledger',False):
+                index=catalogue['data']
+                devices=index['home_entity_directory']
+                if len(json.dumps(devices['entries'],ensure_ascii=False).encode())>2048:
+                    # Keep the exact permitted names discoverable on demand. This
+                    # directory is included on every step, even in non-home chats.
+                    devices.update(entries=[],omitted=devices['total'],
+                        meaning='Permitted device names are available with home_discover. No device state was read.')
+                sources=index['sources']
+                if sources:
+                    # These two statements apply identically to every listed
+                    # calendar. Present them once, keeping each source and owner.
+                    for field in ('status','upstream_completeness'):
+                        common=sources[0].get(field)
+                        if common and all(row.get(field)==common for row in sources):
+                            index.setdefault('calendar_source_defaults',{})[field]=common
+                            for row in sources:
+                                del row[field]
+            catalogue['data']['ownership_is_access_restriction']=False
+            catalogue['data']['read_scope']='Current authorised household conversation; ownership identifies whose plans, not private knowledge.'
+            catalogue['coverage']={'scope':'Permitted source catalogue only, not an observation of appointments or household facts.'}
+            state.turn.setdefault('read_observations',[]).append({'tool':'sources_list','status':catalogue['status'],
+                'data':deepcopy(catalogue['data']),'coverage':deepcopy(catalogue['coverage']),'basis':'current_bootstrap'})
+            refresh=[] if getattr(self.owner.provider,'assistant_compact_context',False) else await self.refresh_selected_context(state)
+            if getattr(self.owner.provider,'assistant_outcome_ledger',False):
+                directory['data'].pop('retained_details_preview',None)
+                directory['coverage']['scope']='Household member and available-field directory only; actual retained-fact contents are in a separate preview packet. Read personal fields with household_read.'
+                directory['supplied_source_role']='index';catalogue['supplied_source_role']='index'
+                memory=result({'retained_details':preview},
+                    sources=[self.source('household_memory',self.owner.store.revision)],
+                    coverage={'scope':'Actual bounded retained-fact preview, not a complete or negative search.',
+                        'shown':len(preview),'total':len(known),'complete':len(preview)==len(known)})
+                memory['supplied_source_role']='content'
+                return [state.evidence(directory),state.evidence(catalogue),state.evidence(memory),*refresh]
+            return [state.evidence(directory),state.evidence(catalogue),*refresh]
+        profile=self.household_read({'topics':['all'],'member_ids':[]},state)
+        keep={'household_profiles','approved_personal_details','retained_details','usual_household_routines','shared_household_notes',
+              'confirmed_routine_overrides','routine_override_rules'}
+        profile['data']={k:v for k,v in profile['data'].items() if k in keep}
+        for person in profile['data'].get('household_profiles',[]):
+            person.pop('professional_biography',None)
+            person.pop('age_years',None);person.pop('age_as_of',None)
+        for details in profile['data'].get('approved_personal_details',{}).values():
+            birth=details.pop('birth_date',None)
+            details.pop('age_years',None);details.pop('age_as_of',None)
+            if birth:
+                try:value=datetime.fromisoformat(birth)
+                except (ValueError,TypeError):details['birthday']={'status':'unavailable','read_more_tool':'household_read'}
+                else:details['birthday']={'day':value.day,'month':value.month,'month_name':value.strftime('%B')}
+        profile['data'].pop('shared_household_notes',None)
+        profile['coverage']={'scope':'Compact shared profile with birthday day/month. Full birth dates, host-calculated ages, biography, notes and routines remain available through household_read.',
+                             'shared_note_count':len(self.profile._data.get('conversation_notes',[]))}
+        known=[m for m in self.owner.store.memories(include_historical=True) if m.get('status') not in ('superseded','retracted')]
+        other_stores=[name for name in ('memory_store','knowledge_store') if getattr(self.container,name,None) is not None]
+        profile['coverage']['retained_detail_preview']={'shown':min(6,len(known)),'total':len(known),
+            'scope':'Conversation memory preview; other authorised retained stores require search.',
+            'other_retained_stores':other_stores,'complete':len(known)<=6 and not other_stores,'read_more_tool':'memory_search',
+            'notice':'This is a bounded preview, not a negative search. Search retained details before saying a reported fact is unknown.'}
+        if known:
+            profile['data']['retained_details']=[{k:r.get(k) for k in ('kind','subjects','quote','status','valid_from','valid_until','temporal_state')} for r in known[:6]]
+        if not include_calendar:
+            for key in ('usual_household_routines','confirmed_routine_overrides','routine_override_rules'):
+                profile['data'].pop(key,None)
+            # Member school/work timetables are already part of this actual
+            # profile read. Keep them as usual routines, so a missing calendar
+            # appointment cannot look like missing timetable knowledge. Broad
+            # household rules/overrides remain on-demand above.
+        # Credit exactly the scope actually supplied before primary planning;
+        # a compact preview is not a complete household or negative search.
+        state.turn.setdefault('read_observations',[]).append({'tool':'household_read','status':profile['status'],
+            'data':deepcopy(profile['data']),'coverage':deepcopy(profile['coverage']),'basis':'current_compact_bootstrap'})
+        if not include_calendar:
+            catalogue=self.sources_list({},state)
+            catalogue['coverage']={'scope':'Permitted source catalogue, not an observation of appointments. Read dated calendars for schedule/preparation claims.'}
+            state.turn['read_observations'].append({'tool':'sources_list','status':catalogue['status'],
+                'data':deepcopy(catalogue['data']),'coverage':deepcopy(catalogue['coverage']),'basis':'current_bootstrap'})
+            return [state.evidence(profile),state.evidence(catalogue),*await self.refresh_selected_context(state)]
+        now=self.owner.now().astimezone(ZONE).replace(hour=0,minute=0,second=0,microsecond=0)
+        sources=[e for e in CALENDARS.values() if e in self.allowed]
+        # One busy work calendar must not push every family appointment out
+        # of the shared first page. Fetch bounded source pages independently.
+        pages=[await self.calendar_search({'start':now.isoformat(),'end':(now+timedelta(days=15)).isoformat(),
+                'source_handles':[source],'_bootstrap':True},state) for source in sources]
+        calendar=result({'events':[],'source_continuations':[]},sources=[],coverage={'failures':[],
+            'scope':'Bounded first pages of family, work and travel; other dates/sources remain tool-readable.'})
+        for source,page in zip(sources,pages):
+            quota=16 if source==CALENDARS['family'] else 4
+            calendar['data']['events'].extend(page['data']['events'][:quota])
+            calendar['sources'].extend(page['sources'])
+            calendar['coverage']['failures'].extend(page['coverage']['failures'])
+            if page['data']['cursor'] or len(page['data']['events'])>quota:
+                calendar['data']['source_continuations'].append({'source_id':source,'first_omitted_offset':quota})
+        calendar['data']['events'].sort(key=lambda e:(e['start'],e['title']))
+        concise=[]
+        for event in calendar['data']['events']:
+            value={k:event[k] for k in ('event_handle','title','start','end','members','location')}
+            value['weekday']=datetime.fromisoformat(event['start']).strftime('%A')
+            if event.get('usual_activity'):
+                value['usual_activity']={k:event['usual_activity'].get(k) for k in ('activity','equipment','preparation','usual_venue')}
+            value['organiser_notes_present']=bool(event['notes'])
+            concise.append(value)
+        calendar['data']['events']=concise
+        return [state.evidence(profile),state.evidence(calendar),*await self.refresh_selected_context(state)]
+
+    async def refresh_selected_context(self,state):
+        """Refresh a bounded view of appointments already selected by Qwen.
+
+        No user text is examined and no new person, date or topic is selected.
+        These reads help the primary resume its own task after a detour. It
+        still chooses which current evidence applies to the latest request.
+        """
+        self.require_household()
+        chosen=[]
+        for task in reversed(state.tasks[-8:]):
+            for event in task.get('events',[]):
+                handle=event.get('handle');ref=state.handles.get(handle,{})
+                if ref.get('kind')=='event' and ref['value']['entity'] in self.allowed and handle not in chosen:
+                    chosen.append(handle)
+                if len(chosen)==2:break
+            if len(chosen)==2:break
+        if not chosen:return []
+        arguments={'event_handles':chosen}
+        try:
+            # Source preparation must not start model work before the primary
+            # turn. Exact original notes remain present; explicit tools can
+            # request their existing checked translation when needed.
+            fresh=await asyncio.wait_for(self.calendar_read(arguments,state,translate_notes=False),8)
+            self.require_household()
+            if any(state.get(handle,'event')['entity'] not in self.allowed for handle in chosen):
+                raise ToolError('calendar_forbidden','Calendar access changed',status='forbidden')
+        except ToolError as exc:
+            if exc.status=='forbidden':raise
+            code=exc.code
+        except Exception:
+            code='selected_context_unavailable'
+        else:
+            fresh=state.evidence(fresh)
+            state.turn.setdefault('read_observations',[]).append({'tool':'calendar_read','status':fresh['status'],
+                'data':deepcopy(fresh.get('data')),'coverage':deepcopy(fresh.get('coverage',{})),'basis':'primary_previously_selected_context_refresh'})
+            state.evidence_reads[fresh['evidence_handle']]={'tool':'calendar_read','arguments':arguments}
+            state.last_trace.append({'tool':'calendar_read','status':'ok','selected_context_refresh':True})
+            return [{'context_role':'previous_primary_selection_only',
+                'scope_notice':'These are previously selected appointments at their unchanged absolute dates, not a complete calendar search for the new request. A corrected person/date requires a new dated read; absence from this selection proves nothing about another date.',
+                **fresh}]
+        state.last_trace.append({'tool':'calendar_read','status':'unavailable','selected_context_refresh':True,'error':code})
+        unavailable=result({'selected_event_handles':chosen},status='unavailable',coverage={
+            'error':code,'notice':'Previously selected appointments could not be refreshed. This is not current calendar evidence; read or search again before appointment advice.'})
+        return [state.evidence(unavailable)]
+
+    def event(self, raw, entity, planner=None):
+        from jarvis.household_briefing import interval
+        from jarvis.calendar_membership import identity, assignment
+        from jarvis.household_activities import calendar_meaning, equivalence_key, title_key
+        name = next((k for k,v in CALENDARS.items() if v==entity),'calendar')
+        parsed = interval(raw,event_context=True)
+        if name=='family':
+            meta = planner.assign(raw) if planner else assignment(raw,{p['id'] for p in self.profile._data['members']})
+        else:
+            meta = {'members':['benny'] if name in ('work','travel') else [],'notes':parsed.get('description',''), 'category':name}
+        meaning = calendar_meaning(self.profile._data,parsed['title'],meta['members'],name,parsed.get('description',''))
+        row = {'key':identity(raw), 'source_id':entity, 'source':name,'title':parsed['title'],
+               'start':parsed['start'].isoformat(),'end':parsed['end'].isoformat(),'all_day':parsed['all_day'],
+               'start_weekday':parsed['start'].astimezone(ZONE).strftime('%A'),
+               'end_weekday':parsed['end'].astimezone(ZONE).strftime('%A'),
+               'start_human_date':parsed['start'].astimezone(ZONE).strftime('%A ')+str(parsed['start'].astimezone(ZONE).day)+parsed['start'].astimezone(ZONE).strftime(' %B %Y'),
+               'end_human_date':parsed['end'].astimezone(ZONE).strftime('%A ')+str(parsed['end'].astimezone(ZONE).day)+parsed['end'].astimezone(ZONE).strftime(' %B %Y'),
+               'local_start_date':parsed['start'].astimezone(ZONE).date().isoformat(),'timezone':'Europe/Oslo',
+               'members':meta['members'],'category':meta.get('category','other'),
+               'location':parsed.get('location','') or meta.get('extracted_location',''),
+               'notes':meta.get('notes',parsed.get('description','')), 'raw_revision':digest(raw),
+               'revision':digest([raw,meta.get('members'),meta.get('category'),meta.get('extracted_location')]),
+               'observed_at':self.owner.now().isoformat()}
+        if meaning:
+            profile = next(r for r in self.profile._data['activity_profiles'] if r['id']==meaning['id'])
+            row['usual_activity'] = deepcopy(profile)
+            row['usual_activity']['equipment_labels']=self.equipment_labels(profile.get('equipment',[]))
+            row['equivalence'] = equivalence_key(self.profile._data,profile)
+        elif (getattr(self.owner.provider,'assistant_compact_context',False)
+                and shared_knowledge_enabled(self.profile._data)):
+            # Supply the real catalogue reference even when the older display
+            # annotator cannot derive a meaning from the current notes. This
+            # is only an exact person/calendar/title join, never compatibility
+            # inference, an occurrence assignment or an automatic route input.
+            reference=next((r for r in self.profile._data.get('activity_profiles',[])
+                if meta['members']==[r['person']] and name==r['source']
+                and title_key(parsed['title'])==title_key(r['title'])),None)
+            if reference:
+                row['usual_activity_reference']={k:deepcopy(reference[k]) for k in
+                    ('id','person','source','title','activity','equipment','preparation','usual_venue',
+                     'duration_minutes','recorded_on','provenance') if k in reference}
+                row['usual_activity_reference']['equipment_labels']=self.equipment_labels(reference.get('equipment',[]))
+                row['usual_activity_reference']['basis']='Saved usual profile; compare with current notes. Not an occurrence confirmation or current override.'
+        row['qualifications']={
+            'venue':'Appointment venue supplied.' if row['location'] else (
+                'The calendar location field is blank. The activity profile supplies a usual venue; confirmation for this occurrence is unknown.'
+                if row.get('usual_activity') else 'The calendar location field is blank; the occurrence venue is unknown.'),
+            'preparation':'The usual activity is a saved default. Current organiser instructions and dated exceptions replace or qualify corresponding defaults; add only compatible usual details. Required items are not reported packed. Missing notes do not mean no preparation is needed.',
+            'attendance':'A calendar booking does not confirm actual attendance.'}
+        row['qualifications']['journeys']='Calendar times and gaps exclude journeys. They do not establish whether a meal plus travel fits. Resolve the actual legs and use plan_calculate; unknown journeys are not zero minutes.'
+        if getattr(self.owner.provider,'assistant_compact_context',False):
+            # Derived provenance, not prewritten answer prose. Keep original
+            # notes, kit and locations untouched and all final checks active.
+            row['qualifications']={
+                'venue_basis':'calendar_location' if row['location'] else (
+                    'usual_profile_only_occurrence_unconfirmed' if row.get('usual_activity') else
+                    'saved_reference_only_compatibility_unconfirmed' if row.get('usual_activity_reference') else 'unknown'),
+                'instruction_priority':['current_organiser_notes','dated_exceptions','compatible_usual_defaults'],
+                'required_items_prove_packed':False,'booking_proves_attendance':False,
+                'calendar_gap_includes_journeys':False}
+        if name in CALENDARS:
+            from jarvis.planning_context import source_context
+            row['reported_preparation'] = source_context(self.profile,raw,name,meta,self.owner.now().astimezone(ZONE))
+        revision=[row['revision'],row.get('usual_activity'),row.get('reported_preparation')]
+        if row.get('usual_activity_reference'):revision.append(row['usual_activity_reference'])
+        row['revision']=digest(revision)
+        return row
+
+    async def calendar_read(self, a, state, *, translate_notes=True):
+        self.require_household()
+        if not a.get('event_handles'):
+            raise ToolError('event_selection_required','This operation rereads selected appointments. No calendar was queried. Choose a dated calendar search, or ask for a genuinely missing day/person; an empty selection is not evidence of no plans.',missing=['event_handles'])
+        rows = [];sources=[]
+        fetched={}
+        async def read_one(handle):
+            ref = state.get(handle,'event')
+            if ref['entity'] not in self.allowed:
+                raise ToolError('calendar_forbidden','Calendar access changed',status='forbidden')
+            start,end = self.range(ref['start'],ref['end'])
+            cache_key=(ref['entity'],start.isoformat(),end.isoformat())
+            if cache_key not in fetched:
+                fetched[cache_key]=await self.fetch_calendar(ref['entity'],start,end)
+                from jarvis.calendar_membership import identity
+                state.calendar_observations=(state.calendar_observations+[{'source_id':ref['entity'],'start':start.isoformat(),'end':end.isoformat(),
+                    'keys':{identity(e):digest(e) for e in fetched[cache_key] if e.get('status')!='cancelled'},'status':'ok'}])[-32:]
+            from jarvis.calendar_membership import identity
+            matches = [r for r in fetched[cache_key] if identity(r)==ref['key'] and r.get('status')!='cancelled']
+            if len(matches)!=1:
+                raise ToolError('event_changed','That appointment is missing or ambiguous; search again')
+            row = self.event(matches[0],ref['entity'],getattr(self.profile,'_planner',None))
+            if row['revision']!=ref['revision']:
+                raise ToolError('event_changed','That appointment changed; search again before advising or writing')
+            row['event_handle']=handle
+            ref['event']=deepcopy(row)
+            sources.append(self.source(row['source_id'],row['revision']))
+            return row
+        for handle in a['event_handles']:
+            ref=state.get(handle,'event')
+            row=await read_one(handle)
+            equivalent_handles=ref.get('equivalent_event_handles',[])
+            for other_handle in equivalent_handles:
+                other=await read_one(other_handle)
+                if not row.get('equivalence') or row['equivalence']!=other.get('equivalence') or any(row[k]!=other[k] for k in ('start','end','members')):
+                    raise ToolError('equivalence_changed','The saved activity equivalence changed; search again before combining appointments')
+                if other['notes'] and other['notes'] not in row['notes']:row['notes']+='\n'+other['notes']
+            if equivalent_handles:row['equivalent_event_handles']=equivalent_handles
+            ref['event']=deepcopy(row)
+            rows.append(row)
+        # Bootstrap may reuse an unchanged, still-valid checked translation,
+        # but can never start inference. Never discard that source-bound result
+        # merely because this refresh is not allowed to create a new one.
+        await self.explain_notes(rows,allow_inference=translate_notes)
+        for row in rows:state.get(row['event_handle'],'event')['event']=deepcopy(row)
+        health=await self.included_calendar_health({row['source_id'] for row in rows},state)
+        return self.observed_read('calendar_read',result({'events':rows,**({'source_health':health['data']} if health else {})},
+            sources=sources+(health['sources'] if health else [])),state)
+
+    async def preparation_read(self, a, state):
+        data = await self.calendar_read(a,state)
+        for row in data['data']['events']:
+            row['preparation_rules'] = 'Organiser notes and dated exceptions qualify usual kit; no reported-ready fact means readiness unknown.'
+        return data
+
+    async def football_read(self, a, state):
+        await self.owner.football.refresh()
+        kind = {'update':'brief','table':'standings'}.get(a['topic'],a['topic'])
+        # Facts only. The unified coordinator writes the final answer.
+        from jarvis.football_wording import board
+        data = board(self.owner.football,kind)
+        if kind=='standings':
+            from jarvis.football_updates import TEAM
+            table=self.owner.football.current('standings')
+            data['standings']=[{k:r[k] for k in ('team','rank','points','gamesPlayed','wins','ties','losses') if k in r} |
+                {'supported_team':r['id']==TEAM} for r in table] if table is not None else []
+        return result(data, status='ok' if data.get('sources') else 'unavailable', sources=data.get('sources',[]))
+
+    async def home_discover(self, a, state):
+        query = a.get('query','').casefold()
+        if a.get('browse_catalogue') and query:
+            raise ToolError('invalid_value','Catalogue browsing omits the name query. Choose browsing or a literal name filter.')
+        domains = set(a.get('domains',[]))
+        rows = await asyncio.wait_for(self.container.home_assistant.get_states(),10)
+        found = []
+        for row in rows:
+            entity = row.get('entity_id','')
+            attrs = row.get('attributes',{})
+            if entity not in self.allowed or domains and entity.split('.')[0] not in domains:
+                continue
+            if query and query not in (entity+' '+str(attrs.get('friendly_name',''))).casefold():
+                continue
+            found.append({'entity_id':entity,'name':attrs.get('friendly_name',entity),
+                'domain':entity.split('.')[0],'device_class':attrs.get('device_class')})
+        found.sort(key=lambda r:r['entity_id'])
+        scope=digest([query,sorted(domains),sorted(self.allowed)])
+        revision=digest(found);offset=0
+        if a.get('cursor'):
+            cursor=state.get(a['cursor'],'home_cursor')
+            if cursor['scope']!=scope or cursor['revision']!=revision:raise ToolError('home_catalogue_changed','The discovery scope or entity catalogue changed; start the search again')
+            offset=cursor['offset']
+        page=found[offset:offset+30]
+        for row in page:row['entity_handle']=state.handle('entity',row['entity_id'])
+        cursor=state.handle('home_cursor',{'scope':scope,'revision':revision,'offset':offset+30}) if offset+30<len(found) else ''
+        broader={}
+        if state.turn.get('primary_focus_enabled') and not found and (query or domains):
+            broader['broader_discovery_call']={'tool':'home_discover','arguments':{'browse_catalogue':True}}
+        return result({'entities':page,'cursor':cursor,
+            'available_domains':sorted({entity.split('.')[0] for entity in self.allowed}),
+            'applied_filters':{'literal_substring':a.get('query',''),'domains':sorted(domains)},**broader},
+            status='ok' if page else 'ok_empty',coverage={'total':len(found),'truncated':bool(cursor),
+                'scope':'Permitted entity catalogue matching these filters; not a device-state or availability read.'})
+
+    async def home_read(self, a, state):
+        entities = [state.get(h,'entity') for h in a['entity_handles']]
+        if not entities or not set(entities)<=self.allowed:
+            raise ToolError('home_forbidden','Choose permitted discovered entities',status='forbidden')
+        if a.get('history_start') or a.get('history_end'):
+            if not a.get('history_start') or not a.get('history_end'):
+                raise ToolError('history_interval_missing','History needs both offset-bearing start and end',missing=['history_start','history_end'])
+            start,end=self.range(a['history_start'],a['history_end'],maximum=1)
+            if (end-start).total_seconds()>86400 or len(entities)>8:
+                raise ToolError('history_window_limit','Read up to eight permitted entities in windows of at most24hours')
+            client=self.container.home_assistant
+            if not callable(getattr(client,'get_targeted_history',None)):
+                raise ToolError('history_unavailable','Targeted recorder history is unavailable',status='unavailable')
+            raw=await asyncio.wait_for(client.get_targeted_history(entities,start,end),10)
+            safe=[]
+            for group in raw:
+                entity=next((r.get('entity_id') for r in group if r.get('entity_id')),None)
+                if entity not in entities:
+                    if group:raise ToolError('history_scope','History returned an unexpected entity',status='forbidden')
+                    continue
+                safe.extend({'entity_id':entity,**{k:r[k] for k in ('state','last_changed','last_updated') if k in r}} for r in group)
+            return result({'history':safe},sources=[self.source('home_assistant_history',digest(safe),valid_for=[start.isoformat(),end.isoformat()])],
+                coverage={'scope':'Targeted recorder state history; unchanged values do not prove packet freshness.'})
+        rows = await asyncio.wait_for(self.container.home_assistant.get_states(),10)
+        data = []
+        for row in rows:
+            if row.get('entity_id') not in entities:
+                continue
+            attrs = row.get('attributes',{})
+            data.append({k:row.get(k) for k in ('entity_id','state','last_changed','last_updated')} |
+                        {'attributes':{k:v for k,v in attrs.items() if k in {'friendly_name','unit_of_measurement','device_class','current_temperature','temperature','brightness','current_position','battery_level','supported_features'}}})
+        seasonal={};seasonal_status='not_needed'
+        if any(e.startswith('lawn_mower.') for e in entities):
+            reader=getattr(self.container.home_assistant,'get_household_operating_context',None)
+            if callable(reader):
+                try:
+                    annotations=await asyncio.wait_for(reader(),9)
+                    seasonal={e:r for e,r in annotations.items() if e in entities}
+                    seasonal_status='current_dashboard_configuration'
+                except (OSError,RuntimeError,TimeoutError,ValueError):seasonal_status='unavailable'
+            else:seasonal_status='unavailable'
+        return result({'states':data,'seasonal_annotations':seasonal},
+                      sources=[self.source('home_assistant',digest([data,seasonal]))],coverage={'missing':list(set(entities)-{r['entity_id'] for r in data}),
+                          'seasonal_context':seasonal_status,'seasonal_rule':'A confirmed seasonal label explains an unknown/unavailable mower; it does not override an available operating state.'})
+
+    async def weather_read(self, a, state):
+        place = state.get(a['place_handle'],'place') if a.get('place_handle') else {'basis':'saved_home'}
+        if place.get('basis')!='saved_home':
+            raise ToolError('destination_weather_unavailable','The connected forecast covers home, not this destination',status='unavailable')
+        start,end = self.range(a['start'],a['end'])
+        rows = await asyncio.wait_for(self.container.home_assistant.get_states(),10)
+        weather = [r for r in rows if r.get('entity_id') in self.allowed and r['entity_id'].startswith('weather.')]
+        if not weather:
+            raise ToolError('weather_unavailable','No permitted home forecast source is connected',status='unavailable')
+        forecasts = [];failures=[];sources=[]
+        for item in weather[:2]:
+            try:
+                response = await asyncio.wait_for(self.container.home_assistant.call_service_response('weather','get_forecasts',{'entity_id':item['entity_id'],'type':'daily'}),12)
+                raw = response.get(item['entity_id'],{}).get('forecast',[])
+            except Exception as exc:
+                failures.append({'source_id':item['entity_id'],'code':type(exc).__name__});continue
+            units={k:v for k,v in item.get('attributes',{}).items() if k in ('temperature_unit','precipitation_unit','wind_speed_unit','pressure_unit','visibility_unit')}
+            sources.append(self.source(item['entity_id'],digest(raw)))
+            for forecast in raw:
+                stamp = datetime.fromisoformat(forecast['datetime'].replace('Z','+00:00'))
+                if stamp.tzinfo is None:raise ToolError('forecast_time_unknown','The forecast omitted its timezone; no destination/date inference was made',status='unavailable')
+                day=stamp.astimezone(ZONE).replace(hour=0,minute=0,second=0,microsecond=0)
+                if day<end and day+timedelta(days=1)>start:
+                    local_label=({'local_forecast_date':day.date().isoformat(),
+                        'local_forecast_weekday':day.strftime('%A'),'local_forecast_timezone':'Europe/Oslo'}
+                        if getattr(self.owner.provider,'assistant_primary_focus',False) else {})
+                    forecasts.append({'source_id':item['entity_id'],**forecast,**local_label,'units':units,'place_basis':'home-area forecast','observed_at':self.owner.now().isoformat()})
+        return result({'forecasts':forecasts,'quantity_meaning':{'precipitation_probability':'chance of precipitation in percent, not chance of cloud',
+            'precipitation':'amount in the source precipitation_unit, not a probability','condition':'weather condition, not a probability'}},
+            status='partial' if failures else 'ok' if forecasts else 'ok_empty',sources=sources,coverage={'failures':failures,'place':'home area only; destination weather unknown'})
+
+    async def places_resolve(self, a, state):
+        query = a['query']
+        if query.casefold() in ('home','saved home','hjem','hjemme','the house'):
+            if not self.owner.policy.data.get('interactive_home_routing',{}).get('enabled'):
+                raise ToolError('home_routing_not_approved','Saved-home routing needs its existing sharing permission',status='forbidden')
+            coords = await asyncio.wait_for(self.container.home_assistant.get_home_location(),10)
+            value = {'label':'saved home','coordinates':coords,'basis':'saved_home'}
+        else:
+            from jarvis.companion_transport import EnturTransport
+            found = await asyncio.to_thread(EnturTransport().place,query)
+            if not found:
+                raise ToolError('place_not_found','Give a more specific place/address or town',missing=['query'])
+            value = {**found,'basis':'geocoder; verify exact appointment venue'}
+        return self.observed_read('places_resolve',result({'place_handle':state.handle('place',value),
+            'label':value['label'],'basis':value['basis']}),state)
+
+    async def route_plan(self, a, state):
+        from jarvis.companion_transport import EnturTransport
+        origin = state.get(a['origin_handle'],'place')
+        destination = state.get(a['destination_handle'],'place')
+        if any(p.get('basis')=='saved_home' for p in (origin,destination)) and not self.owner.policy.data.get('interactive_home_routing',{}).get('enabled'):
+            raise ToolError('home_routing_not_approved','Saved-home routing permission is no longer enabled',status='forbidden')
+        at = a.get('arrive_by') or a.get('depart_at')
+        if not at:
+            raise ToolError('missing_route_time','Specify departure or arrival time for this route',missing=['depart_at'])
+        raw = await asyncio.wait_for(asyncio.to_thread(EnturTransport().route,origin['coordinates'],destination['coordinates'],
+                    datetime.fromisoformat(at),a['mode'],depart_after=not bool(a.get('arrive_by'))),15)
+        value = {**raw,'origin':origin['label'],'destination':destination['label'],'origin_basis':origin['basis'],'destination_basis':destination['basis'],'observed_at':self.owner.now().isoformat()}
+        return self.observed_read('route_plan',result({'route_handle':state.handle('route',value),**value},
+            status='ok' if raw['state']=='available' else 'unavailable'),state)
+
+    async def event_journey(self,a,state):
+        """Compose typed reads for Qwen's selected event, not language routing."""
+        self.require_household()
+        if not self.owner.policy.data.get('interactive_home_routing',{}).get('enabled'):
+            raise ToolError('home_routing_not_approved',
+                'Saved-home routing is disabled. Use an already supplied permitted route input if it can '
+                'complete the calculation. Otherwise explain the route limitation and say that you need a '
+                'starting place or journey duration to calculate a departure time.',status='forbidden')
+        fresh=await self.calendar_read({'event_handles':[a['event_handle']]},state)
+        event=fresh['data']['events'][0]
+        venue=event.get('location') or event.get('usual_activity',{}).get('usual_venue')
+        if not venue:
+            raise ToolError('venue_unknown','The appointment has no venue or saved usual venue; where is this activity taking place?',missing=['venue'],needs_user=True)
+        if redact_data(venue)!=venue:
+            raise ToolError('credential_in_venue','That venue contains credential-like content; no place lookup was sent',status='forbidden')
+        if len(venue)>500 or re.search(r'https?://',venue,re.I):
+            raise ToolError('venue_needs_place','That venue is not a usable physical place; select its place name/address with the place tool instead')
+        home,place=await asyncio.gather(self.places_resolve({'query':'home'},state),self.places_resolve({'query':venue},state))
+        outward=a['direction']=='home_to_event'
+        route=await self.route_plan({'origin_handle':(home if outward else place)['data']['place_handle'],
+            'destination_handle':(place if outward else home)['data']['place_handle'],'mode':a['mode'],
+            **({'arrive_by':(datetime.fromisoformat(event['start'])-timedelta(minutes=10)).isoformat()} if outward else {'depart_at':event['end']})},state)
+        data={'event_handle':a['event_handle'],'direction':a['direction'],
+            'appointment_venue':event.get('location') or None,'usual_venue':venue if not event.get('location') else None,
+            'title':event['title'],'start':event['start'],'end':event['end'],
+            'venue_basis':'appointment' if event.get('location') else 'usual_activity',
+            'venue_qualification':'Venue supplied by this appointment.' if event.get('location') else 'Uses the saved usual venue; the calendar location is blank.',
+            'route_handle':route['data']['route_handle'],'route_status':route['data']['state'],
+            'origin':route['data']['origin'],'destination':route['data']['destination'],'mode':a['mode'],
+            'duration_minutes':route['data']['options'][0]['duration_minutes'] if route['data'].get('options') else None,
+            'route_qualification':'Planning estimate, excluding live traffic and unreported delays.'}
+        data['preparation']=self.preparation_view(event)
+        details={'event':event,'route':route['data']}
+        if route['status']=='ok' and outward:
+            calculated=await self.plan_calculate({'event_handles':[a['event_handle']],
+                'route_receipts':[route['data']['route_handle']]},state)
+            details['departure']=calculated['data']
+            data.update(leave_at=calculated['data']['leave_at'],arrive_at=calculated['data']['arrive_at'],
+                arrival_allowance_minutes=calculated['data']['buffer_minutes'],
+                arrival_allowance_basis=calculated['data']['buffer_basis'])
+        data['full_details_page_handle']=state.handle('page',result(details,sources=fresh['sources']))
+        self.require_household()
+        return result(data,status=route['status'],sources=fresh['sources'])
+
+    @staticmethod
+    def preparation_view(event):
+        """Expose source priority, leaving reconciliation and prose to Qwen.
+
+        Both current instructions and saved defaults remain readable. This
+        neither interprets the question nor decides which individual defaults
+        the organiser has replaced. Exact originals remain in the event page.
+        """
+        activity=event.get('usual_activity',{})
+        translated=event.get('organiser_translation',{})
+        return {
+            'current_appointment':{
+                'instructions':translated['text'] if translated.get('status')=='checked' else event.get('notes',''),
+                'translation_status':translated.get('status','original source'),
+                'source_priority':'Apply these current instructions first, preserving their choices, conditions and prohibitions.'},
+            'background_usual_defaults':{
+                'equipment':deepcopy(activity.get('equipment',[])),
+                'equipment_labels':deepcopy(activity.get('equipment_labels',[])),
+                'preparation':activity.get('preparation',''),
+                'application':'Fill only details left unspecified by the current instructions. These are not extra obligations alongside a current alternative.'},
+            'readiness':'Preparation requirements and defaults do not establish that items are packed or the person is ready.'}
+
+    async def plan_between_events(self,a,state):
+        """A typed home-meal itinerary; Qwen selects events and reported inputs."""
+        if len(set(a['event_handles']))!=2:raise ToolError('duplicate_planning_leg','Select two distinct appointments')
+        fresh=await self.calendar_read({'event_handles':a['event_handles']},state)
+        events=sorted(zip(a['event_handles'],fresh['data']['events']),key=lambda pair:datetime.fromisoformat(pair[1]['start']).timestamp())
+        reported=a.get('reported_journey_minutes',0)
+        if bool(reported)!=bool(a.get('reported_leg')):
+            raise ToolError('reported_leg_required','A reported duration needs its to_home/from_home leg; use the existing conversation to select the leg, not an extra user question')
+        reports={r['leg']:r for r in a.get('reported_journey_legs',[])}
+        if len(reports)!=len(a.get('reported_journey_legs',[])):
+            raise ToolError('duplicate_planning_leg','Each reported journey leg may appear only once')
+        if reported:
+            if reports:raise ToolError('mixed_journey_reports','Use either individual reported legs or the legacy single-leg fields, not both')
+            reports[a['reported_leg']]={'leg':a['reported_leg'],'minutes':reported,'source_quote':a.get('reported_journey_source_quote')}
+        self.validate_reported_leg_sources(list(reports.values()),state,a['event_handles'])
+        routes=[];legs={};failures=[];missing=[]
+        for (handle,event),leg,direction in zip(events,('to_home','from_home'),('event_to_home','home_to_event')):
+            if leg in reports:
+                report=reports[leg]
+                legs[leg]={'duration_minutes':report['minutes'],'basis':'user-reported estimate','source_quote':report['source_quote'],
+                    'origin':event['title'] if leg=='to_home' else 'home',
+                    'destination':'home' if leg=='to_home' else event['title']}
+                continue
+            try:
+                found=await self.event_journey({'event_handle':handle,'direction':direction,'mode':a['mode']},state)
+            except ToolError as exc:
+                if exc.code!='venue_unknown':raise
+                # Preserve the other leg and exact meal request. A venue is
+                # one possible input, not the only way to obtain a duration.
+                # The primary assistant decides whether the conversation
+                # supplies a place or a reported driving duration.
+                failures.append(leg)
+                legs[leg]={'duration_minutes':None,'route_status':'unknown',
+                    'origin':event['title'] if leg=='to_home' else 'home',
+                    'destination':'home' if leg=='to_home' else event['title']}
+                missing.append({'leg':'before_dinner' if leg=='to_home' else 'after_dinner',
+                    'required_one_of':['appointment_venue','user_reported_driving_duration'],
+                    'reported_duration_tool':'update_meal_plan',
+                    'plan_reference':'last_typed_plan.plan_handle'})
+                continue
+            if found['status']=='ok':routes.append(found['data']['route_handle'])
+            else:failures.append(leg)
+            legs[leg]={k:found['data'].get(k) for k in ('duration_minutes','route_status','origin','destination','appointment_venue','usual_venue','venue_basis','venue_qualification','route_qualification')}
+        calculation=await self.plan_calculate({'event_handles':[h for h,_ in events],'route_receipts':routes,
+            **{k:a[k] for k in ('meal_minutes','meal_source_quote') if k in a},
+            **({'reported_journey_legs':list(reports.values())} if reports else {})},state)
+        data={**calculation['data'],'journeys':legs,'mode':a['mode'],
+            'missing_journey_inputs':missing,
+            'events':[{'handle':h,**{k:e[k] for k in ('title','start','end')}} for h,e in events],
+            'qualification':'Meal is planned at home. Residual time must cover parking, getting ready and delays; it is not a guarantee of feasibility.'}
+        margin=data['remaining_minutes']
+        if not data['journey_coverage_complete']:
+            data['known_subtotal_minutes']=data['total_minutes']
+            data['total_minutes']=None
+        data['timing_result']={'meal_fits_duration_only':margin>=0 if margin is not None else None,
+            'overrun_minutes':max(0,-margin) if margin is not None else None,
+            'spare_minutes_before_parking_preparation_delays':max(0,margin) if margin is not None else None}
+        if margin is not None:
+            home_at=datetime.fromtimestamp(datetime.fromisoformat(events[0][1]['end']).timestamp()+legs['to_home']['duration_minutes']*60,ZONE)
+            meal_end=datetime.fromtimestamp(home_at.timestamp()+a['meal_minutes']*60,ZONE)
+            arrival=datetime.fromtimestamp(meal_end.timestamp()+legs['from_home']['duration_minutes']*60,ZONE)
+            data['timing_result'].update(home_arrival_at=home_at.isoformat(),meal_end_at=meal_end.isoformat(),
+                home_departure_at=meal_end.isoformat(),
+                next_venue_arrival_at=arrival.isoformat(),basis='Earliest times if the meal starts immediately and no unreported delays occur.')
+        # Put roles before the detailed calculation packet. This is typed
+        # source presentation, not an assistant answer or an intent decision.
+        # A duration-only fit never proves that unmeasured transitions fit.
+        snapshot={'calendar_gap':{'minutes':data['gap_minutes'],
+                    'begins_at':events[0][1]['end'],'ends_at':events[1][1]['start']},
+                  'meal':{'minutes':data['meal_minutes'],'basis':data['input_basis'].get('meal')},
+                  'time_available_after_meal_minutes':data['gap_minutes']-data['meal_minutes'],
+                  'journeys':deepcopy(legs),
+                  'practical_feasibility':('unknown_missing_journey' if margin is None else
+                      'known_duration_overrun' if margin<0 else 'not_established_without_parking_preparation_and_delays'),
+                  'remaining_minutes_before_unmeasured_transitions':margin}
+        data={'calculation_snapshot':snapshot,**data}
+        return result(data,status='partial' if failures else calculation['status'],sources=fresh['sources'],coverage=calculation['coverage'])
+
+    @staticmethod
+    def duration_mentions(text):
+        """Lex quantities only; never assign a person, purpose or journey leg."""
+        from jarvis.companion_routing import reported_duration,reported_duration_quotes
+        pairs=[{'source_quote':q,'minutes':reported_duration(q)} for q in reported_duration_quotes(text)]
+        words={'en':1,'ei':1,'ein':1,'eit':1,'ett':1,'to':2,'tre':3,'fire':4,'fem':5,
+            'seks':6,'sju':7,'syv':7,'åtte':8,'ni':9,'ti':10,'elleve':11,'tolv':12,
+            'tretten':13,'fjorten':14,'femten':15,'seksten':16,'sytten':17,'atten':18,
+            'nitten':19,'tjue':20,'tretti':30,'førti':40,'femti':50,'seksti':60}
+        pattern=r'(?<![\w.+-])(\d+(?:[.,]\d+)?|'+ '|'.join(words)+r')\s*(minutter|minuttar|minutt|min|timer|timar|time)\b'
+        for found in re.finditer(pattern,text,re.I):
+            number=found[1].casefold();value=words[number] if number in words else float(number.replace(',','.'))
+            minutes=value*(60 if found[2].casefold().startswith('tim') else 1)
+            if 0<minutes<=1440:
+                pairs.append({'source_quote':found[0],'minutes':int(minutes) if minutes==int(minutes) else minutes})
+        unique={}
+        for pair in pairs:unique.setdefault((pair['source_quote'],pair['minutes']),pair)
+        return list(unique.values())
+
+    @staticmethod
+    def duration_basis(amount,quote,texts):
+        """Validate a primary-selected quantity against its reported source."""
+        available=[]
+        for text in reversed(texts):
+            for pair in SourceTools.duration_mentions(text):
+                if pair not in available:available.append(pair)
+        recovery=' Select a matching duration/source pair and its role from the actual user mentions: '+json.dumps(available[:12],ensure_ascii=False)+'. Correct your tool arguments from this conversation; ask only if the needed duration has not been supplied.'
+        if quote and not any(quote in text for text in texts):
+            raise ToolError('duration_source_missing','The duration quote was not reported in this conversation; do not invent journey or meal minutes.'+recovery)
+        candidates=SourceTools.duration_mentions(quote) if quote else available
+        matches=[row['source_quote'] for row in candidates if row['minutes']==amount]
+        if not matches:
+            raise ToolError('duration_source_missing','The submitted minutes do not match the selected user quote; no estimate was invented.'+recovery)
+        return {'minutes':amount,'source_quote':quote or matches[0],'basis':'user-reported duration, not a provider route'}
+
+    def duration_texts(self,state):
+        texts=[r['text'] for r in state.utterances[-8:]]+[state.turn['text']]
+        for ref in state.handles.values():
+            if ref['kind']=='plan' and ref['value'].get('expires',0)>self.owner.clock():
+                texts.extend(ref['value'].get('validated_duration_quotes',[]))
+        return texts
+
+    @staticmethod
+    def validate_reported_leg_sources(reports,state,event_handles,*,meal_basis=None):
+        """Distinct meal/journey roles cannot consume one literal quantity twice.
+
+        This matches source occurrences, not conversational meaning or leg
+        intent. Qwen still chooses each role and the events. An unchanged
+        previously validated plan can be reread without retaining raw chat.
+        """
+        allocations=[*reports,*([meal_basis] if meal_basis else [])]
+        if len(allocations)<2:return
+        prior=state.last_plan
+        previous=prior.get('arguments',{})
+        meal_unchanged=(not meal_basis or previous.get('meal_minutes')==meal_basis['minutes']
+            and (not previous.get('meal_source_quote') or previous['meal_source_quote']==meal_basis['source_quote']))
+        if (prior.get('status')=='ready' and set(previous.get('event_handles',[]))==set(event_handles)
+                and previous.get('reported_journey_legs')==reports and meal_unchanged):return
+        texts=[row['text'] for row in state.utterances[-16:]]
+        if state.turn.get('text') and state.turn['text'] not in texts:texts.append(state.turn['text'])
+        # A typed meal plan retains its original actual user request so later
+        # supplied legs need not keep that request in the short chat window.
+        # Do not count it again when it is already present in the transcript.
+        if prior.get('request') and prior['request'] not in texts:texts.append(prior['request'])
+        choices=[]
+        for report in allocations:
+            quote=report.get('source_quote','');occurrences=set()
+            if quote:
+                for statement,text in enumerate(texts):
+                    for span in re.finditer(re.escape(quote),text):
+                        for quantity in SourceTools.duration_mentions(quote):
+                            if quantity['minutes']!=report['minutes']:continue
+                            for number in re.finditer(re.escape(quantity['source_quote']),quote):
+                                occurrences.add((statement,span.start()+number.start(),span.start()+number.end()))
+            choices.append(occurrences)
+        # Match distinct source intervals, not just their union size. Three
+        # roles can have three candidate spans while two roles still compete
+        # for the same one. Overlapping short/full quotes are one occurrence.
+        ordered=sorted(choices,key=len)
+        def distinct(number,used):
+            if number==len(ordered):return True
+            for span in ordered[number]:
+                if all(span[0]!=old[0] or span[2]<=old[1] or old[2]<=span[1] for old in used):
+                    if distinct(number+1,[*used,span]):return True
+            return False
+        if any(not row for row in choices) or not distinct(0,[]):
+            raise ToolError('journey_report_reused','Each distinct meal or journey needs its own literal duration source. One reported quantity cannot be allocated twice. Keep it with the actual reported role and obtain the missing journey from its route or another explicit report; correct the allocation yourself before asking again.')
+
+    async def plan_calculate(self, a, state):
+        if len(set(a['event_handles']))!=len(a['event_handles']) or len(set(a.get('route_receipts',[])))!=len(a.get('route_receipts',[])):
+            raise ToolError('duplicate_planning_leg','Select distinct appointments and journey receipts; do not count the same record twice')
+        fresh=await self.calendar_read({'event_handles':a['event_handles']},state)
+        events = fresh['data']['events']
+        routes = [state.get(h,'route') for h in a.get('route_receipts',[])]
+        meal, reported, buffer = (a.get(k,0) for k in ('meal_minutes','reported_journey_minutes','buffer_minutes'))
+        default_arrival=len(events)==1 and 'buffer_minutes' not in a
+        if default_arrival:buffer=10
+        texts=self.duration_texts(state)
+        basis={}
+        for name,amount in (('meal',meal),('reported_journey',reported)):
+            if not amount:continue
+            basis[name]=self.duration_basis(amount,a.get(name+'_source_quote'),texts)
+        reported_legs=a.get('reported_journey_legs',[])
+        if reported_legs and reported:raise ToolError('mixed_journey_reports','Do not count individual reported legs and an aggregate report together')
+        if len({r['leg'] for r in reported_legs})!=len(reported_legs):
+            raise ToolError('duplicate_planning_leg','Each reported journey leg may appear only once')
+        quoted_reports=reported_legs or ([{'leg':'aggregate',**basis['reported_journey']}] if reported else [])
+        self.validate_reported_leg_sources(quoted_reports,state,a['event_handles'],meal_basis=basis.get('meal'))
+        for leg in reported_legs:
+            basis['reported_'+leg['leg']]=self.duration_basis(leg['minutes'],leg['source_quote'],texts)
+            reported+=leg['minutes']
+        for route in routes:
+            observed=route.get('observed_at')
+            if route.get('state')!='available' or not route.get('options'):
+                raise ToolError('route_not_available','That route is unavailable, not a zero-minute journey; obtain a route or mark the leg unresolved')
+            if not observed or not 0<=(self.owner.now()-datetime.fromisoformat(observed)).total_seconds()<=900:
+                raise ToolError('route_stale','Obtain a current route estimate before using this journey in the calculation')
+        if any(route.get('mode')=='public_transport' for route in routes):
+            return self.timetable_calculation(events,routes,meal,reported,reported_legs,buffer,basis,default_arrival,
+                a.get('itinerary_option_index',0))
+        if 'itinerary_option_index' in a:
+            raise ToolError('timetable_option_not_applicable','Choose an itinerary option only for a public-transport receipt.')
+        minutes = [r['options'][0]['duration_minutes'] for r in routes if r.get('options')]
+        out = {'meal_minutes':meal,'reported_journey_minutes':reported,'route_minutes':minutes,'buffer_minutes':buffer,
+               'total_minutes':meal+reported+sum(minutes)+buffer,'input_basis':basis,
+               'buffer_basis':('Existing Jarvis default arrival/parking allowance of 10 minutes' if default_arrival else 'Explicit planning allowance')+', not measured parking or preparation time',
+               'route_limitations':'Provider estimates exclude live traffic and unreported transitions.'}
+        events.sort(key=lambda r:datetime.fromisoformat(r['start']).timestamp())
+        required=2 if len(events)==2 and meal else 1
+        out['unresolved_journey_legs']=max(0,required-len(routes)-(len(reported_legs) if reported_legs else bool(reported)))
+        out['journey_coverage_complete']=out['unresolved_journey_legs']==0
+        out['known_travel_minutes']=reported+sum(minutes)
+        out['travel_minutes']=out['known_travel_minutes'] if out['journey_coverage_complete'] else None
+        if len(events)>=2:
+            gap = (datetime.fromisoformat(events[1]['start']).timestamp()-datetime.fromisoformat(events[0]['end']).timestamp())/60
+            remaining=gap-out['total_minutes']
+            out.update(gap_minutes=gap,known_parts_remaining_minutes=remaining,
+                remaining_minutes=remaining if out['journey_coverage_complete'] else None,
+                feasibility=('unresolved_journeys' if not out['journey_coverage_complete'] else
+                    'overrun' if remaining<0 else 'time_available_before_unreported_transitions'))
+        elif events and out['journey_coverage_complete']:
+            # A meal happens before departure. It changes when to start eating,
+            # never the journey's departure time. A reported leg is usable even
+            # without a provider receipt, with its user-report basis preserved.
+            travel_and_arrival=reported+sum(minutes)+buffer
+            at = datetime.fromtimestamp(datetime.fromisoformat(events[0]['start']).timestamp()-travel_and_arrival*60,ZONE)
+            out['leave_at']=at.isoformat()
+            out['arrive_at']=(datetime.fromisoformat(events[0]['start'])-timedelta(minutes=buffer)).isoformat()
+            if meal:out['meal_start_at']=(at-timedelta(minutes=meal)).isoformat()
+        return result(out,status='ok' if out['journey_coverage_complete'] else 'partial',
+            coverage={'missing_journey_legs':out['unresolved_journey_legs'],
+                'qualification':'Missing journeys prevent a final feasibility/departure conclusion; known-parts subtotal is not the final margin.'})
+
+    def timetable_calculation(self,events,routes,meal,reported,reported_legs,buffer,basis,default_arrival,option_index):
+        """Keep a selected provider itinerary's service clocks, never shift them."""
+        if len(events)!=1 or len(routes)!=1 or reported or reported_legs:
+            raise ToolError('timetable_scope_unsupported',
+                'This calculation supports one appointment and one dated public-transport itinerary. '
+                'For other legs or a meal between appointments, check the actual connecting services; '
+                'elapsed durations alone cannot establish a departure or a feasible connection.')
+        if option_index>=len(routes[0]['options']):
+            raise ToolError('timetable_option_missing','Choose one of the actual returned itinerary options; the requested option is absent.')
+        option=routes[0]['options'][option_index]
+        try:
+            departure=datetime.fromisoformat(option['departure'])
+            arrival=datetime.fromisoformat(option['arrival'])
+            duration=option['duration_minutes']
+            if (departure.utcoffset() is None or arrival.utcoffset() is None or
+                    isinstance(duration,bool) or not isinstance(duration,(int,float)) or
+                    not math.isfinite(duration) or duration<=0 or departure>=arrival or
+                    abs((arrival-departure).total_seconds()/60-duration)>1):
+                raise ValueError('Invalid dated itinerary')
+        except (KeyError,TypeError,ValueError,OverflowError):
+            raise ToolError('timetable_missing',
+                'Obtain an itinerary with valid offset-bearing departure and arrival times and '
+                'a matching duration. Do not derive a public-transport departure from its duration.')
+        target=datetime.fromisoformat(events[0]['start'])-timedelta(minutes=buffer)
+        margin=(target-arrival).total_seconds()/60
+        passed=departure<self.owner.now()
+        fits=margin>=0 and not passed
+        out={'transport_mode':'public_transport','scheduled_itinerary':True,'itinerary_option_index':option_index,
+             'scheduled_departure_at':departure.isoformat(),'scheduled_arrival_at':arrival.isoformat(),
+             'arrival_target_at':target.isoformat(),'arrival_margin_minutes':margin,
+             'arrival_allowance_satisfied':margin>=0,'itinerary_departure_passed':passed,
+             'buffer_minutes':buffer,'arrival_allowance_minutes':buffer,
+             'buffer_basis':('Existing Jarvis default arrival/parking allowance of 10 minutes' if default_arrival else
+                'Explicit planning allowance')+', not an airport check-in allowance or measured preparation time',
+             'meal_minutes':meal,'reported_journey_minutes':0,'route_minutes':[duration],
+             'known_travel_minutes':duration,'travel_minutes':duration,
+             'total_minutes':meal+duration+buffer,'input_basis':basis,
+             'journey_coverage_complete':True,'unresolved_journey_legs':0,
+             'selected_itinerary':deepcopy(option),'feasibility':('departure_already_passed' if passed else
+                'arrival_target_met_by_selected_itinerary' if fits else 'selected_itinerary_arrives_too_late'),
+             'route_limitations':'These are the selected dated service times, including its returned walking legs. '
+                'Check service changes and any additional travel or airport requirements separately.'}
+        if fits:
+            out.update(leave_at=departure.isoformat(),arrive_at=arrival.isoformat())
+            if meal:out['meal_start_at']=(departure-timedelta(minutes=meal)).isoformat()
+        return result(out,status='ok' if fits else 'partial',coverage={
+            'qualification':'The service times were not shifted. A late or already departed itinerary '
+                'does not provide a recommended departure; query another dated itinerary.'})

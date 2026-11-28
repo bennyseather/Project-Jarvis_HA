@@ -17,13 +17,13 @@ class ConversationBridgeServer:
         # A monitoring GET must not update stored routine statuses.
         return self._bridge._application.container.contextual_routines.insights(refresh=False)
 
-    async def _household_snapshot(self):
+    async def _household_snapshot(self,actor=None):
         from jarvis.household_overview import overview
         from jarvis.household_planner import get_planner
         container=self._bridge._application.container
         payload=overview(container.household_profile)
         companion=getattr(container,'companion',None)
-        if companion is not None:payload['assistant']=companion.overview()
+        if companion is not None:payload['assistant']=companion.overview(work_actor=actor)
         if getattr(container,'home_assistant',None) is not None:
             payload['planner']=get_planner(container).project()
         return payload
@@ -45,7 +45,9 @@ class ConversationBridgeServer:
                 try:
                     if self.path == "/v1/household":
                         from jarvis.household_overview import overview
-                        payload = (asyncio.run_coroutine_threadsafe(outer._household_snapshot(),outer._loop).result(timeout=8)
+                        actor=self.headers.get('X-Jarvis-Actor')
+                        if actor is not None and (not actor or len(actor)>100):raise ValueError('Invalid actor')
+                        payload = (asyncio.run_coroutine_threadsafe(outer._household_snapshot(actor),outer._loop).result(timeout=8)
                             if outer._loop is not None else overview(getattr(outer._bridge._application.container, "household_profile", None)))
                     elif self.path == "/v1/learning":
                         future = asyncio.run_coroutine_threadsafe(outer._learning_snapshot(), outer._loop)

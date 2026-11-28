@@ -76,10 +76,20 @@ class JarvisConversationBridge:
             if not browser_route:
                 proactive_voice_route = None
         identifier = self._conversation_identifier(conversation_id)
+        companion = getattr(self._application.container, 'companion', None)
+        policy = getattr(getattr(companion, 'policy', None), 'data', {})
+        qwen_owned = bool(policy.get('enabled') and policy.get('conversation_mode') == 'qwen_assistant')
         activation_key = (
             f"{identifier}:{source_id or 'unknown'}:{activation_id}"
             if activation_id else None
         )
+        if activation_key and qwen_owned:
+            from jarvis.calendar_context import current_calendar_access
+            from jarvis.household_speaker import current_speaker
+            from jarvis.assistant_protocol import digest
+            access=current_calendar_access.get()
+            activation_key=digest([access.actor,access.read,access.write,current_speaker.get().member_id,
+                sorted(getattr(self._application.container,'proactive_allowed_entities',()))])+':'+activation_key
         if activation_key and activation_key in self._activation_results:
             return dict(self._activation_results[activation_key])
         delivery = getattr(
@@ -89,6 +99,19 @@ class JarvisConversationBridge:
             delivery.set_voice_route(proactive_voice_route)
         normalized = " ".join(text.casefold().split()).strip(" .?!")
         pending = self._pending_by_conversation.get(identifier)
+        if qwen_owned:
+            # The new coordinator owns the original turn and scoped proposals.
+            # Old generic confirmation parsing cannot consume a question or a
+            # bare yes before Qwen sees its actual conversational context.
+            pending=self._pending_by_conversation.pop(identifier,None)
+            if pending is not None:
+                kind,token=pending
+                if kind=='action':getattr(self._application,'_pending_action_payloads',{}).pop(token,None)
+                else:
+                    manager=getattr(self._application.container,'natural_memory_controller',None)
+                    if manager:manager.cancel_confirmation(token)
+            pending=None
+            confirmation_token=None
 
         if pending is not None and normalized in self._NEGATIVE:
             self._pending_by_conversation.pop(identifier, None)
@@ -120,7 +143,8 @@ class JarvisConversationBridge:
             return self._confirm_memory(token, identifier, text)
 
         if (
-            confirmation_token is None
+            not qwen_owned
+            and confirmation_token is None
             and text.strip().startswith("confirm ")
             and not text.strip().casefold().startswith("confirm memory ")
             and normalized != "confirm household change"
@@ -164,6 +188,18 @@ class JarvisConversationBridge:
         companion = getattr(self._application.container, 'companion', None)
         if companion is not None:
             operation = companion.process(operation, request_text, identifier, source_id)
+        if qwen_owned:
+            async def complete_native(work=operation):
+                result=await work
+                coordinator=getattr(companion,'coordinator',None)
+                if coordinator is not None and result.get('assistant_work_id'):
+                    # Existing native integration HTTP budget is60seconds:
+                    #25foreground +30final wait leaves5seconds transport margin.
+                    # Work beyond this window still has its scoped dashboard result.
+                    completed=await coordinator.wait_work(result['assistant_work_id'],identifier,source_id,timeout_seconds=30)
+                    if completed is not None:return completed
+                return result
+            operation=complete_native()
         intelligence = getattr(
             self._application.container, "efficient_intelligence", None
         )

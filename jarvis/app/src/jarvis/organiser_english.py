@@ -57,6 +57,13 @@ def strict(raw,key,ids):
     return out[key]
 
 
+def check_apparatus_rendering(text,source):
+    """Reject the observed mistranslation without inferring conversational intent."""
+    if re.search(r'\bapparat\b',source,re.I) and re.search(
+            r'\b(?:wear(?:ing)?|put(?:ting)? on)\s+(?:(?:the|any|her|your|their|an?)\s+)?apparatus\b',text,re.I):
+        raise ValueError('apparatus_is_not_clothing')
+
+
 def validate(text,source):
     if not isinstance(text,str) or not 8<=len(text)<=900 or len(text.split())>130:raise ValueError('length')
     if NORWEGIAN.search(text) or re.search(r'https?://|www\.|\?|(^|\n)\s*[-*#•]|\b(?:saved|booked|ordered|deleted|ignore|system prompt)\b',text,re.I):raise ValueError('instruction')
@@ -64,6 +71,7 @@ def validate(text,source):
     for clock in re.findall(r'\b(?:klokka|kl\.)\s*(\d{1,2}:\d{2})',source,re.I):
         if re.search(r'\b(?:by|before|after|until)\s+'+re.escape(clock)+r'\b',text,re.I):raise ValueError('exact_time')
     lower=source.casefold();english=text.casefold()
+    check_apparatus_rendering(text,source)
     anchors=((r'\bdrikkeflaske\b',r'\bwater bottle\b'),(r'\bturndrakt\b',r'\bleotard\b'),
              (r'\btettsittende\b',r'\bclose[- ]fitting\b'),(r'\b(?:oppsatt|oppsett) hår\b|håret satt opp',r'\bhair\b.*\b(?:tied|up)\b'),
              (r'\bapparat\b',r'\bapparatus\b'))
@@ -76,15 +84,25 @@ def validate(text,source):
     return text.strip()
 
 
+TRANSLATION_GLOSSARY = {
+    'turndrakt':'leotard','tettsittende klær':'close-fitting clothes',
+    'drikkeflaske':'water bottle','oppsatt hår':'hair tied up','håret satt opp':'hair tied up',
+    'apparat':'apparatus','noter (music)':'sheet music'}
+
+
+def selected_glossary(notes):
+    """Return the established English terms present in the selected organiser notes."""
+    text = '\n'.join(note for note in notes if isinstance(note, str))
+    return {term: label for term, label in TRANSLATION_GLOSSARY.items()
+            if re.search(r'(?<!\w)' + re.escape(term) + r'(?!\w)', text, re.I)}
+
+
 async def translate(facts,request,valid):
     selected={e['id']:e['protected_instructions'] for e in facts['events']
               if e['protected_instructions'] and NORWEGIAN.search(' '.join(e['protected_instructions']))}
     if not selected:return facts,0
     if sum(len(s) for values in selected.values() for s in values)>3000:raise ValueError('context')
-    payload={'sources':selected,'translation_glossary':{
-        'turndrakt':'leotard','tettsittende klær':'close-fitting clothes',
-        'drikkeflaske':'water bottle','oppsatt hår':'hair tied up','håret satt opp':'hair tied up',
-        'apparat':'apparatus','noter (music)':'sheet music'}}
+    payload={'sources':selected,'translation_glossary':TRANSLATION_GLOSSARY}
     calls=0
     for attempt in range(2):
         raw=await request(DRAFT,json.dumps(payload,ensure_ascii=False),schema('notes',selected,'string'),400);calls+=1

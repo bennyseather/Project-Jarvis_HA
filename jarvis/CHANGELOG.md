@@ -1,3 +1,8 @@
+## 0.45.152
+
+- Add the opt-in local Qwen 9B assistant for one subject per conversation and related follow-ups.
+- Preserve recorded appointment titles and verify times against the selected calendar sources.
+
 ## 0.45.151
 
 - Resolve a matching weekday in an explicit topic return against its selected day.

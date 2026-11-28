@@ -44,6 +44,18 @@ local_reasoning["voice_model"] = str(options.get("local_voice_reasoning_model", 
 local_reasoning["embedding_model"] = str(options.get("local_embedding_model", "qwen3-embedding:0.6b"))
 local_reasoning["timeout_seconds"] = int(options.get("local_reasoning_timeout", 90))
 local_reasoning["fallback_to_openai"] = bool(options.get("openai_fallback_enabled", True))
+assistant_profile = options.get("local_reasoning_assistant_profile", "native")
+if assistant_profile == "qwen9b_primary_v10":
+    if not local_reasoning["enabled"] or local_reasoning["model"] != "qwen3.5:9b-q4_K_M" or local_reasoning["fallback_to_openai"]:
+        raise ValueError("The 9B assistant requires enabled local reasoning, the approved 9B model and disabled cloud fallback")
+    local_reasoning.setdefault("context_before_9b", local_reasoning.get("context_tokens", 4096))
+    local_reasoning["assistant_profile"] = assistant_profile
+    local_reasoning["context_tokens"] = 16384
+elif assistant_profile != "native":
+    raise ValueError("Unsupported local reasoning assistant profile")
+elif "context_before_9b" in local_reasoning:
+    local_reasoning["assistant_profile"] = "native"
+    local_reasoning["context_tokens"] = local_reasoning.pop("context_before_9b")
 # Opt in only when a household profile was explicitly installed in private
 # persistent add-on storage. Keep profiles out of the public image/repository.
 if Path('/config/household_profile.json').is_file():

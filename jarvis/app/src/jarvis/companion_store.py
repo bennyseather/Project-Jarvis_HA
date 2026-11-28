@@ -66,10 +66,15 @@ class CompanionStore:
         state='failed' if job['attempts']>=3 else 'queued'
         with self.db:self.db.execute("UPDATE assistant_capture_jobs SET state=?,next_at=? WHERE id=? AND generation=?",(state,stamp(self.now()+timedelta(seconds=delay_seconds)),job['id'],job['generation']))
     def finish(self,job,records):
+        correction=job.get('source',{}).get('correct_memory')
+        if correction:
+            target=self.db.execute('SELECT fingerprint,status,payload FROM assistant_memories WHERE id=?',(correction,)).fetchone()
+            if job['source'].get('correction_target')!=digest(target):
+                raise ValueError('The correction target changed while learning')
         current=self.db.execute('SELECT generation,state FROM assistant_capture_jobs WHERE id=?',(job['id'],)).fetchone()
         if current is None or current!=(job['generation'],'processing') or self.generation!=job['generation']:return []
         if not isinstance(records,list) or len(records)>3:raise ValueError('Unbounded learned records')
-        result=[];source=job['source'];now=stamp(self.now());changed=False
+        result=[];source=job['source'];now=stamp(self.now());changed=False;invalidated_quotes=[]
         with self.db:
             for record in records:
                 quote=bounded(record.get('quote'),600)
@@ -90,6 +95,7 @@ class CompanionStore:
                     if prior and prior[0]!=correction:raise ValueError('That correction already exists as another memory')
                     target=self.db.execute('SELECT fingerprint,status,payload FROM assistant_memories WHERE id=?',(correction,)).fetchone()
                     if source.get('correction_target')!=digest(target):raise ValueError('The correction target changed while learning')
+                    invalidated_quotes.append(json.loads(target[2])['quote'])
                     identifier=correction
                     self.db.execute('UPDATE assistant_memories SET fingerprint=?,updated_at=?,status=?,payload=? WHERE id=?',(key,now,'reported',json.dumps(payload,ensure_ascii=False),identifier))
                     changed=True
@@ -107,6 +113,17 @@ class CompanionStore:
                     changed=changed or not prior or bool(old_id)
                 result.append(identifier)
             if changed:self.touch()
+            if invalidated_quotes:
+                # A delayed capture of the replaced quote must not recreate it
+                # after its old fingerprint has been removed by correction.
+                generation=self.generation+1
+                self.db.execute("UPDATE assistant_state SET value=? WHERE key='generation'",(str(generation),))
+                for pending_id,raw in self.db.execute('SELECT id,payload FROM assistant_capture_jobs').fetchall():
+                    if pending_id==job['id']:continue
+                    pending_source=json.loads(raw)
+                    if any(q in pending_source['text'] for q in invalidated_quotes):
+                        self.db.execute('DELETE FROM assistant_capture_jobs WHERE id=?',(pending_id,))
+                    else:self.db.execute("UPDATE assistant_capture_jobs SET generation=?,state='queued' WHERE id=?",(generation,pending_id))
             self.db.execute('INSERT OR IGNORE INTO assistant_processed VALUES (?,?)',(job['id'],now))
             self.db.execute('DELETE FROM assistant_capture_jobs WHERE id=?',(job['id'],))
         return result

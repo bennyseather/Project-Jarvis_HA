@@ -23,7 +23,7 @@ class CompanionPolicy:
   if any(type(data[k]) is not bool for k in ('enabled','automatic_learning','automatic_travel','improvement_proposals')):raise ValueError('Assistant policy flags must be explicit')
   if data['memory_retention']!='until_deleted' or data['transport_preference']!='driving_first':raise ValueError('Unsupported assistant preferences')
   if not data['approval_source'] or not re.fullmatch(r'\d{4}-\d{2}-\d{2}',data['recorded_on']):raise ValueError('Assistant approval provenance required')
-  if data.get('conversation_mode','legacy') not in ('legacy','qwen_tools'):raise ValueError('Invalid conversation mode')
+  if data.get('conversation_mode','legacy') not in ('legacy','qwen_tools','qwen_assistant'):raise ValueError('Invalid conversation mode')
   routing=data.get('interactive_home_routing')
   if routing is not None and (not isinstance(routing,dict) or set(routing)!={'enabled','approval_source','recorded_on'} or type(routing['enabled']) is not bool or not isinstance(routing['approval_source'],str) or not routing['approval_source'] or not isinstance(routing['recorded_on'],str) or not re.fullmatch(r'\d{4}-\d{2}-\d{2}',routing['recorded_on'])):raise ValueError('Explicit home-routing approval provenance required')
   self.path=Path(path) if path else None;self.data=dict(data)
@@ -81,8 +81,13 @@ class Companion:
    status='cancelled';raise
   finally:self.request_timing.record(started,status)
  async def process_request(self,operation,text,key,source):
-  # Run at the authenticated bridge boundary after generic pending confirmations
-  # have been handled, but before any legacy/household router can return early.
+  # Run at the authenticated bridge boundary. In qwen_assistant mode the
+  # bridge bypasses old generic confirmation parsing; Qwen receives the original
+  # turn and its scoped coordinator owns review and confirmation.
+  if self.policy.data['enabled'] and self.policy.data.get('conversation_mode')=='qwen_assistant':
+   from jarvis.assistant_runtime import AssistantCoordinator
+   if not hasattr(self,'coordinator'):self.coordinator=AssistantCoordinator(self)
+   return await self.coordinator.process(operation,text,key,source)
   if self.policy.data['enabled'] and self.policy.data.get('conversation_mode')=='qwen_tools':return await self.agent.process(operation,text,key,source)
   import inspect
   self.enter();used=False
@@ -117,6 +122,7 @@ class Companion:
   if self.task is None:self.task=asyncio.create_task(self.run())
   self.agenda.start();self.followups.start();self.football.start();self.development.start()
  async def close(self):
+  if hasattr(self,'coordinator'):await self.coordinator.close()
   await self.agenda.close();await self.followups.close();await self.football.close();await self.development.close()
   if self.task:
    self.task.cancel();await asyncio.gather(self.task,return_exceptions=True)
@@ -359,12 +365,12 @@ class Companion:
   return None
  def observations(self,text,subjects=()):
   return [{k:r[k] for k in ('id','kind','subjects','quote','interpretation','confidence','anchor','valid_from','valid_until','date_unresolved','currently_applicable')} for r in self.store.relevant(text,subjects,maximum=5)]
- def overview(self):
+ def overview(self,*,work_actor=None):
   return {'conversation_mode':self.policy.data.get('conversation_mode','legacy'),'enabled':self.policy.data['enabled'],'learning_enabled':self.policy.data['automatic_learning'],'travel_enabled':self.policy.data['automatic_travel'],
    'retention':'Until corrected or deleted','transport_preference':'Driving first, public transport alternatives',
    'people':{p['id']:p['preferred_name'] for p in self.profile._data['members']},'memories':self.store.memories(include_historical=True)[:30],'learning_jobs':self.store.job_counts(),'football':self.football.project(),'travel_briefs':self.store.briefs()[:8],
    'household_planning':self.agenda.project(),'planning_followthrough':self.followups.project(),'travel_status':self.travel.status if self.travel else 'not_configured','improvements':self.store.improvements()[:10],
-   'request_timing':self.request_timing.project(),'development_workspace':self.development.project(),'answer_problems':self.issues.project(),'development_mode':'Supervised source inspection and isolated tests; production releases require independent review','read_only':True}
+   'request_timing':self.request_timing.project(),'conversation_work':self.coordinator.project(actor=work_actor) if hasattr(self,'coordinator') and work_actor else [],'development_workspace':self.development.project(),'answer_problems':self.issues.project(),'development_mode':'Supervised source inspection and isolated tests; production releases require independent review','read_only':True}
 
 def create_companion(container):
  profile=getattr(container,'household_profile',None);source=getattr(profile,'_source_path',None)

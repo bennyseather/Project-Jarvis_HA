@@ -186,3 +186,15 @@ class IssueTests(unittest.IsolatedAsyncioTestCase):
   report='You forgot that she usually needs a water bottle. Please fix that.';values=equipment_spans(report)
   self.assertIn('water bottle',values);self.assertNotIn(report,values);self.assertNotIn('You forgot that she usually needs a water bottle',values)
   self.assertTrue(all(v in report for v in values))
+
+
+class HouseholdFixture(unittest.TestCase):
+ """Synchronous fixture ownership for callers that manually invoke setUp.
+
+ IsolatedAsyncioTestCase owns an asyncio runner only while unittest runs it.
+ Manually constructed IssueTests could not execute its registered cleanup
+ callbacks, leaving transport patches and temporary stores behind.
+ """
+ setUp=IssueTests.setUp
+ seed=IssueTests.seed
+ say=IssueTests.say

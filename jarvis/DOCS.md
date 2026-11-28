@@ -1247,3 +1247,9 @@ Current organiser requirements are checked alongside saved usual kit. Negative o
 Credential-containing reports are rejected and redacted from the short conversation history so they are not carried into later model context.
 
 Yoga command-centre overview includes sixteen linked news headlines, a United desk from validated public caches, an explicit seasonal mower display and a household day summary. Calendar edits retain review and confirmation. Saved voice is unchanged.
+
+## Local 9B assistant pilot
+
+Start a new chat for each subject. You can ask direct follow-ups in the same chat, for example “When is rehearsal?” and then “What should she bring?” Start a fresh chat for a different subject.
+
+The managed pilot uses the existing household conversation policy in `qwen_assistant` mode. Its add-on settings are `local_reasoning_assistant_profile: qwen9b_primary_v10`, `local_reasoning_model: qwen3.5:9b-q4_K_M`, local reasoning enabled, and OpenAI fallback disabled. The profile selects a 16,384-token context. The voice and embedding model settings are separate. The default assistant profile is `native`.

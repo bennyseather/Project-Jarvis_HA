@@ -179,7 +179,7 @@ class HomeAssistantClient:
     async def get_calendar_events(self,entity,start,end):
         """Bounded, isolated source read retaining event identity and description."""
         import re
-        if not re.fullmatch(r'calendar\.[a-z0-9_]+',entity) or not 0<(end-start).total_seconds()<=32*86400:raise ValueError('Invalid calendar read')
+        if not re.fullmatch(r'calendar\.[a-z0-9_]+',entity) or not 0<(end-start).total_seconds()<=32*86400+3600:raise ValueError('Invalid calendar read')
         url=self.url.rstrip('/')+'/api/calendars/'+quote(entity,safe='')+'?'+urlencode({'start':start.isoformat(),'end':end.isoformat()})
         def fetch():
             with urlopen(Request(url,headers={'Authorization':'Bearer '+self.token}),timeout=8) as response:
@@ -187,6 +187,50 @@ class HomeAssistantClient:
             if len(raw)>1500000:raise ValueError('Unbounded calendar response')
             rows=json.loads(raw)
             if not isinstance(rows,list) or len(rows)>500:raise ValueError('Invalid calendar response')
+            return rows
+        return await asyncio.wait_for(asyncio.to_thread(fetch),9)
+
+    async def get_household_operating_context(self):
+        """Read only admitted seasonal labels from the existing Yoga config."""
+        reader=HomeAssistantClient(self.url,self.token,self.logger)
+        try:
+            async with asyncio.timeout(8):
+                await reader._connect_socket()
+                await reader.send_json({'id':1,'type':'lovelace/config','url_path':'jarvis-yoga-test'})
+                response=await reader.receive_json()
+                if response.get('id')!=1 or not response.get('success'):raise RuntimeError('Operating context unavailable')
+                found={}
+                def walk(node):
+                    if isinstance(node,list):
+                        for child in node:walk(child)
+                    elif isinstance(node,dict):
+                        rules=node.get('seasonal_appliances',{})
+                        if isinstance(rules,dict):
+                            for entity,rule in rules.items():
+                                if isinstance(entity,str) and isinstance(rule,dict) and type(rule.get('out_of_season')) is bool:
+                                    found[entity]={'out_of_season':rule['out_of_season'],'basis':'Current Yoga dashboard configuration'}
+                        for child in node.values():
+                            if isinstance(child,(dict,list)):walk(child)
+                walk(response['result'])
+                return found
+        finally:await reader.disconnect()
+
+    async def get_targeted_history(self,entities,start,end):
+        """One read-only bounded history window; callers enforce entity access."""
+        import re
+        if not entities or len(entities)>8 or any(not re.fullmatch(r'[a-z_]+\.[a-z0-9_]+',e) for e in entities):
+            raise ValueError('Invalid targeted history entities')
+        if not start.tzinfo or not end.tzinfo or not 0<(end-start).total_seconds()<=86400:
+            raise ValueError('Invalid targeted history interval')
+        url=self.url.rstrip('/')+'/api/history/period/'+quote(start.isoformat(),safe='')+'?'+urlencode({
+            'end_time':end.isoformat(),'filter_entity_id':','.join(entities),'minimal_response':'true'})
+        def fetch():
+            with urlopen(Request(url,headers={'Authorization':'Bearer '+self.token}),timeout=8) as response:
+                raw=response.read(2000001)
+            if len(raw)>2000000:raise ValueError('History result exceeds its bound')
+            rows=json.loads(raw)
+            if not isinstance(rows,list) or len(rows)>len(entities) or any(not isinstance(r,list) or len(r)>2000 for r in rows):
+                raise ValueError('Invalid targeted history response')
             return rows
         return await asyncio.wait_for(asyncio.to_thread(fetch),9)
 

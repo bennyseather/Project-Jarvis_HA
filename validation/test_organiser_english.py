@@ -10,6 +10,10 @@ GOOD='Arrive in a leotard or close-fitting clothes with hair tied up, and bring 
 
 class Guards(unittest.TestCase):
     def test_supported_translation(self):self.assertEqual(validate(GOOD,SOURCE),GOOD)
+    def test_apparatus_is_not_an_item_to_wear(self):
+        for phrase in ('wear apparatus','wear any apparatus','wear her apparatus','put on the apparatus'):
+            with self.subTest(phrase=phrase),self.assertRaisesRegex(ValueError,'apparatus_is_not_clothing'):
+                validate(GOOD.replace('Stay off the apparatus',f'Do not {phrase}'),SOURCE)
     def test_missing_distinct_requirements_rejected(self):
         for value in ('leotard','close-fitting','hair tied up','water bottle','apparatus'):
             with self.subTest(value=value),self.assertRaises(ValueError):validate(GOOD.replace(value,''),SOURCE)

@@ -288,7 +288,15 @@ class StewardshipController:
         if temperature is not None and not 5 <= temperature <= 30: temperature = None
         hours = re.search(r"(?:for|next)\s+(\d+)\s+hours?", text)
         days = re.search(r"(?:for|next)\s+(\d+)\s+days?", text)
-        expires = self._clock() + (timedelta(hours=int(hours.group(1))) if hours else timedelta(days=int(days.group(1))) if days else timedelta(0))
+        minutes = re.search(r"(?:for|next)\s+(\d{1,6})\s+minutes?\b", text)
+        duration = timedelta()
+        if hours:
+            duration = timedelta(hours=int(hours.group(1)))
+        elif days:
+            duration = timedelta(days=int(days.group(1)))
+        elif minutes:
+            duration = timedelta(minutes=int(minutes.group(1)))
+        expires = self._clock() + duration
         date_match = re.search(r"\b(20\d{2}-\d{2}-\d{2})\b", text)
         weekday = next((index for index, day in enumerate(calendar.day_name) if re.search(rf"\b{day.casefold()}\b", text)), None)
         if date_match:
@@ -296,7 +304,7 @@ class StewardshipController:
         elif weekday is not None:
             delta = (weekday - self._clock().weekday()) % 7 or 7
             expires = (self._clock() + timedelta(days=delta)).replace(hour=23, minute=59, second=59, microsecond=0)
-        expires_at = expires.isoformat() if hours or days or date_match or weekday is not None else None
+        expires_at = expires.isoformat() if hours or days or minutes or date_match or weekday is not None else None
         excluded = tuple(sorted(set(re.findall(r"\b(?:light|climate)\.[a-z0-9_]+", text)))) if "except" in text else ()
         presence = "presence simulation" in text or "simulate presence" in text
         if presence: lights_off = False

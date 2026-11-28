@@ -1,0 +1,1403 @@
+"""Typed operation, freshness and privacy invariants; all effects use fakes/copies."""
+from copy import deepcopy
+from datetime import datetime,timezone
+import json
+from threading import RLock
+import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock,Mock,patch
+
+import test_assistant_issues as fixtures
+from test_companion_memory import store_record
+from jarvis.assistant_protocol import Session,ToolError,digest,redact_data
+from jarvis.assistant_tools import AssistantTools
+from jarvis.assistant_runtime import AssistantCoordinator
+from jarvis.calendar_context import calendar_scope
+
+
+class Gateway:
+    def __init__(self):self.calls=[];self.fail=False;self.sent=False
+    def request(self,p):return {'status':'immediate_action'}
+    async def execute_immediate(self,p):
+        self.calls.append(p)
+        if self.fail:raise TimeoutError('fictional lost receipt')
+        return {'status':'success','completion_pending':self.sent,'succeeded':p.entity_ids,'failed':()}
+
+
+class OperationTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.f=fixtures.HouseholdFixture();self.f.setUp();self.addCleanup(self.f.doCleanups)
+        self.f.c.proactive_allowed_entities=(*self.f.c.proactive_allowed_entities,'light.demo')
+        self.gate=Gateway();self.f.c.home_assistant_action_gateway=self.gate
+        self.tools=AssistantTools(self.f.a)
+        self.state=Session(('account','chat','phone',True,True,None),1)
+        self.turn('Benny prefers high fidelity.')
+
+    def turn(self,text):
+        self.state.turn={'text':text,'key':'chat','source':'phone','actor':'account','id':str(len(self.state.effects))+'-'+text}
+        self.state.effects={}
+
+    async def call(self,name,args,read=True,write=True):
+        with calendar_scope({'actor':'account','read':read,'write':write}):
+            return await self.tools.execute(name,args,self.state)
+
+    def home_args(self):
+        return {'domain':'light','service':'turn_off','entity_handles':[self.state.handle('entity','light.demo')],'service_data':{}}
+
+    def calendar_preview_fixture(self):
+        from jarvis.household_planner import HouseholdPlanner,CALENDAR
+        from test_household_planner import Client
+        self.f.a.now=lambda:datetime(2026,11,2,12,tzinfo=timezone.utc)
+        client=Client()
+        planner=HouseholdPlanner(self.f.p,client,[CALENDAR],path=self.f.path.parent/'preview.sqlite3',now=self.f.a.now,clock=self.f.a.clock)
+        planner.bootstrap([]);self.addCleanup(planner.db.close)
+        self.f.c.household_planner=planner
+        args={'operation':'create','source_handle':self.state.handle('source',{'entity':CALENDAR}),
+            'changes':{'title':'Dentist','members':['mia'],'category':'health','start':'2026-11-06T15:30:00Z',
+                'end':'2026-11-06T17:00:00+01:00','all_day':False,'location':'Ulsteinvik','notes':''}}
+        return args,client,planner
+
+    async def test_calendar_create_fields_and_offset_times_reach_only_the_existing_review(self):
+        args,client,planner=self.calendar_preview_fixture();original=deepcopy(args)
+        out=await self.call('calendar_change_preview',args)
+        self.assertEqual(out['status'],'needs_confirmation')
+        self.assertEqual(out['data']['preview']['appointment']['start'],'2026-11-06T16:30:00+01:00')
+        self.assertEqual(out['data']['preview']['appointment']['members'],['mia'])
+        self.assertEqual(out['data']['preview']['appointment']['category'],'health')
+        self.assertEqual(args,original);self.assertEqual(client.writes,[])
+        self.assertEqual(planner.db.execute("SELECT count(*) FROM intents WHERE state='prepared'").fetchone()[0],1)
+
+    async def test_incomplete_or_subminute_calendar_fields_are_input_errors_without_a_preview(self):
+        args,client,planner=self.calendar_preview_fixture()
+        for changes in ({'title':'Dentist'},dict(args['changes'],start='2026-11-06T16:30:01+01:00')):
+            with self.assertRaises(ToolError) as caught:await self.call('calendar_change_preview',dict(args,changes=changes))
+            self.assertEqual(caught.exception.code,'calendar_fields_invalid')
+            self.assertEqual(caught.exception.status,'conflict')
+        self.assertEqual(client.writes,[]);self.assertEqual(self.state.pending,{})
+        self.assertEqual(planner.db.execute('SELECT count(*) FROM intents').fetchone()[0],0)
+
+    async def test_typed_calendar_removal_never_offers_create_for_its_owner(self):
+        from test_assistant_outcomes import goal,session
+        from test_assistant_primary import provider
+        from jarvis.assistant_governed_operations import begin
+        from jarvis.assistant_protocol import validate
+        self.f.a.provider=provider('qwen9b_primary_v10')
+        tools=AssistantTools(self.f.a)
+        state=session(goal('Prepare removal',work='governed_operation',evidence='operation_results'),
+            goal('Prepare unrelated addition',work='governed_operation',evidence='operation_results'))
+        begin(state,['remove_one_calendar_occurrence_draft','create_calendar_draft'])
+        without=tools.exposed('calendar_change_preview',state)
+        self.assertEqual(without['primary_work_bindings'],[[2]])
+        self.assertEqual(without['primary_operation_bindings'],{'create':[[2]]})
+        source=state.handle('source',{'entity':'calendar.familiekalender'})
+        event=state.handle('event',{'entity':'calendar.familiekalender','key':'fictional-one','revision':'one',
+            'event':{'title':'Fixture event'}})
+        tool=tools.exposed('calendar_change_preview',state)
+        _,wire,_=self.f.a.provider._structured_envelope(messages=[{'role':'system','content':'Fictional tool frame.'}],
+            tools=[tool],outcome_ids=[1,2])
+        delete={'tool':'calendar_change_preview','outcome_ids':[1],'arguments':{'operation':'delete',
+            'source_handle':source,'event_handle':event,'changes':{},'recurrence_scope':'single'}}
+        validate({'calls':[delete]},wire)
+        with self.assertRaises(ToolError):validate({'calls':[{**delete,'outcome_ids':[2]}]},wire)
+        create={'tool':'calendar_change_preview','outcome_ids':[2],'arguments':{'operation':'create',
+            'source_handle':source,'changes':{'title':'Fictional appointment','members':['mia'],'category':'health',
+                'start':'2026-11-06T16:30:00+01:00','end':'2026-11-06T17:00:00+01:00','all_day':False,
+                'location':'','notes':''},'recurrence_scope':'single'}}
+        validate({'calls':[create]},wire)
+        with self.assertRaises(ToolError):validate({'calls':[{**create,'outcome_ids':[1]}]},wire)
+        self.assertFalse(state.pending);self.assertFalse(state.receipts)
+
+    async def test_reminder_review_uses_validated_local_clock_without_save_or_delivery(self):
+        from jarvis.assistant_agent_api import pending_context
+        from jarvis.assistant_measurements import validate_measurements
+        self.f.a.now=lambda:datetime(2026,11,2,12,tzinfo=timezone.utc)
+        store=SimpleNamespace(lock=RLock(),_load=Mock(return_value={'items':[]}),_save=Mock(),deliver=AsyncMock())
+        self.f.c.personal_reminders=store
+        self.turn('Remind Benny to bring the music on Monday at 17:15.')
+        out=await self.call('reminder_preview',{'source_quote':self.state.turn['text'],'member_id':'benny',
+            'content':'Bring music; rehearsal starts at 17:30.', 'scheduled_at':'2026-11-09T16:15:00Z'})
+        self.assertEqual(out['status'],'needs_confirmation')
+        data=out['data'];fields=data['validated_draft_fields']
+        self.assertEqual(data['operation_phase'],'unsaved_reminder_proposal');self.assertFalse(data['reminder_write_performed'])
+        self.assertEqual((fields['local_date'],fields['local_clock'],fields['zone_label']),('2026-11-09','17:15','CET'))
+        self.assertEqual(fields['scheduled_at'],'2026-11-09T17:15:00+01:00')
+        self.assertEqual(pending_context(self.tools,self.state)[0]['validated_draft_fields'],fields)
+        self.assertFalse(pending_context(self.tools,self.state)[0]['review_delivered'])
+        runtime=AssistantCoordinator(self.f.a);self.addAsyncCleanup(runtime.close)
+        args={'answer':'I suggest 17:15. Does that work?', 'pending_review_handles':[data['pending_handle']]}
+        measures=runtime.review_measurement_sources(args,self.state)
+        validate_measurements(args['answer'],[],measures,[])
+        for wrong in ('The draft is for 16:15.','The draft is for 17:30.'):
+            with self.assertRaises(ToolError):validate_measurements(wrong,[],measures,[])
+        store._save.assert_not_called();store.deliver.assert_not_awaited()
+        self.assertFalse(self.state.receipts)
+
+    async def test_reminder_admission_checks_literal_quote_and_exposes_real_speaker_binding(self):
+        from test_assistant_primary import provider
+        self.f.a.provider=provider('qwen9b_primary_v10')
+        self.f.a.provider.admit_assistant_operation=Mock(return_value={'allowed':True,'reason':'requested'})
+        runtime=AssistantCoordinator(self.f.a);self.addAsyncCleanup(runtime.close)
+        self.turn('Remind me to take the music before rehearsal.')
+        self.state.introduced='benny';self.state.turn['primary_focus_enabled']=True
+        args={'source_quote':'Remember the music later.','content':'Bring the sheet music',
+            'scheduled_at':'2026-11-09T17:15:00+01:00'}
+        with calendar_scope({'actor':'account','read':True,'write':True}):
+            with self.assertRaises(ToolError) as denied:await runtime.admit_tool('reminder_preview',args,self.state)
+            self.assertEqual(denied.exception.code,'ungrounded_user_statement')
+            self.f.a.provider.admit_assistant_operation.assert_not_called()
+            exact={**args,'source_quote':self.state.turn['text']}
+            enum=runtime.tools.exposed('reminder_preview',self.state)['function']['parameters']['properties']['source_quote']['enum']
+            self.assertEqual(enum,[exact['source_quote']])
+            await runtime.admit_tool('reminder_preview',exact,self.state)
+        proposal=self.f.a.provider.admit_assistant_operation.call_args.kwargs['proposal']
+        self.assertEqual(proposal['resolved_recipient_member_id'],'benny')
+        self.assertEqual(proposal['conversational_speaker_member_id'],'benny')
+        self.assertFalse(self.state.pending);self.assertFalse(self.state.receipts)
+
+    async def test_standalone_reminder_cannot_borrow_appointment_clock_and_can_cross_midnight(self):
+        from test_assistant_outcomes import goal
+        from jarvis import assistant_outcomes as outcomes,assistant_governed_operations as governed
+        self.f.a.now=lambda:datetime(2026,11,2,12,tzinfo=timezone.utc)
+        store=SimpleNamespace(lock=RLock(),_load=Mock(return_value={'items':[]}),_save=Mock())
+        self.f.c.personal_reminders=store
+        self.turn('Remind me before the rehearsal.');self.state.introduced='benny'
+        outcomes.accept({'reply_language':'en-GB','requested_presentation':'none','goals':[
+            goal('Find the rehearsal'),goal('Prepare a reminder',evidence='operation_results',
+                work='governed_operation',after=(1,))]},self.state)
+        governed.begin(self.state,[None,'reminder_draft'])
+        event={'title':'Fictional rehearsal','source_id':'calendar.familiekalender','source':'Household fixture',
+            'members':['mia'],'location':'','notes':'',
+            'start':'2026-11-10T00:10:00+01:00','end':'2026-11-10T01:10:00+01:00'}
+        handle=self.state.handle('event',{'entity':event['source_id'],'key':'fixture','revision':'one','event':event})
+        value=self.state.evidence({'status':'ok','data':{'events':[{**event,'event_handle':handle}]}})
+        outcomes.record_call('calendar_lookup',{},value,[1],self.state,source_read=True,effect='read')
+        request={'source_quote':self.state.turn['text'],'content':'Take the instrument',
+            'scheduled_at':'2026-11-09T22:50:00Z'}
+        with self.assertRaises(ToolError) as precise:
+            await self.call('reminder_preview',{**request,'scheduled_at':'2026-11-09T22:50:09Z'})
+        self.assertEqual(precise.exception.code,'invalid_reminder_time')
+        pending=await self.call('reminder_preview',request)
+        outcomes.record_call('reminder_preview',request,pending,[2],self.state,source_read=False,effect='write')
+        runtime=AssistantCoordinator(self.f.a);self.addAsyncCleanup(runtime.close)
+        args={'answer':'I suggest 23:50 on 2026-11-09. Shall I save that reminder?',
+            'basis':'household','evidence_handles':[value['evidence_handle']],
+            'pending_review_handles':[pending['data']['pending_handle']],'focus_event_handles':[handle],
+            'focus_member_ids':['mia'],'receipt_handles':[],'presentation':'none','clarification':False}
+        for misleading in ('I suggest 00:10.','I suggest 12:10 am.','I suggest 11 pm.','Eg foreslår klokka 23.'):
+            with self.subTest(misleading=misleading):
+                with self.assertRaises(ToolError) as mismatch:
+                    runtime.review_measurement_sources({**args,'answer':misleading},self.state)
+                self.assertEqual(mismatch.exception.code,'reminder_review_clock_mismatch')
+        uncited={**args,'pending_review_handles':[]}
+        self.assertEqual(runtime.review_measurement_sources(uncited,self.state),[])
+        with self.assertRaises(ToolError) as mismatch:
+            runtime.finish({**uncited,'answer':'I suggest 00:10.'},self.state)
+        self.assertEqual(mismatch.exception.code,'reminder_review_clock_mismatch')
+        self.assertIn('23:50',runtime.finish(args,self.state)['message'])
+        store._save.assert_not_called();self.assertFalse(self.state.receipts)
+
+    def dated_operation(self,kind):
+        from test_assistant_primary import provider
+        from test_assistant_outcomes import goal
+        from jarvis import assistant_outcomes as outcomes,assistant_queries as queries,assistant_governed_operations as governed
+        self.f.a.provider=provider('qwen9b_primary_v10')
+        self.f.a.now=lambda:datetime(2026,11,2,12,tzinfo=timezone.utc)
+        self.tools=AssistantTools(self.f.a)
+        self.state.turn['primary_focus_enabled']=True
+        outcomes.accept({'reply_language':'en-GB','requested_presentation':'none',
+            'goals':[goal('Read the exact fixture event and review the requested change',work='governed_operation')]},self.state)
+        governed.begin(self.state,[kind])
+        queries.begin(self.state,[{'kind':'date','date':'2026-11-10','member_ids':[]}],self.tools.calendar_query_schema(self.state))
+        return queries.required(self.state,1)[0],queries.ReadInvocation.current(self.state,[1])
+
+    def dated_event(self,key,title,source='calendar.familiekalender'):
+        return self.state.handle('event',{'entity':source,'key':key,'revision':'fixture',
+            'event':{'title':title,'source_id':source,'members':['mia'],'all_day':False,
+                'start':'2026-11-10T00:10:00+01:00','end':'2026-11-10T01:10:00+01:00'}})
+
+    def dated_observation(self,query,event,equivalents=()):
+        from jarvis import assistant_outcomes as outcomes
+        value=self.state.evidence({'status':'ok','data':{'events':[
+            {'event_handle':event,'equivalent_event_handles':list(equivalents)}]}})
+        outcomes.record_call('calendar_lookup',{'query_reference':query},value,[1],self.state,source_read=True,effect='read')
+
+    async def test_removal_requires_owned_dated_read_and_exposes_separate_duplicate_reference(self):
+        from jarvis import assistant_governed_operations as governed
+        query,_=self.dated_operation('remove_one_calendar_occurrence_draft')
+        original=self.dated_event('original','Fixture rehearsal')
+        duplicate=self.dated_event('duplicate','Fixture duplicate rehearsal')
+        unrelated=self.dated_event('unrelated','Another stored event')
+        request={'operation':'delete','event_handle':duplicate,'changes':{},'recurrence_scope':'single'}
+        with self.assertRaises(ToolError) as missing:
+            governed.require_matching_family('calendar_change_preview',request,[1],self.state,'governed_operation')
+        self.assertEqual(missing.exception.code,'dated_target_read_required')
+        self.assertEqual(self.tools.exposed('calendar_change_preview',self.state)['primary_work_bindings'],[])
+        self.dated_observation(query,original,[duplicate])
+        exposed=self.tools.exposed('calendar_change_preview',self.state)
+        self.assertEqual(exposed['primary_work_bindings'],[[1]])
+        self.assertEqual(set(exposed['function']['parameters']['properties']['event_handle']['enum']),{original,duplicate})
+        targets={row['event_handle']:row for row in governed.calendar_edit_targets(self.state)}
+        self.assertEqual(targets[duplicate]['title'],'Fixture duplicate rehearsal')
+        self.assertEqual(targets[duplicate]['equivalent_occurrence_handles'],[original])
+        self.assertEqual(targets[original]['equivalent_occurrence_handles'],[duplicate])
+        self.assertEqual(self.state.get(targets[duplicate]['source_handle'],'source')['entity'],'calendar.familiekalender')
+        governed.require_matching_family('calendar_change_preview',request,[1],self.state,'governed_operation')
+        with self.assertRaises(ToolError) as unowned:
+            governed.require_matching_family('calendar_change_preview',{**request,'event_handle':unrelated},[1],self.state,'governed_operation')
+        self.assertEqual(unowned.exception.code,'dated_target_not_owned')
+        from jarvis import assistant_outcomes as outcomes
+        failed={'status':'unavailable','data':{},'error':{'code':'source_unavailable'}}
+        outcomes.record_call('calendar_lookup',{'query_reference':query},failed,[1],self.state,source_read=True,effect='read')
+        self.assertEqual(governed.calendar_edit_targets(self.state),[])
+        self.assertEqual(self.tools.exposed('calendar_change_preview',self.state)['primary_work_bindings'],[])
+        self.assertFalse(self.state.pending);self.assertFalse(self.state.receipts)
+
+    async def test_calendar_preview_rejects_occurrence_from_another_source(self):
+        source=self.state.handle('source',{'entity':'calendar.familiekalender'})
+        event=self.dated_event('same-key-in-another-source','Fixture rehearsal','calendar.other')
+        request={'operation':'delete','source_handle':source,'event_handle':event,'changes':{},'recurrence_scope':'single'}
+        with patch.object(self.tools.sources,'calendar_read',new_callable=AsyncMock) as read:
+            with self.assertRaises(ToolError) as denied:await self.call('calendar_change_preview',request)
+            read.assert_not_awaited()
+        self.assertEqual(denied.exception.code,'calendar_target_source_mismatch')
+        self.assertFalse(self.state.pending);self.assertFalse(self.state.receipts)
+
+    async def test_occurrence_admission_receives_only_current_same_time_alternatives(self):
+        from jarvis import assistant_outcomes as outcomes
+        query,_=self.dated_operation('remove_one_calendar_occurrence_draft')
+        original=self.dated_event('one','Fixture rehearsal')
+        duplicate=self.dated_event('two','Another fixture rehearsal')
+        self.dated_event('unread','Unobserved fixture rehearsal')
+        value=self.state.evidence({'status':'ok','data':{'events':[
+            {'event_handle':original},{'event_handle':duplicate}]}})
+        outcomes.record_call('calendar_lookup',{'query_reference':query},value,[1],self.state,source_read=True,effect='read')
+        runtime=AssistantCoordinator(self.f.a);self.addAsyncCleanup(runtime.close)
+        checker=Mock(return_value={'allowed':False,'reason':'ambiguous'})
+        self.f.a.provider.admit_assistant_operation=checker
+        request={'operation':'delete','source_handle':self.state.handle('source',{'entity':'calendar.familiekalender'}),
+            'event_handle':original,'changes':{},'recurrence_scope':'single'}
+        with calendar_scope({'actor':'account','read':True,'write':True}):
+            with self.assertRaises(ToolError) as denied:await runtime.admit_tool('calendar_change_preview',request,self.state)
+        self.assertEqual(denied.exception.code,'operation_not_requested')
+        self.assertTrue(denied.exception.needs_user)
+        self.assertEqual(denied.exception.missing,['event_handle'])
+        related=checker.call_args.kwargs['proposal']['other_occurrences_at_same_time']
+        self.assertEqual([item['title'] for item in related],['Another fixture rehearsal'])
+        self.assertFalse(self.state.pending);self.assertFalse(self.state.receipts)
+
+    async def test_retained_reconsideration_retires_only_the_denied_family_for_its_owner(self):
+        from test_assistant_outcomes import goal,session
+        from jarvis import assistant_governed_operations as governed
+        from jarvis import assistant_outcomes as outcomes
+        state=session(goal('Manage the supplied detail',work='governed_operation',evidence='operation_results'),
+            goal('Save a separate report',work='governed_operation',evidence='operation_results'))
+        state.turn['primary_focus_enabled']=True
+        governed.begin(state,['manage_retained_detail','save_new_detail'])
+        bindings=[[1],[2]]
+        self.assertEqual(governed.compatible_bindings('remember_detail',bindings,state),bindings)
+        self.assertEqual(governed.compatible_bindings('correct_detail',bindings,state),[[1]])
+        self.assertEqual(governed.compatible_bindings('forget_detail',bindings,state),[])
+        governed.retire_retained_proposal(state,1,'remember_detail',{})
+        denied={'status':'forbidden','error':{'code':'retained_operation_mismatch'}}
+        outcomes.record_call('remember_detail',{},denied,[1],state,source_read=False,effect='governed_memory_write')
+        self.assertEqual(governed.compatible_bindings('remember_detail',bindings,state),[[2]])
+        self.assertEqual(governed.compatible_bindings('correct_detail',bindings,state),[[1]])
+        self.assertEqual(outcomes.possible_results(state),{1:[],2:[]})
+        self.assertEqual(outcomes.progress(state)[0]['operation_target_workflow']['target_reader'],'memory_search')
+        self.assertNotIn('operation_target_workflow',outcomes.progress(state)[1])
+        with self.assertRaises(ToolError):
+            governed.require_matching_family('remember_detail',{},[1],state,'governed_operation')
+        governed.require_matching_family('correct_detail',{},[1],state,'governed_operation')
+        empty={'status':'ok_empty','data':{'memories':[]}}
+        outcomes.record_call('memory_search',{},empty,[1],state,source_read=True,effect='read')
+        self.assertEqual(outcomes.possible_results(state),{1:['needs_user'],2:[]})
+        governed.retire_retained_proposal(state,1,'correct_detail',{})
+        outcomes.record_call('correct_detail',{},denied,[1],state,source_read=False,effect='governed_memory_write')
+        self.assertEqual(governed.allowed_families(state,1),set())
+        self.assertEqual(governed.allowed_families(state,2),{'save_new_detail'})
+        self.assertEqual(outcomes.possible_results(state),{1:['blocked'],2:[]})
+        self.assertFalse(state.receipts)
+        self.assertFalse(state.pending)
+
+    async def test_current_summary_deletion_has_its_own_operation_family_and_scope(self):
+        from test_assistant_outcomes import goal,session
+        from test_assistant_primary import provider
+        from jarvis import assistant_governed_operations as governed
+        from jarvis.assistant_protocol import validate
+        self.f.a.provider=provider('qwen9b_primary_v10')
+        tools=AssistantTools(self.f.a)
+        state=session(goal('Forget this chat summary',work='governed_operation',evidence='operation_results'))
+        state.turn['primary_focus_enabled']=True
+        governed.begin(state,[governed.FORGET_CURRENT_SUMMARY])
+        parameters=tools.exposed('assistant_settings',state)['function']['parameters']
+        forget={'operation':'forget_summary','setting':'conversation'}
+        validate(forget,parameters)
+        governed.require_matching_family('assistant_settings',forget,[1],state,'governed_operation')
+        for arguments in ({**forget,'setting':'unrelated'},
+                {'operation':'preview_change','setting':'enabled','value':'off'}):
+            with self.subTest(arguments=arguments):
+                with self.assertRaises(ToolError):validate(arguments,parameters)
+                with self.assertRaises(ToolError):
+                    governed.require_matching_family('assistant_settings',arguments,[1],state,'governed_operation')
+        governed.begin(state,['forget_selected_detail'])
+        with self.assertRaises(ToolError):
+            governed.require_matching_family('assistant_settings',forget,[1],state,'governed_operation')
+        self.assertFalse(state.receipts)
+
+    async def test_appointment_readiness_preview_requires_its_own_current_event(self):
+        from jarvis import assistant_governed_operations as governed
+        query,_=self.dated_operation('appointment_readiness_draft')
+        event=self.dated_event('observed','Fixture rehearsal')
+        other=self.dated_event('other','Unobserved fixture')
+        with self.assertRaises(ToolError):
+            governed.require_matching_family('preparation_report_preview',{'event_handle':event},
+                [1],self.state,'governed_operation')
+        self.dated_observation(query,event)
+        governed.require_matching_family('preparation_report_preview',{'event_handle':event},
+            [1],self.state,'governed_operation')
+        with self.assertRaises(ToolError):
+            governed.require_matching_family('preparation_report_preview',{'event_handle':other},
+                [1],self.state,'governed_operation')
+        definition=self.tools.exposed('preparation_report_preview',self.state)
+        self.assertEqual(definition['function']['parameters']['properties']['event_handle']['enum'],[event])
+        self.assertEqual(definition['primary_work_bindings'],[[1]])
+        self.assertFalse(self.state.pending)
+
+    async def test_append_admission_compares_only_active_details_for_the_exact_subject(self):
+        from test_assistant_primary import provider
+        self.f.a.provider=provider('qwen9b_primary_v10')
+        runtime=AssistantCoordinator(self.f.a);self.addAsyncCleanup(runtime.close)
+        previous='Benny prefers driving to the airport.'
+        store_record(self.f.store,previous)
+        store_record(self.f.store,'Mia prefers the airport bus.',subjects=['mia'])
+        store_record(self.f.store,'Benny once preferred an airport taxi.',valid_until='2026-01-01T00:00:00+00:00')
+        self.turn('Benny now prefers public transport to the airport instead of driving.')
+        self.state.turn['primary_focus_enabled']=True
+        self.f.a.provider.admit_assistant_operation=Mock(return_value={'allowed':False,'reason':'proposal_mismatch'})
+        arguments={'source_quote':self.state.turn['text'],'member_ids':['benny'],'kind':'preference'}
+        before=self.f.store.memories(include_historical=True)
+        with calendar_scope({'actor':'account','read':True,'write':True}):
+            with self.assertRaises(ToolError) as denied:await runtime.admit_tool('remember_detail',arguments,self.state)
+        self.assertEqual(denied.exception.code,'operation_not_requested')
+        proposal=self.f.a.provider.admit_assistant_operation.call_args.kwargs['proposal']
+        self.assertEqual(proposal['related_active_details'],[{'quote':previous,'subjects':['benny'],'kind':'preference'}])
+        self.assertEqual(self.f.store.memories(include_historical=True),before)
+        self.assertFalse(self.state.pending);self.assertFalse(self.state.receipts)
+
+    async def test_before_event_reminder_calculates_local_due_from_its_own_read(self):
+        from jarvis import assistant_outcomes as outcomes
+        self.turn('Remind me before the fixture rehearsal.');self.state.introduced='benny'
+        query,invocation=self.dated_operation('reminder_draft')
+        event=self.dated_event('rehearsal','Fixture rehearsal')
+        store=SimpleNamespace(lock=RLock(),_load=Mock(return_value={'items':[]}),_save=Mock())
+        self.f.c.personal_reminders=store
+        self.f.a.provider.admit_assistant_operation=Mock(return_value={'allowed':True,'reason':'requested'})
+        runtime=AssistantCoordinator(self.f.a);self.addAsyncCleanup(runtime.close)
+        args={'event_handle':event,'minutes_before':20,'source_quote':self.state.turn['text'],
+            'content':'Take the instrument','member_id':'@speaker'}
+        with calendar_scope({'actor':'account','read':True,'write':True}):
+            with self.assertRaises(ToolError) as denied:
+                await runtime.tools.execute('reminder_preview_before_event',args,self.state,invocation=invocation)
+            self.assertEqual(denied.exception.code,'dated_target_read_required')
+            self.dated_observation(query,event)
+            recipient=runtime.tools.exposed('reminder_preview_before_event',self.state)['function']['parameters']['properties']['member_id']
+            self.assertIn('@speaker',recipient['enum'])
+            self.assertNotIn('enum',runtime.tools.native_finish(self.state,canonical=True)['function']['parameters']['properties']['answer'])
+            await runtime.admit_tool('reminder_preview_before_event',args,self.state)
+            observed=await runtime.tools.execute('reminder_preview_before_event',args,self.state,invocation=invocation)
+        self.assertEqual(observed['status'],'needs_confirmation')
+        self.assertEqual(observed['data']['validated_draft_fields']['scheduled_at'],'2026-11-09T23:50:00+01:00')
+        self.assertEqual(observed['data']['validated_draft_fields']['lead_minutes'],20)
+        proposal=self.f.a.provider.admit_assistant_operation.call_args.kwargs['proposal']
+        self.assertEqual(proposal['checked_event_relative_clock']['scheduled_at'],'2026-11-09T23:50:00+01:00')
+        self.assertEqual(proposal['resolved_recipient_member_id'],'benny')
+        self.assertFalse(observed['data']['reminder_write_performed'])
+        outcomes.record_call('reminder_preview_before_event',args,observed,[1],self.state,source_read=False,effect='draft')
+        captions=runtime.tools.native_finish(self.state,canonical=True)['function']['parameters']['properties']['answer']['enum']
+        self.assertEqual(captions,['The reminder draft is ready for review.','Please review this reminder draft.'])
+        self.state.turn['required_user_input']={'outcome_ids':[1]}
+        from jarvis.assistant_governed_operations import reminder_review_captions
+        self.assertEqual(reminder_review_captions(self.state,self.f.a.clock()),[])
+        self.state.turn.pop('required_user_input')
+        self.state.turn['id']='different-turn'
+        self.assertNotIn('enum',runtime.tools.native_finish(self.state,canonical=True)['function']['parameters']['properties']['answer'])
+        store._save.assert_not_called();self.assertFalse(self.state.receipts)
+
+    async def test_failed_intervening_turn_withholds_older_calendar_confirmation(self):
+        from test_assistant_primary import provider
+        self.f.a.provider=provider('qwen9b_primary_v10')
+        runtime=AssistantCoordinator(self.f.a);self.addAsyncCleanup(runtime.close)
+        async def unused():raise AssertionError('Legacy router invoked')
+        with calendar_scope({'actor':'account','read':True,'write':True}):
+            _,state=runtime.state('review-scope','phone')
+            handle=state.handle('pending',{'kind':'calendar'})
+            state.pending[handle]={'kind':'calendar','expires':self.f.a.clock()+600,'summary':'One occurrence',
+                'binding':state.binding,'created_turn_id':'prior','payload':{}}
+            state.last_answer={'reviewed_pending_handles':[handle],'host_review_displayed':True}
+            self.assertEqual(runtime.tools.confirmable_pending(state),[handle])
+            runtime.turn=AsyncMock(side_effect=TimeoutError('Intervening fictional request'))
+            out=await runtime.process(unused(),'Actually, all following occurrences.','review-scope','phone')
+            self.assertEqual(out['status'],'unavailable')
+            self.assertIn(handle,state.pending)
+            self.assertFalse(runtime.tools.confirmable_pending(state))
+            with self.assertRaises(ToolError) as denied:
+                await runtime.admit_tool('action_confirm',{'pending_handle':handle,'user_confirmation_quote':'yes'},state)
+        self.assertEqual(denied.exception.code,'proposal_not_reviewed')
+        self.assertFalse(state.receipts)
+
+    async def test_removal_review_cannot_offer_a_field_revision(self):
+        from test_assistant_primary import provider
+        from jarvis.assistant_agent_api import pending_context
+        self.f.a.provider=provider('qwen9b_primary_v10')
+        tools=AssistantTools(self.f.a)
+        handle=self.state.handle('pending',{'kind':'calendar'})
+        arguments={'operation':'delete','recurrence_scope':'single','changes':{}}
+        self.state.pending[handle]={'kind':'calendar','expires':self.f.a.clock()+600,'summary':'One occurrence',
+            'binding':self.state.binding,'payload':{'assistant_arguments':arguments}}
+        self.state.last_answer={'reviewed_pending_handles':[handle]}
+        self.assertEqual(tools.confirmable_pending(self.state),[handle])
+        self.assertNotIn('calendar_preview_revise',tools.capability_names(self.state))
+        policy=pending_context(tools,self.state)[0]
+        self.assertFalse(policy['draft_fields_editable']);self.assertFalse(policy['series_edit_supported'])
+        arguments['operation']='update'
+        self.assertIn('calendar_preview_revise',tools.capability_names(self.state))
+        self.assertEqual(tools.revisable_calendar_drafts(self.state),[handle])
+
+    async def test_kit_localisations_preserve_source_items_and_do_not_invent_unknown_translations(self):
+        raw=self.f.p._data['activity_profiles'][0]
+        raw['equipment']=['instrument','sheet music','Special custom case']
+        before=deepcopy(raw)
+        out=await self.call('activity_read',{'member_id':'mia'})
+        activity=out['data']['activities'][0]
+        self.assertEqual(activity['equipment'],before['equipment'])
+        self.assertEqual(activity['equipment_labels'],[
+            {'source':'instrument','en-GB':'instrument','nb-NO':'instrument','nn-NO':'instrument'},
+            {'source':'sheet music','en-GB':'sheet music','nb-NO':'noter','nn-NO':'notar'}])
+        event=self.tools.sources.event(self.f.event,'calendar.familiekalender',None)
+        self.assertEqual(event['usual_activity']['equipment_labels'],activity['equipment_labels'])
+        self.assertEqual(raw,before)
+
+    async def test_stewardship_minutes_set_expiry_after_authorized_activation(self):
+        from datetime import timedelta
+        from jarvis.homeassistant.stewardship import SQLiteStewardshipStore, StewardshipController, StewardshipPolicy
+
+        now = datetime(2026, 11, 2, 12, tzinfo=timezone.utc)
+        client = SimpleNamespace(get_states=AsyncMock(return_value=[]))
+        assembler = Mock()
+        assembler.assemble.return_value = SimpleNamespace(entities=())
+        for minutes, needs_confirmation in ((2880, False), (95, True)):
+            with self.subTest(minutes=minutes, needs_confirmation=needs_confirmation):
+                store = SQLiteStewardshipStore(':memory:')
+                self.addCleanup(store.close)
+                self.f.c.stewardship = StewardshipController(
+                    client, assembler, self.gate, store,
+                    StewardshipPolicy(require_confirmation=needs_confirmation), clock=lambda: now,
+                )
+                self.turn('Activate vacation mode.')
+                args = {'operation': 'activate', 'mode': 'vacation', 'duration_minutes': minutes}
+
+                with self.assertRaises(ToolError) as denied:
+                    await self.call('stewardship', args, write=False)
+                self.assertEqual(denied.exception.code, 'write_forbidden')
+                self.assertIsNone(store.active())
+
+                self.turn('Activate vacation mode with the requested duration.')
+                result = await self.call('stewardship', args)
+                if needs_confirmation:
+                    self.assertEqual(result['status'], 'needs_confirmation')
+                    self.assertIsNone(store.active())
+                    self.turn('yes')
+                    result = await self.call('action_confirm', {
+                        'pending_handle': result['data']['pending_handle'], 'user_confirmation_quote': 'yes',
+                    })
+
+                self.assertEqual(result['receipt']['status'], 'confirmed')
+                mode = store.active()
+                self.assertEqual(mode.name, 'vacation')
+                self.assertEqual(mode.expires_at, (now + timedelta(minutes=minutes)).isoformat())
+        self.assertEqual(self.gate.calls, [])
+
+    async def test_home_control_uses_existing_gateway_not_calendar_write_permission(self):
+        out=await self.call('home_action',self.home_args(),read=False,write=False)
+        self.assertEqual(len(self.gate.calls),1);self.assertEqual(out['receipt']['status'],'confirmed')
+
+    async def test_home_confirmation_keeps_gateway_authority_without_calendar_write_access(self):
+        from unittest.mock import AsyncMock
+        self.gate.request=lambda p:{'status':'requires_confirmation','token':'fake','summary':'Turn off demo'}
+        self.gate.confirm=AsyncMock(return_value={'status':'success','completion_pending':True})
+        preview=await self.call('home_action',self.home_args(),read=False,write=False)
+        self.turn('yes')
+        out=await self.call('action_confirm',{'pending_handle':preview['data']['pending_handle'],'user_confirmation_quote':'yes'},read=False,write=False)
+        self.assertEqual(self.gate.confirm.await_count,1)
+        self.assertEqual(out['receipt']['status'],'sent')
+
+    async def test_real_confirmed_gateway_acknowledges_only_the_reviewed_lock(self):
+        from jarvis.assistant_qualifications import validate_reported_lock_completion
+        from jarvis.homeassistant.action_gateway import ConfirmedHomeAssistantActionGateway
+        from jarvis.homeassistant.capability_gateway import HomeAssistantCapabilityGateway
+        from jarvis.homeassistant.pending_actions import PendingActionStore
+        from jarvis.homeassistant.risk_policy import HomeAssistantRiskPolicy
+        from jarvis.models.home_assistant_gateway import HomeAssistantCapabilityCatalog,HomeAssistantServiceDefinition
+        target='lock.side_door'
+        entities=frozenset({target})
+        self.f.c.proactive_allowed_entities=(*self.f.c.proactive_allowed_entities,target)
+        self.tools=AssistantTools(self.f.a)
+        client=SimpleNamespace(call_service=AsyncMock())
+        cap=HomeAssistantCapabilityGateway(HomeAssistantCapabilityCatalog(
+            (HomeAssistantServiceDefinition('lock','unlock'),),entities))
+        risk=HomeAssistantRiskPolicy(high_impact={'lock.unlock'},allowed_entities=entities)
+        self.f.c.home_assistant_action_gateway=ConfirmedHomeAssistantActionGateway(cap,risk,PendingActionStore(),client)
+        args={'domain':'lock','service':'unlock','entity_handles':[self.state.handle('entity',target)],'service_data':{}}
+        preview=await self.call('home_action',args)
+        self.assertEqual(preview['status'],'needs_confirmation')
+        client.call_service.assert_not_awaited()
+        self.turn('yes')
+        result=await self.call('action_confirm',{'pending_handle':preview['data']['pending_handle'],'user_confirmation_quote':'yes'})
+        client.call_service.assert_awaited_once_with('lock','unlock',{'entity_id':target})
+        receipt=result['receipt']
+        validate_reported_lock_completion('I unlocked the side door.',[(0,receipt)],{target},[])
+        with self.assertRaises(ToolError):
+            validate_reported_lock_completion('I unlocked the back door.',[(0,receipt)],{target},[])
+
+    async def test_history_queries_only_permitted_discovered_entities(self):
+        from unittest.mock import AsyncMock
+        self.f.client.get_targeted_history=AsyncMock(return_value=[[{'entity_id':'light.demo','state':'off','last_changed':'2026-10-29T10:00:00+01:00'}]])
+        handle=self.state.handle('entity','light.demo')
+        out=await self.call('home_read',{'entity_handles':[handle],'history_start':'2026-10-29T09:00:00+01:00','history_end':'2026-10-29T11:00:00+01:00'})
+        self.assertEqual(out['data']['history'][0]['state'],'off')
+        self.assertEqual(self.f.client.get_targeted_history.call_args.args[0],['light.demo'])
+
+    async def test_history_rejects_unexpected_entity_in_source_response(self):
+        from unittest.mock import AsyncMock
+        self.f.client.get_targeted_history=AsyncMock(return_value=[[{'entity_id':'sensor.private','state':'secret'}]])
+        with self.assertRaises(ToolError):
+            await self.call('home_read',{'entity_handles':[self.state.handle('entity','light.demo')],
+                'history_start':'2026-10-29T09:00:00+01:00','history_end':'2026-10-29T11:00:00+01:00'})
+
+    async def test_same_effect_is_not_executed_twice_in_one_turn(self):
+        args=self.home_args()
+        a=await self.call('home_action',args);b=await self.call('home_action',args)
+        self.assertEqual(len(self.gate.calls),1);self.assertEqual(a['receipt']['operation_id'],b['receipt']['operation_id'])
+
+    async def test_lost_receipt_is_not_blindly_retried(self):
+        self.gate.fail=True;args=self.home_args()
+        with self.assertRaises(TimeoutError):await self.call('home_action',args)
+        out=await self.call('home_action',args)
+        self.assertEqual(len(self.gate.calls),1);self.assertEqual(out['status'],'partial')
+        self.assertFalse(out.get('receipt'))
+
+    async def test_explicit_apply_confirmation_with_lost_response_is_sent_only_once(self):
+        self.gate.request=lambda p:{'status':'requires_confirmation','token':'fake','summary':'Turn off demo light'}
+        self.gate.confirm=AsyncMock(side_effect=TimeoutError('Lost response after sending'))
+        preview=await self.call('home_action',self.home_args())
+        self.turn('Please apply that change.')
+        args={'pending_handle':preview['data']['pending_handle'],'user_confirmation_quote':'Please apply that change.'}
+        with self.assertRaises(TimeoutError):await self.call('action_confirm',args)
+        out=await self.call('action_confirm',args)
+        self.assertEqual(self.gate.confirm.await_count,1);self.assertEqual(out['status'],'partial')
+        self.assertFalse(out.get('receipt'))
+
+    async def test_quoted_confirmation_fragment_does_not_grant_approval(self):
+        self.gate.request=lambda p:{'status':'requires_confirmation','token':'fake','summary':'Turn off demo light'}
+        self.gate.confirm=AsyncMock(return_value={'status':'success'})
+        preview=await self.call('home_action',self.home_args())
+        self.turn('What does "please apply that change" mean?')
+        with self.assertRaises(ToolError):await self.call('action_confirm',{
+            'pending_handle':preview['data']['pending_handle'],'user_confirmation_quote':'please apply that change'})
+        self.gate.confirm.assert_not_awaited()
+
+    async def test_dispatched_but_unfinished_action_is_not_confirmed_complete(self):
+        self.gate.sent=True
+        out=await self.call('home_action',self.home_args())
+        self.assertEqual(out['receipt']['status'],'sent');self.assertEqual(out['status'],'partial')
+
+    async def test_target_override_cannot_reach_gateway(self):
+        args=self.home_args();args['service_data']={'entity_id':'lock.private'}
+        self.gate.request=Mock(return_value={'status':'forbidden','reason_code':'fictional_denial'})
+        for _ in range(2):
+            with self.assertRaises(ToolError) as caught:await self.call('home_action',args)
+            self.assertEqual(caught.exception.code,'target_override')
+            self.assertFalse(self.state.effects)
+        self.gate.request.assert_not_called()
+        denied=await self.call('home_action',self.home_args())
+        self.assertEqual(denied['status'],'forbidden')
+        self.gate.request.assert_called_once()
+        self.assertFalse(self.gate.calls)
+        self.assertFalse(self.state.receipts)
+
+    async def test_forged_entity_handle_cannot_reach_gateway(self):
+        args=self.home_args();args['entity_handles']=['entity_forged']
+        with self.assertRaises(ToolError):await self.call('home_action',args)
+        self.assertEqual(self.gate.calls,[])
+
+    async def test_memory_write_requires_grounded_current_quote(self):
+        with self.assertRaises(ToolError):
+            await self.call('memory_change',{'operation':'remember','kind':'fact','member_ids':['mia'],'source_quote':'Mia swims every day.'})
+        self.assertEqual(self.f.store.memories(),[])
+
+    async def test_correction_cancels_delayed_capture_of_replaced_quote(self):
+        from test_companion_memory import context,record
+        old='Benny prefers trains.';new='Benny now prefers driving.'
+        target=store_record(self.f.store,old,subjects=['benny'],topic='travel')
+        old_job_id=self.f.store.enqueue(old,context(conversation='delayed-other-chat'))
+        stale_job=self.f.store.next_job(old_job_id)
+        correction_id=self.f.store.enqueue(new,context(correct_memory=target))
+        correction=self.f.store.next_job(correction_id)
+        self.assertTrue(self.f.store.finish(correction,[record(new)]))
+        self.assertEqual(self.f.store.finish(stale_job,[record(old)]),[])
+        self.assertEqual([r['quote'] for r in self.f.store.memories()],[new])
+
+    async def test_correction_cannot_credit_an_unrelated_duplicate_after_no_write(self):
+        from jarvis.assistant_actions import ActionTools
+        old='Benny prefers trains.'
+        replacement='Benny now prefers driving.'
+        target=store_record(self.f.store,old,subjects=['benny'],topic='travel')
+        duplicate=store_record(self.f.store,replacement,subjects=['benny'],topic='travel')
+        self.assertNotEqual(target,duplicate)
+        self.turn(replacement)
+        with calendar_scope({'actor':'account','read':True,'write':True}),patch.object(self.f.store,'enqueue',return_value=None):
+            with self.assertRaises(ToolError) as caught:
+                ActionTools(self.f.a,self.tools.sources).save_memory(
+                    {'quote':replacement,'subjects':['benny']},self.state,correction=target)
+        self.assertEqual(caught.exception.code,'memory_correction_not_proven')
+        self.assertFalse(self.state.receipts)
+        self.assertEqual({row['id']:row['quote'] for row in self.f.store.memories()},{target:old,duplicate:replacement})
+
+    async def test_declared_memory_replacement_blocks_append_before_tracking_and_replaces_one_real_fixture_row(self):
+        from jarvis import assistant_governed_operations as governed,assistant_outcomes as outcomes,assistant_queries as queries
+        from test_assistant_outcomes import goal
+        from test_assistant_primary import provider
+        self.f.a.provider=provider('qwen9b_primary_v10')
+        self.tools=AssistantTools(self.f.a)
+        prior='Benny prefers driving to the airport.'
+        replacement='Benny now prefers the airport bus.'
+        original=store_record(self.f.store,prior,subjects=['benny'],topic='airport')
+        self.turn(replacement)
+        self.state.turn.update(primary_focus_enabled=True,outcome_ledger_enabled=True)
+        outcomes.accept({'reply_language':'en-GB','requested_presentation':'none',
+            'goals':[goal('Replace a selected preference',work='governed_operation',evidence='operation_results')]},self.state)
+        queries.begin(self.state,[{'kind':'none'}],self.tools.calendar_query_schema(self.state))
+        governed.begin(self.state,['replace_selected_detail'])
+        invocation=queries.ReadInvocation.current(self.state,[1])
+        with calendar_scope({'actor':'account','read':True,'write':True}):
+            with self.assertRaises(ToolError) as denied:
+                await self.tools.execute('remember_detail',{'kind':'preference','member_ids':['benny'],
+                    'source_quote':replacement},self.state,invocation=invocation)
+            self.assertEqual(denied.exception.code,'outcome_operation_kind_mismatch')
+            self.assertFalse(self.state.effects);self.assertFalse(self.state.receipts)
+            self.assertEqual([row['quote'] for row in self.f.store.memories()],[prior])
+            read=await self.tools.execute('memory_search',{'query':'airport','member_ids':['benny']},
+                self.state,invocation=invocation)
+            handle=read['data']['memories'][0]['memory_handle']
+            saved=await self.tools.execute('correct_detail',{'source_quote':replacement,'memory_handle':handle},
+                self.state,invocation=invocation)
+        self.assertEqual(saved['receipt']['result']['operation'],'replaced_selected_record')
+        self.assertEqual([(row['id'],row['quote']) for row in self.f.store.memories()],[(original,replacement)])
+
+    async def test_named_reply_attributes_earlier_preference_without_identifying_speaker(self):
+        quote='I prefer high fidelity when listening to music.'
+        handle=self.state.handle('statement',{'text':quote,'clock':self.f.a.clock(),'recorded_at':self.f.a.now().isoformat()})
+        self.turn('Benny')
+        out=await self.call('memory_change',{'operation':'remember','kind':'preference','member_ids':['benny'],
+                            'statement_handle':handle,'source_quote':quote})
+        self.assertEqual(out['receipt']['status'],'confirmed')
+        self.assertEqual(self.f.store.memories()[0]['subjects'],['benny'])
+        self.assertIsNone(self.state.introduced)
+
+    async def test_active_memory_draft_reuses_exact_source_binding_for_named_reply(self):
+        text='I prefer high fidelity when listening to music.'
+        handle=self.state.handle('statement',{'text':text,'clock':self.f.a.clock(),'recorded_at':self.f.a.now().isoformat()})
+        self.state.awaiting={'operation':'memory_change','arguments':{'source_quote':text},
+            'source_statement':{'statement_handle':handle},'expires':self.f.a.clock()+1200}
+        self.turn('Benny')
+        out=await self.call('memory_change',{'operation':'remember','kind':'preference','member_ids':['benny'],'source_quote':text})
+        self.assertEqual(out['receipt']['status'],'confirmed')
+        self.assertEqual(self.f.store.memories()[0]['subjects'],['benny'])
+        self.assertIsNone(self.state.introduced)
+
+    async def test_model_cannot_guess_first_person_preference_owner_from_roster(self):
+        self.turn('I prefer high fidelity when listening to music.')
+        with self.assertRaisesRegex(ToolError,'Do not guess'):
+            await self.call('memory_change',{'operation':'remember','kind':'preference','member_ids':['benny'],
+                'source_quote':self.state.turn['text']})
+        self.assertEqual(self.f.store.memories(),[])
+
+    async def test_old_statement_cannot_be_reassigned_without_current_named_clarification(self):
+        handle=self.state.handle('statement',{'text':'I prefer trains.','clock':self.f.a.clock(),'recorded_at':self.f.a.now().isoformat()})
+        self.turn('What does Mia have tomorrow?')
+        with self.assertRaises(ToolError):
+            await self.call('memory_change',{'operation':'remember','kind':'preference','member_ids':['benny'],
+                'statement_handle':handle,'source_quote':'I prefer trains.'})
+        self.assertEqual(self.f.store.memories(),[])
+
+    async def test_named_reply_cannot_turn_earlier_question_into_a_fact(self):
+        handle=self.state.handle('statement',{'text':'Do I prefer trains?','clock':self.f.a.clock(),'recorded_at':self.f.a.now().isoformat()})
+        self.turn('Benny')
+        with self.assertRaises(ToolError):
+            await self.call('memory_change',{'operation':'remember','kind':'preference','member_ids':['benny'],
+                'statement_handle':handle,'source_quote':'Do I prefer trains?'})
+
+    async def test_bare_name_is_not_a_speaker_introduction(self):
+        self.turn('Benny')
+        with self.assertRaises(ToolError):
+            await self.call('assistant_context',{'operation':'introduce','member_id':'benny','source_quote':'Benny'})
+        self.assertIsNone(self.state.introduced)
+
+    async def test_memory_correction_is_exact_and_preserves_other_records(self):
+        store_record(self.f.store,'Benny prefers trains.',subjects=['benny'],topic='travel')
+        store_record(self.f.store,'Mia likes music.',subjects=['mia'],topic='music')
+        found=await self.call('memory_search',{'query':'trains','member_ids':['benny']})
+        target=found['data']['memories'][0]['memory_handle']
+        self.turn('Benny now prefers driving instead of trains.')
+        preview=await self.call('memory_change',{'operation':'correct','kind':'preference','member_ids':['benny'],
+                    'memory_handle':target,'source_quote':self.state.turn['text']})
+        self.assertEqual(preview['receipt']['status'],'confirmed');rows=self.f.store.memories()
+        self.assertTrue(any(r['quote']=='Mia likes music.' for r in rows))
+        self.assertTrue(any(r['quote']=='Benny now prefers driving instead of trains.' for r in rows))
+
+    async def test_confirmation_must_be_a_current_explicit_user_approval(self):
+        store_record(self.f.store,'Benny prefers trains.',subjects=['benny'],topic='travel')
+        found=await self.call('memory_search',{'query':'trains','member_ids':['benny']})
+        preview=await self.call('forget_all_learned_memories',{})
+        self.turn('What does yes mean?')
+        with self.assertRaises(ToolError):
+            await self.call('action_confirm',{'pending_handle':preview['data']['pending_handle'],'user_confirmation_quote':'What does yes mean?'})
+        self.assertEqual(len(self.f.store.memories()),1)
+
+    async def test_profile_change_invalidates_pending_approval(self):
+        store_record(self.f.store,'Benny prefers trains.',subjects=['benny'],topic='travel')
+        found=await self.call('memory_search',{'query':'trains','member_ids':['benny']})
+        preview=await self.call('forget_all_learned_memories',{})
+        self.f.p._data['revision']+=1;self.turn('yes')
+        with self.assertRaises(ToolError):
+            await self.call('action_confirm',{'pending_handle':preview['data']['pending_handle'],'user_confirmation_quote':'yes'})
+        self.assertEqual(len(self.f.store.memories()),1)
+
+    async def test_bulk_forget_cancels_pending_captures_but_keeps_profile_and_legacy_stores(self):
+        from copy import deepcopy
+        original_profile=deepcopy(self.f.p._data)
+        legacy,record=self.legacy_memory_fixture()
+        store_record(self.f.store,'Benny prefers trains.',subjects=['benny'],topic='travel')
+        job_id=self.f.store.enqueue('Benny prefers trains.',{'actor':'fixture','anchor':'2026-11-02'})
+        job=self.f.store.next_job(job_id)
+        preview=await self.call('forget_all_learned_memories',{})
+        self.assertEqual(preview['status'],'needs_confirmation');self.assertEqual(len(self.f.store.memories()),1)
+        self.turn('yes')
+        out=await self.call('action_confirm',{'pending_handle':preview['data']['pending_handle'],'user_confirmation_quote':'yes'})
+        self.assertEqual(out['receipt']['status'],'confirmed');self.assertEqual(self.f.store.memories(),[])
+        self.assertEqual(self.f.store.finish(job,[]),[])
+        self.assertEqual(self.f.store.job_counts(),{});self.assertEqual(self.f.p._data,original_profile)
+        self.assertEqual(legacy.get(record.memory_id),record)
+
+    async def test_bulk_forget_rejects_a_new_record_after_review(self):
+        store_record(self.f.store,'Benny prefers trains.',subjects=['benny'],topic='travel')
+        preview=await self.call('forget_all_learned_memories',{})
+        store_record(self.f.store,'Mia likes music.',subjects=['mia'],topic='music')
+        self.turn('yes')
+        with self.assertRaises(ToolError):
+            await self.call('action_confirm',{'pending_handle':preview['data']['pending_handle'],'user_confirmation_quote':'yes'})
+        self.assertEqual(len(self.f.store.memories()),2)
+
+    async def test_saved_report_has_confidence_for_existing_background_travel_reader(self):
+        self.turn('Benny prefers driving to the airport.')
+        out=await self.call('remember_detail',{'kind':'preference','member_ids':['benny'],'source_quote':self.state.turn['text']})
+        self.assertEqual(out['receipt']['status'],'confirmed')
+        record=self.f.store.memories()[0]
+        self.assertEqual(record['confidence'],'user_reported');self.assertEqual(record['anchor'],self.f.a.now().isoformat()[:10])
+
+    async def test_plain_subject_clarification_binds_the_original_quote_without_guessing_speaker(self):
+        original='I prefer high fidelity when listening to music'
+        statement={'text':original,'clock':self.f.a.clock(),'recorded_at':self.f.a.now().isoformat()}
+        statement['statement_handle']=self.state.handle('statement',dict(statement))
+        self.state.awaiting={'operation':'clarify','source_statement':statement,'expires':self.f.a.clock()+1200}
+        self.turn('Benny')
+        out=await self.call('remember_detail',{'source_quote':original,'kind':'preference','member_ids':['benny']})
+        self.assertEqual(out['receipt']['status'],'confirmed');self.assertIsNone(self.state.introduced)
+        self.assertEqual(self.f.store.memories()[0]['quote'],original)
+
+    async def test_calendar_change_invalidates_selected_handle(self):
+        found=await self.call('calendar_search',{'start':'2026-10-29T00:00:00+01:00','end':'2026-10-30T00:00:00+01:00','member_ids':['mia']})
+        handle=found['data']['events'][0]['event_handle']
+        self.f.client.events['calendar.familiekalender'][0]['location']='A changed place'
+        with self.assertRaises(ToolError):await self.call('calendar_read',{'event_handles':[handle]})
+
+    async def test_meal_and_both_journeys_use_reported_norwegian_quantities_and_current_route(self):
+        from copy import deepcopy
+        original=self.f.client.events['calendar.familiekalender'][0]
+        second=dict(deepcopy(original),summary='Mia gymnastics',start='2026-10-29T17:00:00+01:00',end='2026-10-29T18:30:00+01:00')
+        self.f.client.events['calendar.familiekalender'].append(second)
+        found=await self.call('calendar_window',{'start':'2026-10-29T00:00:00+01:00','end':'2026-10-30T00:00:00+01:00'})
+        route=self.state.handle('route',{'state':'available','options':[{'duration_minutes':9}],'observed_at':self.f.a.now().isoformat()})
+        self.turn('Middagen tar 45 minutter. Turen hjem tar to minutter.')
+        args={'event_handles':[r['event_handle'] for r in found['data']['events']],'route_receipts':[route],
+            'meal_minutes':45,'meal_source_quote':'45 minutter','reported_journey_minutes':2,'reported_journey_source_quote':'to minutter'}
+        out=await self.call('plan_calculate',args)
+        self.assertEqual(out['data']['total_minutes'],56);self.assertEqual(out['data']['gap_minutes'],60)
+        self.assertEqual(out['data']['remaining_minutes'],4);self.assertTrue(out['data']['journey_coverage_complete'])
+        incomplete=await self.call('plan_calculate',{k:v for k,v in args.items() if not k.startswith('reported_journey')})
+        self.assertEqual(incomplete['status'],'partial');self.assertIsNone(incomplete['data']['remaining_minutes'])
+        self.assertEqual(incomplete['data']['known_parts_remaining_minutes'],6)
+        self.assertEqual(incomplete['data']['feasibility'],'unresolved_journeys')
+        self.turn('Middagen tar 45 minutter. Turen hjem tar to minutter.')
+        with self.assertRaises(ToolError):await self.call('plan_calculate',{**args,'meal_minutes':30})
+        self.state.get(route,'route')['state']='unavailable'
+        with self.assertRaises(ToolError):await self.call('plan_calculate',args)
+
+    async def event_journey_fixture(self,venue='Elm School'):
+        self.f.a.policy.data['interactive_home_routing']={'enabled':True,'source':'Fictional approval'}
+        self.f.client.get_home_location=AsyncMock(return_value={'latitude':62.,'longitude':6.})
+        self.f.p._data['activity_profiles'][0]['usual_venue']=venue
+        self.f.client.events['calendar.familiekalender'][0].update(location='',start='2026-10-29T17:00:00+01:00',end='2026-10-29T18:30:00+01:00')
+        transport=SimpleNamespace(place=Mock(side_effect=lambda q:{'label':q,'coordinates':{'latitude':62.01,'longitude':6.01}}),
+            route=Mock(return_value={'state':'available','options':[{'duration_minutes':9}],'mode':'driving'}))
+        patched=patch('jarvis.companion_transport.EnturTransport',return_value=transport)
+        patched.start();self.addCleanup(patched.stop)
+        found=await self.call('calendar_window',{'start':'2026-10-29T00:00:00+01:00','end':'2026-10-30T00:00:00+01:00'})
+        return found['data']['events'][0]['event_handle'],transport
+
+    async def test_event_journey_compiles_the_usual_venue_route_and_departure_without_changing_it(self):
+        event,transport=await self.event_journey_fixture()
+        out=await self.call('event_journey',{'event_handle':event,'direction':'home_to_event','mode':'driving'})
+        self.assertEqual(out['status'],'ok');self.assertEqual(out['data']['venue_basis'],'usual_activity')
+        self.assertTrue(out['data']['leave_at'].endswith('16:41:00+01:00'))
+        self.assertEqual(out['data']['origin'],'saved home')
+        self.assertEqual(out['data']['arrival_allowance_minutes'],10)
+        full=self.state.get(out['data']['full_details_page_handle'],'page')
+        self.assertEqual(full['data']['departure']['leave_at'],out['data']['leave_at'])
+        self.assertEqual(self.f.client.events['calendar.familiekalender'][0]['location'],'')
+        transport.place.assert_called_once_with('Elm School')
+        self.assertFalse(transport.route.call_args.kwargs['depart_after'])
+
+    async def test_event_journey_return_leg_uses_the_event_end_and_keeps_a_route_reference(self):
+        event,transport=await self.event_journey_fixture()
+        out=await self.call('event_journey',{'event_handle':event,'direction':'event_to_home','mode':'driving'})
+        self.assertEqual(out['data']['destination'],'saved home')
+        self.state.get(out['data']['route_handle'],'route')
+        self.assertEqual(transport.route.call_args.args[2].isoformat(),'2026-10-29T18:30:00+01:00')
+        self.assertTrue(transport.route.call_args.kwargs['depart_after'])
+        self.assertNotIn('leave_at',out['data'])
+
+    async def test_event_journey_cannot_send_a_lookup_after_home_sharing_is_disabled(self):
+        event,transport=await self.event_journey_fixture()
+        self.f.a.policy.data['interactive_home_routing']['enabled']=False
+        with self.assertRaises(ToolError):await self.call('event_journey',{'event_handle':event,'direction':'home_to_event','mode':'driving'})
+        transport.place.assert_not_called();transport.route.assert_not_called()
+        self.f.client.get_home_location.assert_not_awaited()
+
+    async def test_event_journey_unavailable_route_cannot_create_a_departure_time(self):
+        event,transport=await self.event_journey_fixture()
+        transport.route.return_value={'state':'unavailable','options':[],'mode':'driving'}
+        out=await self.call('event_journey',{'event_handle':event,'direction':'home_to_event','mode':'driving'})
+        self.assertEqual(out['status'],'unavailable');self.assertNotIn('leave_at',out['data'])
+
+    async def test_event_journey_unknown_venue_is_a_clarification_before_external_lookup(self):
+        event,transport=await self.event_journey_fixture(venue='')
+        with self.assertRaises(ToolError) as raised:await self.call('event_journey',{'event_handle':event,'direction':'home_to_event','mode':'driving'})
+        self.assertEqual(raised.exception.code,'venue_unknown');self.assertTrue(raised.exception.needs_user)
+        transport.place.assert_not_called();transport.route.assert_not_called()
+
+    async def meal_fixture(self):
+        _,transport=await self.event_journey_fixture()
+        original=self.f.client.events['calendar.familiekalender'][0]
+        original.update(start='2026-10-29T15:40:00+01:00',end='2026-10-29T16:00:00+01:00')
+        self.f.client.events['calendar.familiekalender'].append(dict(deepcopy(original),summary='Mia gymnastics',
+            start='2026-10-29T17:00:00+01:00',end='2026-10-29T18:30:00+01:00',location='Gym Hall'))
+        found=await self.call('calendar_window',{'start':'2026-10-29T00:00:00+01:00','end':'2026-10-30T00:00:00+01:00'})
+        text='Can Mia fit a 45 minute dinner between these appointments?'
+        self.turn(text);self.state.utterances.append({'text':text})
+        return {'event_handles':[r['event_handle'] for r in found['data']['events']],
+            'meal_minutes':45,'meal_source_quote':'45 minute','mode':'driving'},transport
+
+    async def test_home_meal_compiles_both_legs_and_replaces_the_reported_leg(self):
+        args,transport=await self.meal_fixture()
+        first=await self.call('plan_between_events',args)
+        self.assertEqual(first['data']['remaining_minutes'],-3);self.assertEqual(transport.route.call_count,2)
+        self.assertEqual(first['data']['timing_result']['overrun_minutes'],3)
+        self.assertTrue(first['data']['timing_result']['next_venue_arrival_at'].endswith('17:03:00+01:00'))
+        self.turn('The first journey home takes 2 minutes.')
+        transport.route.reset_mock()
+        updated=await self.call('plan_between_events',{**args,'reported_journey_minutes':2,
+            'reported_journey_source_quote':'2 minutes','reported_leg':'to_home'})
+        self.assertEqual(updated['data']['total_minutes'],56);self.assertEqual(updated['data']['remaining_minutes'],4)
+        self.assertEqual(transport.route.call_count,1)
+        self.assertEqual(updated['data']['journeys']['to_home']['basis'],'user-reported estimate')
+        self.assertEqual(updated['data']['journeys']['to_home']['destination'],'home')
+        timing=updated['data']['timing_result']
+        self.assertEqual(timing['overrun_minutes'],0)
+        self.assertEqual(timing['spare_minutes_before_parking_preparation_delays'],4)
+        self.assertTrue(timing['home_arrival_at'].endswith('16:02:00+01:00'))
+        self.assertTrue(timing['meal_end_at'].endswith('16:47:00+01:00'))
+        self.assertTrue(timing['next_venue_arrival_at'].endswith('16:56:00+01:00'))
+        selected=deepcopy(self.state.last_plan)
+        with calendar_scope({'actor':'account','read':True,'write':True}):
+            await self.tools.execute('plan_between_events',args,self.state,update_plan=False)
+        self.assertEqual(self.state.last_plan,selected)
+
+    async def test_home_meal_cannot_claim_a_final_margin_with_unavailable_routes(self):
+        args,transport=await self.meal_fixture()
+        transport.route.return_value={'state':'unavailable','options':[],'mode':'driving'}
+        out=await self.call('plan_between_events',args)
+        self.assertEqual(out['status'],'partial');self.assertIsNone(out['data']['remaining_minutes'])
+        self.assertEqual(out['data']['unresolved_journey_legs'],2)
+        self.assertIsNone(out['data']['timing_result']['overrun_minutes'])
+        self.assertNotIn('next_venue_arrival_at',out['data']['timing_result'])
+
+    async def test_plan_updates_replace_each_leg_without_discarding_the_other_report(self):
+        args,transport=await self.meal_fixture()
+        await self.call('plan_between_events',args)
+        self.turn('The first journey home takes 2 minutes. The drive onwards takes 5 minutes.')
+        self.state.utterances.append({'text':self.state.turn['text']})
+        first=await self.call('update_meal_plan',{'plan_handle':self.state.last_plan['plan_handle'],
+            'leg':'before_dinner','minutes':2,'source_quote':'2 minutes'})
+        self.assertEqual(first['data']['remaining_minutes'],4)
+        transport.route.reset_mock()
+        second=await self.call('update_meal_plan',{'plan_handle':self.state.last_plan['plan_handle'],
+            'leg':'after_dinner','minutes':5,'source_quote':'5 minutes'})
+        self.assertEqual(second['data']['reported_journey_minutes'],7)
+        self.assertEqual(second['data']['total_minutes'],52)
+        self.assertEqual(second['data']['remaining_minutes'],8)
+        self.assertTrue(second['data']['journey_coverage_complete'])
+        self.assertTrue(second['data']['timing_result']['next_venue_arrival_at'].endswith('16:52:00+01:00'))
+        transport.route.assert_not_called()
+        self.assertEqual(second['data']['input_basis']['reported_to_home']['minutes'],2)
+        self.assertEqual(second['data']['input_basis']['reported_from_home']['minutes'],5)
+
+    async def test_primary_plan_focus_defers_unrelated_schemas_without_removing_discovery(self):
+        args,transport=await self.meal_fixture();await self.call('plan_between_events',args)
+        self.state.awaiting={'operation':'plan_between_events'}
+        loaded={t['function']['name'] for t in self.tools.initial(self.state)}
+        self.assertIn('update_meal_plan',loaded);self.assertIn('capabilities_list',loaded)
+        self.assertNotIn('remember_detail',loaded)
+        advertised={row['name'] for row in self.tools.deferred_index(loaded)}
+        self.assertIn('remember_detail',advertised);self.assertIn('football_read',advertised)
+        found=await self.call('capabilities_list',{'tool_names':['memory_search']})
+        self.assertTrue(found['data']['schemas'])
+
+    async def test_plan_update_requires_a_current_same_session_reference_and_real_quantity(self):
+        args,transport=await self.meal_fixture();await self.call('plan_between_events',args)
+        handle=self.state.last_plan['plan_handle'];transport.route.reset_mock()
+        self.turn('The drive takes 2 minutes.')
+        with self.assertRaises(ToolError):await self.call('update_meal_plan',{'plan_handle':handle,
+            'leg':'before_dinner','minutes':3,'source_quote':'2 minutes'})
+        self.state.handles[handle]['value']['expires']=self.f.a.clock()-1
+        with self.assertRaises(ToolError) as raised:await self.call('update_meal_plan',{'plan_handle':handle,
+            'leg':'before_dinner','minutes':2,'source_quote':'2 minutes'})
+        self.assertEqual(raised.exception.code,'plan_expired')
+        with self.assertRaises(ToolError):Session(('other',),0).get(handle,'plan')
+
+    async def test_active_plan_keeps_validated_duration_provenance_after_chat_window_moves(self):
+        args,transport=await self.meal_fixture();await self.call('plan_between_events',args)
+        handle=self.state.last_plan['plan_handle']
+        self.state.utterances=[{'text':'An unrelated intervening topic.'} for _ in range(16)]
+        self.turn('The drive home takes 2 minutes.')
+        out=await self.call('update_meal_plan',{'plan_handle':handle,'leg':'before_dinner','minutes':2,'source_quote':'2 minutes'})
+        self.assertEqual(out['data']['meal_minutes'],45)
+        self.assertEqual(out['data']['remaining_minutes'],4)
+
+    async def test_missing_first_venue_retains_primary_plan_for_a_reported_time_update(self):
+        args,transport=await self.meal_fixture()
+        # Remove the first venue before allocating fresh source references.
+        original=self.f.client.events['calendar.familiekalender'][0]
+        original['location']='';self.f.p._data['activity_profiles'][0]['usual_venue']=''
+        found=await self.call('calendar_window',{'start':'2026-10-29T00:00:00+01:00','end':'2026-10-30T00:00:00+01:00'})
+        args['event_handles']=[e['event_handle'] for e in found['data']['events']]
+        pending=await self.call('plan_between_events',args)
+        self.assertEqual(pending['status'],'partial')
+        self.assertIsNone(pending['data']['total_minutes'])
+        self.assertIsNone(pending['data']['remaining_minutes'])
+        self.assertEqual(pending['data']['known_subtotal_minutes'],54)
+        self.assertEqual(pending['data']['journeys']['from_home']['duration_minutes'],9)
+        self.assertIsNone(pending['data']['journeys']['to_home']['duration_minutes'])
+        self.assertEqual(pending['data']['missing_journey_inputs'][0]['leg'],'before_dinner')
+        self.assertEqual(pending['data']['missing_journey_inputs'][0]['required_one_of'],
+            ['appointment_venue','user_reported_driving_duration'])
+        handle=self.state.last_plan['plan_handle'];self.assertEqual(self.state.last_plan['status'],'awaiting_journey_input')
+        self.assertIn('45 minute dinner',self.state.last_plan['request'])
+        self.assertEqual(self.state.last_plan['journey_legs']['before_dinner']['destination'],'home')
+        self.turn('In Haddal, 2 minutes from home')
+        out=await self.call('update_meal_plan',{'plan_handle':handle,'leg':'before_dinner','minutes':2,'source_quote':'2 minutes'})
+        self.assertEqual(out['data']['remaining_minutes'],4)
+        self.assertEqual(self.state.last_plan['status'],'ready')
+        self.assertEqual(out['data']['travel_minutes'],11)
+        from jarvis.assistant_measurements import validate_measurements
+        events=[self.state.get(h,'event')['event'] for h in args['event_handles']]
+        validate_measurements('Travel takes 11 minutes, leaving 4 minutes.',events,[out['data']],[])
+        self.assertIn('45 minute dinner',self.state.last_plan['request'])
+        self.assertFalse(self.f.store.memories())
+
+    async def test_home_meal_needs_the_reported_leg_before_sending_a_lookup(self):
+        args,transport=await self.meal_fixture()
+        self.turn('The first journey home takes 2 minutes.')
+        with self.assertRaises(ToolError) as raised:await self.call('plan_between_events',{**args,
+            'reported_journey_minutes':2,'reported_journey_source_quote':'2 minutes'})
+        self.assertEqual(raised.exception.code,'reported_leg_required');transport.place.assert_not_called()
+
+    async def test_departure_keeps_meal_start_separate_and_accepts_a_reported_journey(self):
+        self.f.client.events['calendar.familiekalender'][0].update(start='2026-10-29T17:00:00+01:00',end='2026-10-29T18:30:00+01:00')
+        found=await self.call('calendar_window',{'start':'2026-10-29T00:00:00+01:00','end':'2026-10-30T00:00:00+01:00'})
+        event=found['data']['events'][0]['event_handle']
+        route=self.state.handle('route',{'state':'available','options':[{'duration_minutes':9}],'observed_at':self.f.a.now().isoformat()})
+        args={'event_handles':[event],'route_receipts':[route]}
+        out=(await self.call('plan_calculate',args))['data']
+        self.assertTrue(out['leave_at'].endswith('16:41:00+01:00'))
+        self.assertEqual(out['buffer_minutes'],10);self.assertIn('default',out['buffer_basis'])
+        self.turn('Dinner takes 45 minutes.')
+        meal=(await self.call('plan_calculate',{**args,'meal_minutes':45,'meal_source_quote':'45 minutes'}))['data']
+        self.assertEqual(meal['leave_at'],out['leave_at'])
+        self.assertTrue(meal['meal_start_at'].endswith('15:56:00+01:00'))
+        self.turn('The journey takes 2 minutes.')
+        reported=(await self.call('plan_calculate',{'event_handles':[event],'reported_journey_minutes':2,'reported_journey_source_quote':'2 minutes'}))['data']
+        self.assertTrue(reported['leave_at'].endswith('16:48:00+01:00'))
+        missing=(await self.call('plan_calculate',{'event_handles':[event]}))['data']
+        self.assertFalse(missing['journey_coverage_complete']);self.assertNotIn('leave_at',missing)
+
+    async def timetable_fixture(self,departure='2026-10-29T15:10:00+01:00',arrival='2026-10-29T15:50:00+01:00'):
+        event,_=await self.event_journey_fixture()
+        minutes=(datetime.fromisoformat(arrival)-datetime.fromisoformat(departure)).total_seconds()/60
+        route=self.state.handle('route',{'state':'available','mode':'public_transport',
+            'options':[{'departure':departure,'arrival':arrival,'duration_minutes':minutes,
+                        'legs':[{'mode':'rail','line':'Fictional train'}]}],
+            'observed_at':self.f.a.now().isoformat()})
+        return {'event_handles':[event],'route_receipts':[route]}
+
+    async def test_public_transport_keeps_the_actual_service_departure_instead_of_subtracting_duration(self):
+        args=await self.timetable_fixture()
+        out=await self.call('plan_calculate',args)
+        data=out['data']
+        self.assertEqual(out['status'],'ok');self.assertEqual(data['leave_at'],'2026-10-29T15:10:00+01:00')
+        self.assertEqual(data['arrive_at'],'2026-10-29T15:50:00+01:00')
+        self.assertTrue(data['arrival_target_at'].endswith('16:50:00+01:00'))
+        self.assertEqual(data['arrival_margin_minutes'],60)
+        self.assertEqual(data['selected_itinerary']['legs'][0]['line'],'Fictional train')
+        self.turn('Dinner takes 45 minutes.')
+        meal=(await self.call('plan_calculate',{**args,'meal_minutes':45,'meal_source_quote':'45 minutes'}))['data']
+        self.assertEqual(meal['leave_at'],data['leave_at'])
+        self.assertTrue(meal['meal_start_at'].endswith('14:25:00+01:00'))
+
+    async def test_late_public_transport_is_a_conflict_not_a_shifted_departure_recommendation(self):
+        args=await self.timetable_fixture('2026-10-29T16:25:00+01:00','2026-10-29T17:05:00+01:00')
+        out=await self.call('plan_calculate',args)
+        self.assertEqual(out['status'],'partial');data=out['data']
+        self.assertFalse(data['arrival_allowance_satisfied']);self.assertEqual(data['arrival_margin_minutes'],-15)
+        self.assertEqual(data['feasibility'],'selected_itinerary_arrives_too_late')
+        self.assertNotIn('leave_at',data);self.assertNotIn('meal_start_at',data)
+        self.assertTrue(data['scheduled_arrival_at'].endswith('17:05:00+01:00'))
+
+    async def test_already_departed_public_transport_is_not_recommended(self):
+        args=await self.timetable_fixture('2026-10-27T15:10:00+01:00','2026-10-27T15:50:00+01:00')
+        out=await self.call('plan_calculate',args)
+        self.assertEqual(out['status'],'partial');self.assertNotIn('leave_at',out['data'])
+        self.assertTrue(out['data']['itinerary_departure_passed'])
+
+    async def test_primary_can_select_an_actual_alternative_itinerary_without_shifting_its_clocks(self):
+        args=await self.timetable_fixture('2026-10-29T16:25:00+01:00','2026-10-29T17:05:00+01:00')
+        route=self.state.get(args['route_receipts'][0],'route')
+        route['options'].append({'departure':'2026-10-29T15:00:00+01:00','arrival':'2026-10-29T16:00:00+01:00',
+            'duration_minutes':60,'legs':[{'mode':'bus','line':'Fictional bus'}]})
+        out=await self.call('plan_calculate',{**args,'itinerary_option_index':1})
+        self.assertEqual(out['status'],'ok');self.assertEqual(out['data']['itinerary_option_index'],1)
+        self.assertTrue(out['data']['leave_at'].endswith('15:00:00+01:00'))
+        self.assertEqual(out['data']['selected_itinerary']['legs'][0]['line'],'Fictional bus')
+        with self.assertRaises(ToolError) as raised:await self.call('plan_calculate',{**args,'itinerary_option_index':2})
+        self.assertEqual(raised.exception.code,'timetable_option_missing')
+        route['mode']='driving'
+        with self.assertRaises(ToolError) as raised:await self.call('plan_calculate',{**args,'itinerary_option_index':0})
+        self.assertEqual(raised.exception.code,'timetable_option_not_applicable')
+
+    async def test_public_transport_requires_valid_consistent_offset_bearing_service_clocks(self):
+        args=await self.timetable_fixture()
+        route=self.state.get(args['route_receipts'][0],'route');original=deepcopy(route['options'][0])
+        variants=[{'departure':None},{'departure':'2026-10-29T15:10:00'},
+            {'arrival':'2026-10-29T15:50:00'},{'arrival':'2026-10-29T14:50:00+01:00'},
+            {'duration_minutes':9},{'duration_minutes':float('inf')},{'duration_minutes':True}]
+        for variant in variants:
+            with self.subTest(variant=variant):
+                route['options'][0]={**original,**variant}
+                with self.assertRaises(ToolError) as raised:await self.call('plan_calculate',args)
+                self.assertEqual(raised.exception.code,'timetable_missing')
+        route['options'][0]={'duration_minutes':40}
+        with self.assertRaises(ToolError):await self.call('plan_calculate',args)
+
+    async def test_public_transport_connections_do_not_become_a_duration_only_gap(self):
+        args=await self.timetable_fixture()
+        other=deepcopy(self.f.client.events['calendar.familiekalender'][0])
+        other.update(uid='earlier',start='2026-10-29T14:00:00+01:00',end='2026-10-29T15:00:00+01:00')
+        self.f.client.events['calendar.familiekalender'].append(other)
+        found=await self.call('calendar_window',{'start':'2026-10-29T00:00:00+01:00','end':'2026-10-30T00:00:00+01:00'})
+        self.turn('Dinner takes 45 minutes and getting home takes 2 minutes.')
+        variants=[{**args,'event_handles':[e['event_handle'] for e in found['data']['events']],'meal_minutes':45,'meal_source_quote':'45 minutes'},
+            {**args,'reported_journey_minutes':2,'reported_journey_source_quote':'2 minutes'}]
+        for variant in variants:
+            with self.assertRaises(ToolError) as raised:await self.call('plan_calculate',variant)
+            self.assertEqual(raised.exception.code,'timetable_scope_unsupported')
+
+    async def test_large_calendar_allocates_handles_for_only_the_visible_page(self):
+        from copy import deepcopy
+        template=self.f.client.events['calendar.familiekalender'][0]
+        self.f.client.events['calendar.familiekalender']=[dict(deepcopy(template),uid=str(n),summary='Mia appointment '+str(n)) for n in range(620)]
+        with calendar_scope({'actor':'account','read':True,'write':True}):
+            first=await self.tools.sources.calendar_search({'start':'2026-10-29T00:00:00+01:00','end':'2026-10-30T00:00:00+01:00','member_ids':['mia']},self.state)
+            self.assertEqual(len(first['data']['events']),16);self.assertLess(len(self.state.handles),40)
+            second=await self.tools.sources.calendar_continue({'cursor':first['data']['cursor']},self.state)
+            self.assertEqual(len(second['data']['events']),16)
+            self.assertFalse({r['key'] for r in first['data']['events']} & {r['key'] for r in second['data']['events']})
+            self.f.client.events['calendar.familiekalender'][0]['summary']='Mia changed appointment'
+            with self.assertRaises(ToolError):await self.tools.sources.calendar_continue({'cursor':first['data']['cursor']},self.state)
+
+    async def test_changed_usual_kit_invalidates_an_unchanged_calendar_record(self):
+        found=await self.call('calendar_weekday',{'weekday':'Thursday','occurrence':'this_week','member_ids':['mia']})
+        handle=found['data']['events'][0]['event_handle']
+        self.f.p._data['activity_profiles'][0]['equipment']=['new confirmed item']
+        with self.assertRaises(ToolError):await self.call('calendar_read',{'event_handles':[handle]})
+
+    async def test_equivalent_appointments_keep_and_recheck_both_sets_of_notes(self):
+        from copy import deepcopy
+        first=self.f.p._data['activity_profiles'][0];first['title']='Mia band rehearsal'
+        second=deepcopy(first);second.update(id='abcdef13',title='Mia ensemble',same_activity_as=first['id'])
+        self.f.p._data['activity_profiles'].append(second)
+        original=self.f.client.events['calendar.familiekalender'][0]
+        original.update(summary='Mia band rehearsal',description='Bring sheet music.')
+        other=dict(deepcopy(original),summary='Mia ensemble',description='Bring water.')
+        self.f.client.events['calendar.familiekalender']=[original,other]
+        found=await self.call('calendar_weekday',{'weekday':'Thursday','occurrence':'this_week','member_ids':['mia']})
+        self.assertEqual(len(found['data']['events']),1)
+        handle=found['data']['events'][0]['event_handle']
+        checked=await self.call('calendar_read',{'event_handles':[handle]})
+        self.assertIn('sheet music',checked['data']['events'][0]['notes']);self.assertIn('water',checked['data']['events'][0]['notes'])
+        other['description']='Updated organiser instruction'
+        with self.assertRaises(ToolError):await self.call('calendar_read',{'event_handles':[handle]})
+
+    async def test_home_discovery_can_reach_entities_after_the_first_page(self):
+        from unittest.mock import AsyncMock
+        rows=[{'entity_id':'light.fixture_'+str(n).zfill(3),'attributes':{'friendly_name':'Fixture light '+str(n)}} for n in range(105)]
+        self.f.c.proactive_allowed_entities=tuple(r['entity_id'] for r in rows)
+        self.f.client.get_states=AsyncMock(return_value=rows)
+        cursor='';seen=[]
+        while True:
+            out=await self.call('home_discover',{'domains':['light'],'cursor':cursor})
+            seen.extend(r['entity_id'] for r in out['data']['entities']);cursor=out['data']['cursor']
+            if not cursor:break
+        self.assertEqual(len(seen),105);self.assertEqual(len(set(seen)),105)
+
+    def legacy_memory_fixture(self):
+        from jarvis.memory.in_memory_store import InMemoryMemoryStore
+        from jarvis.memory.policy import ExplicitMemoryPolicy
+        from jarvis.memory.writer import PolicyControlledMemoryWriter
+        from jarvis.memory.manager import PolicyControlledMemoryManager
+        from jarvis.models.memory import MemoryRecordFactory,MemoryType,MemorySource,MemoryConsentLevel
+        store=InMemoryMemoryStore();factory=MemoryRecordFactory(memory_id_factory=lambda:'legacy-one',timestamp_factory=self.f.a.now)
+        original=factory.create(MemoryType.PREFERENCE,'Benny prefers audio on vinyl.',MemorySource.EXPLICIT_USER_REQUEST,MemoryConsentLevel.EXPLICIT)
+        store.create(original);self.f.c.memory_store=store
+        self.f.c.memory_writer=PolicyControlledMemoryWriter(store,ExplicitMemoryPolicy(),factory,self.f.a.now)
+        self.f.c.memory_manager=PolicyControlledMemoryManager(store,ExplicitMemoryPolicy())
+        return store,original
+
+    async def test_legacy_memory_correction_uses_existing_writer_and_preserves_identity(self):
+        store,original=self.legacy_memory_fixture()
+        found=await self.call('memory_search',{'query':'audio','member_ids':['benny']})
+        handle=found['data']['memories'][0]['memory_handle']
+        self.turn('Benny now prefers high fidelity audio.')
+        preview=await self.call('correct_detail',{'memory_handle':handle,'source_quote':self.state.turn['text']})
+        out=preview
+        current=store.get(original.memory_id)
+        self.assertEqual(current.content,'Benny now prefers high fidelity audio.');self.assertEqual(current.created_at,original.created_at)
+        self.assertEqual(out['receipt']['status'],'confirmed');self.assertEqual(self.f.store.memories(),[])
+
+    async def test_legacy_memory_deletion_rejects_a_changed_record(self):
+        from dataclasses import replace
+        store,original=self.legacy_memory_fixture()
+        found=await self.call('memory_search',{'query':'audio'})
+        store.update(replace(original,content='A newer retained detail'))
+        with self.assertRaises(ToolError):await self.call('forget_detail',{'memory_handle':found['data']['memories'][0]['memory_handle']})
+        self.assertEqual(len(store.list_records()),1)
+        found=await self.call('memory_search',{'query':'newer'})
+        out=await self.call('forget_detail',{'memory_handle':found['data']['memories'][0]['memory_handle']})
+        self.assertEqual(store.list_records(),());self.assertEqual(out['receipt']['status'],'confirmed')
+
+    async def test_memory_search_can_page_past_thirty_without_duplicate_or_lost_records(self):
+        for n in range(37):store_record(self.f.store,'Benny likes audio item '+str(n),subjects=['benny'],topic='audio')
+        with calendar_scope({'actor':'account','read':True,'write':True}):
+            first=self.tools.sources.memory_search({'query':'audio','member_ids':['benny']},self.state)
+            second=self.tools.sources.memory_search({'query':'audio','member_ids':['benny'],'cursor':first['data']['cursor']},self.state)
+        rows=first['data']['memories']+second['data']['memories']
+        self.assertEqual(len(rows),37);self.assertEqual(len({r['quote'] for r in rows}),37)
+        store_record(self.f.store,'Benny likes new audio.',subjects=['benny'],topic='audio')
+        with calendar_scope({'actor':'account','read':True,'write':True}),self.assertRaises(ToolError):
+            self.tools.sources.memory_search({'query':'audio','member_ids':['benny'],'cursor':first['data']['cursor']},self.state)
+
+    async def test_legacy_knowledge_changes_keep_the_store_and_clear_derived_chat_context(self):
+        from jarvis.knowledge.in_memory_store import InMemoryKnowledgeStore
+        from jarvis.knowledge.writer import PolicyControlledKnowledgeWriter
+        from jarvis.knowledge.policy import ExplicitKnowledgePolicy
+        from jarvis.models.knowledge import KnowledgeRecordFactory,KnowledgeType,KnowledgeSource
+        store=InMemoryKnowledgeStore();factory=KnowledgeRecordFactory(knowledge_id_factory=lambda:'knowledge-one',timestamp_factory=self.f.a.now)
+        record=factory.create(KnowledgeType.HOME_REFERENCE,'Spare audio cables are upstairs.',KnowledgeSource.USER_PROVIDED)
+        store.create(record);self.f.c.knowledge_store=store
+        self.f.c.knowledge_writer=PolicyControlledKnowledgeWriter(store,ExplicitKnowledgePolicy(),factory,self.f.a.now)
+        runtime=AssistantCoordinator(self.f.a);self.f.a.coordinator=runtime;runtime.sessions['test']=self.state
+        self.state.messages=[{'role':'assistant','content':record.content}]
+        found=await self.call('memory_search',{'query':'audio'})
+        self.turn('Spare audio cables are in the office.')
+        preview=await self.call('correct_detail',{'memory_handle':found['data']['memories'][0]['memory_handle'],'source_quote':self.state.turn['text']})
+        self.assertEqual(preview['receipt']['status'],'confirmed')
+        self.assertEqual(store.get(record.knowledge_id).content,'Spare audio cables are in the office.')
+        self.assertEqual(self.state.messages,[]);self.assertEqual(self.f.store.memories(),[])
+        found=await self.call('memory_search',{'query':'audio'})
+        preview=await self.call('forget_detail',{'memory_handle':found['data']['memories'][0]['memory_handle']})
+        self.assertEqual(preview['receipt']['status'],'confirmed')
+        self.assertEqual(store.list_records(),());self.assertEqual(self.state.messages,[])
+
+    async def test_unconnected_calendar_is_not_an_empty_success(self):
+        self.f.client.call_service_response=__import__('unittest.mock',fromlist=['AsyncMock']).AsyncMock(side_effect=OSError('fictional offline'))
+        out=await self.call('calendar_search',{'start':'2026-10-29T00:00:00+01:00','end':'2026-10-30T00:00:00+01:00'})
+        self.assertEqual(out['status'],'partial');self.assertTrue(out['coverage']['failures'])
+
+    async def test_time_arithmetic_uses_semantic_operator_not_user_phrase_parser(self):
+        self.f.a.now=lambda:datetime(2026,11,2,12,tzinfo=timezone.utc)
+        out=await self.call('time_resolve',{'original_phrase':'neste måndag','timezone':'Europe/Oslo','period':'next_weekday','weekday':0})
+        self.assertTrue(out['data']['start'].startswith('2026-11-09'))
+        self.assertEqual(out['data']['start_weekday'],'Monday')
+
+    async def test_calendar_weekday_combines_typed_date_arithmetic_and_source_read(self):
+        self.f.a.now=lambda:datetime(2026,11,2,12,tzinfo=timezone.utc)
+        self.f.client.events['calendar.familiekalender'][0].update(start='2026-11-09T17:30:00+01:00',end='2026-11-09T19:30:00+01:00')
+        found=await self.call('calendar_weekday',{'weekday':'Monday','occurrence':'next','member_ids':['mia']})
+        self.assertTrue(found['data']['events'][0]['start'].startswith('2026-11-09'))
+        self.assertEqual(self.state.turn['calendar_queries'][-1]['start'],'2026-11-09T00:00:00+01:00')
+        with self.assertRaises(ToolError):await self.call('calendar_weekday',{'weekday':'Monday','member_ids':['mia']})
+
+    async def test_focused_named_weekday_can_include_today_without_changing_next(self):
+        from test_assistant_primary import provider
+        self.f.a.provider=provider('qwen9b_primary_v10')
+        self.tools=AssistantTools(self.f.a)
+        self.f.a.now=lambda:datetime(2026,11,2,12,tzinfo=timezone.utc)
+        for weekday,occurrence,expected in (
+                ('Monday','upcoming_including_today','2026-11-02'),
+                ('Monday','next','2026-11-09'),
+                ('Thursday','upcoming_including_today','2026-11-05')):
+            with self.subTest(weekday=weekday,occurrence=occurrence):
+                selector={'kind':'weekday','weekday':weekday,'occurrence':occurrence,'member_ids':['mia']}
+                await self.call('calendar_lookup',{'selector':selector})
+                self.assertEqual(self.state.turn['calendar_queries'][-1]['start'],expected+'T00:00:00+01:00')
+
+    async def test_calendar_period_keeps_dst_boundaries_and_does_not_require_a_handle(self):
+        self.f.a.now=lambda:datetime.fromisoformat('2026-10-24T23:59:00+02:00')
+        await self.call('calendar_period',{'period':'tomorrow','member_ids':['mia']})
+        read=self.state.turn['calendar_queries'][-1]
+        self.assertEqual(read['start'],'2026-10-25T00:00:00+02:00')
+        self.assertEqual(read['end'],'2026-10-26T00:00:00+01:00')
+
+    async def test_calendar_window_uses_supplied_offset_bounds_without_guessing(self):
+        await self.call('calendar_window',{'start':'2026-10-29T00:00:00+01:00','end':'2026-10-30T00:00:00+01:00','member_ids':['mia']})
+        self.assertEqual(self.state.turn['calendar_queries'][-1]['start'],'2026-10-29T00:00:00+01:00')
+
+    async def test_weekend_then_following_week_means_full_next_monday_to_monday(self):
+        self.f.a.now=lambda:datetime(2026,11,2,12,tzinfo=timezone.utc)
+        handle=self.state.handle('task',{'members':['mia'],'start':'2026-11-07T00:00:00+01:00','end':'2026-11-09T00:00:00+01:00'})
+        out=await self.call('time_resolve',{'original_phrase':'And the following week?','timezone':'Europe/Oslo',
+            'period':'following_week','task_handle':handle})
+        self.assertTrue(out['data']['start'].startswith('2026-11-09'))
+        self.assertTrue(out['data']['end'].startswith('2026-11-16'))
+
+    async def test_household_date_utility_preserves_dst_day_and_year_boundary(self):
+        self.f.a.now=lambda:datetime.fromisoformat('2026-10-24T23:59:00+02:00')
+        out=await self.call('time_resolve',{'original_phrase':'tomorrow','timezone':'Europe/Oslo','period':'tomorrow'})
+        self.assertEqual(out['data']['start'],'2026-10-25T00:00:00+02:00')
+        self.assertEqual(out['data']['end'],'2026-10-26T00:00:00+01:00')
+        self.f.a.now=lambda:datetime.fromisoformat('2026-12-31T23:59:00+01:00')
+        out=await self.call('time_resolve',{'original_phrase':'next week','timezone':'Europe/Oslo','period':'next_week'})
+        self.assertTrue(out['data']['start'].startswith('2027-01-04'))
+        self.assertTrue(out['data']['end'].startswith('2027-01-11'))
+
+    async def test_unresolved_report_remains_retrievable_without_becoming_a_current_booking(self):
+        quote='Benny may take a photography course in three weeks.'
+        store_record(self.f.store,quote,subjects=['benny'],kind='hint',topic='photography course',date_unresolved=True)
+        found=await self.call('memory_search',{'query':'photography course','member_ids':['benny']})
+        self.assertEqual(found['data']['memories'][0]['quote'],quote)
+        self.assertFalse(found['data']['memories'][0]['currently_applicable'])
+        self.assertEqual(found['data']['memories'][0]['temporal_state'],'historical_or_unresolved')
+
+    async def test_current_statement_handle_does_not_imply_a_previous_named_clarification(self):
+        text='Benny prefers high fidelity.';self.turn(text)
+        handle=self.state.handle('statement',{'text':text,'clock':self.f.a.clock(),'recorded_at':self.f.a.now().isoformat()})
+        out=await self.call('memory_change',{'operation':'remember','kind':'preference','member_ids':['benny'],
+            'source_quote':text,'statement_handle':handle})
+        self.assertEqual(out['receipt']['status'],'confirmed')
+
+    async def test_ages_for_requested_date_change_on_birthday_without_updating_profile(self):
+        self.f.a.now=lambda:datetime(2026,8,20,12,tzinfo=timezone.utc)
+        mia=next(p for p in self.f.p._data['members'] if p['id']=='mia')
+        mia['birth_date']={'status':'confirmed','value':'2012-08-21'}
+        before=digest(self.f.p._data)
+        first=await self.call('household_read',{'member_ids':['mia'],'topics':['age'],'as_of_date':'2026-08-20'})
+        second=await self.call('household_read',{'member_ids':['mia'],'topics':['age'],'as_of_date':'2026-08-21'})
+        self.assertEqual(first['data']['household_profiles'][0]['age_years'],13)
+        self.assertEqual(second['data']['household_profiles'][0]['age_years'],14)
+        self.assertEqual(digest(self.f.p._data),before)
+
+    async def test_private_or_cross_scope_source_is_denied_before_read(self):
+        with self.assertRaises(ToolError):
+            await self.call('calendar_search',{'start':'2026-10-29T00:00:00+01:00','end':'2026-10-30T00:00:00+01:00','source_handles':['calendar.not_authorised']})
+
+    async def test_result_redaction_preserves_family_information_and_hides_operational_tokens(self):
+        value={'member':'Mia','notes':'instrument and sheet music','access_token':'fictional-private-value','nested':{'local_reasoning_token':'private'},
+               'quote':'sk-FictionalCredentialCanary123456789','prompt_tokens':123}
+        clean=redact_data(value)
+        self.assertEqual(clean['notes'],value['notes']);self.assertEqual(clean['prompt_tokens'],123)
+        self.assertNotIn('fictional-private-value',json.dumps(clean));self.assertNotIn('sk-Fictional',json.dumps(clean))
+
+    async def test_execution_receipt_never_reintroduces_a_redacted_credential(self):
+        from jarvis.assistant_actions import ActionTools
+        actions=ActionTools(self.f.a,self.tools.sources)
+        out=actions.receipt(self.state,'home_action',{'status':'success','token':'FictionalNativeCanary','message':'Done'})
+        saved=self.state.get(out['receipt']['receipt_handle'],'receipt')
+        self.assertNotIn('FictionalNativeCanary',json.dumps(saved));self.assertNotIn('FictionalNativeCanary',json.dumps(out))
+
+
+class FinishTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.f=fixtures.HouseholdFixture();self.f.setUp();self.addCleanup(self.f.doCleanups)
+        self.runtime=AssistantCoordinator(self.f.a)
+        self.state=Session(('account','chat','phone',True,True,None),1)
+        self.state.turn={'text':'What is planned?','key':'chat','source':'phone','id':'one'}
+
+    def finish(self,args):
+        from test_assistant_migration import call
+        return self.runtime.finish(call('finish',args)['message']['tool_calls'][0]['function']['arguments'],self.state)
+
+    async def test_wrong_prose_iso_date_is_rejected_even_when_correct_source_was_selected(self):
+        event={'source':'family','title':'Band','start':'2026-11-09T17:30:00+01:00','end':'2026-11-09T19:30:00+01:00','members':['mia'],'location':'Elm','notes':''}
+        handle=self.state.handle('event',{'entity':'calendar.demo','key':'one','revision':'a','event':event,'start':event['start'],'end':event['end']})
+        with self.assertRaisesRegex(ToolError,'prose date'):
+            self.finish({'answer':'Monday2026-11-08 at17:30','basis':'general','evidence_handles':[],
+                    'receipt_handles':[],'clarification':False,'focus_event_handles':[handle]})
+
+    async def test_memory_revision_invalidates_old_answer_evidence(self):
+        evidence=self.state.evidence({'data':{},'sources':[{'source_id':'household_memory','revision':str(self.f.store.revision)}]})
+        store_record(self.f.store,'Benny prefers trains.',subjects=['benny'],topic='travel')
+        with self.assertRaisesRegex(ToolError,'Retained details changed'):
+            self.finish({'answer':'An old preference.','basis':'household','evidence_handles':[evidence['evidence_handle']],
+                                 'receipt_handles':[],'clarification':False})
+
+    async def test_host_shows_actual_proposal_even_when_model_reply_omits_its_details(self):
+        handle=self.state.handle('pending',{'kind':'home'})
+        self.state.pending[handle]={'kind':'home','payload':{},'summary':'Turn off the demo porch light',
+            'created_turn_id':'one','binding':self.state.binding,'expires':self.f.a.clock()+100}
+        out=self.finish({'answer':'Ready to proceed.'})
+        self.assertIn('Turn off the demo porch light',out['message']);self.assertIn('Confirm or cancel',out['message'])
+        self.assertEqual(self.state.last_answer['reviewed_pending_handles'],[handle])
+        self.state.turn={'text':'And her birthday?','key':'chat','source':'phone','id':'two'}
+        self.finish({'answer':"Mia's birthday is 21 August."})
+        self.assertEqual(self.state.last_answer['reviewed_pending_handles'],[])
+        self.state.turn={'text':'yes','key':'chat','source':'phone','id':'three'}
+        with self.assertRaisesRegex(ToolError,'exact current proposal'):
+            await self.runtime.admit_tool('action_confirm',{'pending_handle':handle,'user_confirmation_quote':'yes'},self.state)
+
+    async def test_same_turn_hidden_preview_cannot_accept_a_preemptive_confirmation(self):
+        handle=self.state.handle('pending',{'kind':'home'})
+        self.state.pending[handle]={'kind':'home','summary':'Change demo light','created_turn_id':'one'}
+        with self.assertRaises(ToolError):
+            await self.runtime.admit_tool('action_confirm',{'pending_handle':handle,'user_confirmation_quote':'yes'},self.state)
+
+
+if __name__=='__main__':unittest.main()

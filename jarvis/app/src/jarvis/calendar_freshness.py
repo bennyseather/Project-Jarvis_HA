@@ -30,7 +30,7 @@ def receipt(raw,now):
   return {'status':status,'last_success':iso(success),'last_attempt':iso(attempt),'last_failure':iso(failure),'basis':'Jarvis-requested source refresh'}
  except (ValueError,TypeError,OverflowError,OSError):return unknown()
 
-async def collect(client,names,now):
+async def collect(client,names,now,*,include_metadata=False):
  method=getattr(client,'get_calendar_health',None)
  if method is None:return {} # Older read clients have no sync telemetry; never fabricate a timestamp.
  try:raw=await asyncio.wait_for(method([SOURCES[n][1] for n in names]),5)
@@ -39,6 +39,10 @@ async def collect(client,names,now):
  for n in names:
   value=raw.get(SOURCES[n][1]) if isinstance(raw,dict) else None
   row={'entity_id':SOURCES[n][0],'name':SOURCES[n][2],**receipt(value.get('receipt') if isinstance(value,dict) else value,now)}
+  if include_metadata:
+   row['receipt_status']=row['status']
+   row['source_state']=value.get('source_state') if isinstance(value,dict) and value.get('source_state') in ('on','off','unavailable') else 'unknown'
+   row['monitoring_enabled']=value.get('monitoring_enabled') if isinstance(value,dict) and type(value.get('monitoring_enabled')) is bool else None
   if isinstance(value,dict):
    if value.get('monitoring_enabled') is False:row['status']='not_configured'
    if value.get('source_state')=='unavailable':row['status']='unavailable'
