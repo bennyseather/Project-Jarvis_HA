@@ -31,7 +31,7 @@ from jarvis.orchestration_registry import LocalFacts
 from jarvis.adaptive_intelligence import AdaptiveLocalIntelligence
 from jarvis.homeassistant.entity_resolver import EntityResolver
 from jarvis.providers.openai_provider import OpenAIProvider
-from jarvis.providers.local_first_provider import LocalFirstReasoningProvider, LocalReasoningPolicy
+from jarvis.providers.local_first_provider import LocalReasoningPolicy
 from jarvis.providers.local_knowledge_router import LocalKnowledgeRouter
 from jarvis.core.assistant_factory import create_read_only_assistant
 from jarvis.context.context_assembler import ContextAssembler
@@ -433,7 +433,9 @@ class JarvisApplication:
             self.general.get("local_reasoning", {})
         )
         if self.container.local_reasoning_policy.enabled:
-            self.container.local_reasoning_provider = LocalFirstReasoningProvider(
+            from jarvis.assistant_single_day import provider_class
+            provider = provider_class(self.container.local_reasoning_policy)
+            self.container.local_reasoning_provider = provider(
                 self.container.local_reasoning_policy, self.container.logger,
                 fallback=self.container.openai,
             )

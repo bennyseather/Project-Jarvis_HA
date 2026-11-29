@@ -1,3 +1,7 @@
+## 0.45.154
+
+- Speed up single-day calendar answers and explain missing access or unavailable calendars promptly.
+
 ## 0.45.153
 
 - Answer single-day calendar overviews faster by checking each appointment title and start time before requesting another draft.

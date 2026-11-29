@@ -85,8 +85,9 @@ class Companion:
   # bridge bypasses old generic confirmation parsing; Qwen receives the original
   # turn and its scoped coordinator owns review and confirmation.
   if self.policy.data['enabled'] and self.policy.data.get('conversation_mode')=='qwen_assistant':
-   from jarvis.assistant_runtime import AssistantCoordinator
-   if not hasattr(self,'coordinator'):self.coordinator=AssistantCoordinator(self)
+   if not hasattr(self,'coordinator'):
+    from jarvis.assistant_single_day import coordinator_for
+    self.coordinator=coordinator_for(self)
    return await self.coordinator.process(operation,text,key,source)
   if self.policy.data['enabled'] and self.policy.data.get('conversation_mode')=='qwen_tools':return await self.agent.process(operation,text,key,source)
   import inspect
