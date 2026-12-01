@@ -1,3 +1,7 @@
+## 0.45.155
+
+- Speed up simple arithmetic and single-day appointment lists with the local Qwen assistant.
+
 ## 0.45.154
 
 - Speed up single-day calendar answers and explain missing access or unavailable calendars promptly.

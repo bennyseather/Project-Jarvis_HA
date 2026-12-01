@@ -1,12 +1,13 @@
 """Qwen-selected, scoped reads of a single-day agenda."""
 import json
+import re
 from contextvars import ContextVar
 from datetime import datetime
 from time import monotonic
 from zoneinfo import ZoneInfo
 
 from jarvis import assistant_queries
-from jarvis.assistant_date_claims import weekday_occurrence_dates
+from jarvis.assistant_date_claims import calendar_date_literals, weekday_occurrence_dates
 from jarvis.assistant_primary import invoke
 from jarvis.assistant_protocol import ToolError, validate
 from jarvis.assistant_reply_wire import from_wire, to_wire
@@ -15,6 +16,7 @@ from jarvis.assistant_source_bridge import agenda_lists_selected_events
 from jarvis.calendar_context import current_calendar_access
 from jarvis.providers.local_first_provider import LocalFirstReasoningProvider
 
+agenda_draft = ContextVar('agenda_draft', default=None)
 fresh_read = ContextVar('single_day_fresh_read', default=False)
 
 
@@ -24,6 +26,90 @@ def choice(*values):
 
 def object_schema(fields):
     return {'type': 'object', 'properties': fields, 'required': list(fields), 'additionalProperties': False}
+
+
+# Bound to this request (also inherited by the inference thread).
+calculation_slot = ContextVar('single_turn_calculation', default=None)
+
+
+SMALL_INTEGERS = dict(zip(
+    'zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty'.split(),
+    range(21),
+))
+
+
+def operand_value(phrase):
+    token = phrase.strip().casefold()
+    if token.lstrip('+-').isascii() and token.lstrip('+-').isdigit() and len(token.lstrip('+-')) <= 4:
+        try:
+            return int(token)
+        except ValueError:
+            return None
+    return SMALL_INTEGERS.get(token)
+
+
+def operand_phrases(request):
+    question = request.partition('?')[0].casefold().strip().rstrip(' .!')
+    # Components of written dates are not independent integer operands.
+    if calendar_date_literals(question):
+        return []
+    tokens = re.findall(r"[\w+.,:/-]+", question)
+    unsupported = {'negative','positive','point','hundred','thousand','million','billion','trillion',
+                   'thirty','forty','fifty','sixty','seventy','eighty','ninety','half','quarter'}
+    if any(token in unsupported or (any(c.isdigit() for c in token) and operand_value(token) is None)
+           for token in tokens):
+        return []
+    phrases = [token for token in tokens if operand_value(token) is not None]
+    if len(phrases) == 2 and tokens[-1] == phrases[-1]:
+        return phrases
+    return []
+
+
+def calculator_schema(phrases):
+    phrase = choice(*dict.fromkeys(phrases))
+    return object_schema({'operation':choice('decline','add','subtract','multiply','divide'),
+                          'remaining_request':choice('none','reply_language_only','other_work'),
+                          'left_phrase':phrase, 'right_phrase':phrase,
+                          'reply_lead_in':{'type':'string','maxLength':60}})
+
+
+def calculator_goal(plan, context, language):
+    slot = calculation_slot.get()
+    lead = plan['reply_lead_in'].strip()
+    if slot is None or plan['remaining_request'] == 'other_work' or any(c.isdigit() or c in '{}' for c in lead):
+        return None
+    a = operand_value(plan['left_phrase'])
+    b = operand_value(plan['right_phrase'])
+    if a is None or b is None:
+        return None
+    first, separator, tail = context['current_user_request'].casefold().partition('?')
+    if tail.strip() and plan['remaining_request'] != 'reply_language_only':
+        return None
+    literal = first.strip()
+    for phrase in (plan['left_phrase'],plan['right_phrase']):
+        phrase = phrase.strip().casefold()
+        if not re.search(r'(?<![\w.,+-])' + re.escape(phrase) + r'(?![\w.,+-])', literal):
+            return None
+    question = literal.rstrip(' .?!')
+    if not any(question.endswith(p.strip().casefold()) for p in (plan['left_phrase'], plan['right_phrase'])):
+        return None
+    operation = plan['operation']
+    if operation == 'divide':
+        if not b or a % b:
+            return None
+        value = a // b
+    elif operation == 'add':
+        value = a + b
+    elif operation == 'subtract':
+        value = a - b
+    else:
+        value = a * b
+    slot['reply'] = ' '.join(part for part in (lead,str(value)) if part)
+    return ({'reply_language':language,'requested_presentation':'none','goals':[{
+        'objective':context['current_user_request'],'evidence_need':'general_knowledge','work_need':'none',
+        'document_extent':'none','after_outcomes':[]}]}, {'calculator_selected':True,
+        'operations_dispatched':0,'primary_calendar_query_definitions':[{'kind':'none'}],
+        'primary_required_input_families':[[]],'primary_governed_choices':[None]})
 
 
 def remaining(deadline):
@@ -38,18 +124,33 @@ class AgendaCoordinator(AssistantCoordinator):
         eligible = (not history and not state.last_answer
                     and not state.pending and not state.tasks and not state.awaiting and not state.last_plan)
         token = fresh_read.set(('allowed' if current_calendar_access.get().read else 'denied') if eligible else False)
+        draft = {}
+        draft_token = agenda_draft.set(draft if eligible else None)
+        calculated = {}
+        math_token = calculation_slot.set(calculated if eligible else None)
         try:
             await super().understand_outcomes(text, history, bootstrap, state)
         finally:
+            agenda_draft.reset(draft_token)
+            calculation_slot.reset(math_token)
             fresh_read.reset(token)
+        if calculated and any(row.get("primary_outcome_declaration", {}).get("calculator_selected") is True for row in state.last_trace):
+            state.turn["calculated_reply"] = calculated["reply"]
         state.turn['single_day_agenda'] = any(row.get('primary_outcome_declaration', {}).get('single_day_agenda') is True
                                         for row in state.last_trace)
+
+        if draft and state.turn['single_day_agenda']:
+            state.turn['agenda_reply_draft'] = draft
 
         state.turn['limited_calendar_selected'] = any(row.get('primary_outcome_declaration', {}).get('selected_denied_read') is True
                                                   for row in state.last_trace)
 
     def tool_context_options(self, state, exposed, text):
         options = super().tool_context_options(state, exposed, text)
+        if (state.turn.get('calculated_reply') and 'reply_with_sources' in exposed and not state.effects
+                and not state.turn.get('required_user_input') and not state.turn.get('planning_input')):
+            options['calculated_reply'] = (state.turn['calculated_reply'], state.turn['request_plan']['reply_language'])
+            return options
         if state.turn.get('single_day_agenda') or state.turn.get('limited_calendar_selected'):
             from jarvis.assistant_required_inputs import observations
             inputs = observations(state, 1)
@@ -69,7 +170,7 @@ class AgendaCoordinator(AssistantCoordinator):
         if 'reply_with_sources' in exposed and handle and handle in state.turn.get('evidence_handles', []):
             packet = state.get(handle, 'evidence')
             if packet.get('status') == 'ok' and not packet.get('error'):
-                options['agenda_result'] = (handle, packet, state.turn['request_plan']['reply_language'])
+                options['agenda_result'] = (handle, packet, state.turn['request_plan']['reply_language'], state.turn.get('agenda_reply_draft'))
         return options
 
 
@@ -117,11 +218,18 @@ class AgendaProvider(LocalFirstReasoningProvider):
                                    object_schema({'kind':choice('none')})]},
                                'reply_language': choice('en-GB','nb-NO','nn-NO'), 'goal': {'type': 'string'}})
         rules = ('You are Jarvis. Extract additional_filter_phrase from the literal request. The person and day belong in member and when; neither is an additional filter. For a plain agenda, return the empty string. If asked for a specific calendar, type, part of the day or organiser, copy that extra phrase verbatim. Examples: "What does Alex have planned Friday?" gives an empty string; "on the sports calendar Friday" gives "sports calendar"; "after school Friday" gives "after school". Choose the next tool and state the user goal. Use calendar_lookup for a question about what someone has planned or when their appointments start: '
-                 'it returns that named person’s agenda on the chosen day. Calculator handles arithmetic, answer handles greetings, and ask requests missing information. '
+                 'it returns that named person’s agenda on the chosen day. Select calculator only for an arithmetic question completely answered by a number. Select full_assistant when the user wants an explanation, a date or time interval, a unit conversion, or another task alongside the calculation. Select answer for greetings and ask for missing information. '
                  'Choose full_assistant for an uncertain date or member, a request to change anything, a comparison, '
                  'questions restricted to a particular calendar, organiser or source, locations, preparation, a conditional time such as after school, or any other subject. '
                  'For a named weekday, choose its literal weekday and occurrence; Jarvis resolves the date. Use date only for an explicit calendar date. Select the reply language requested by the user. '
                  'Only choose a read. No operation has happened.')
+        shape['properties'].update(line_order=choice('title_time','time_title','full_writer'),
+                                   joiner={'type':'string','maxLength':24})
+        shape['required'].extend(('line_order','joiner'))
+        rules += (' Choose the layout for a plain list of appointments: title_time or time_title. '
+                  'Write the joiner between those two facts in the reply language, for example "at", or use punctuation. '
+                  'Choose full_writer when the reply needs individual explanations or qualifications. '
+                  'Only a completed calendar lookup uses this layout.')
         now = datetime.fromisoformat(context['trusted_now'])
         frames = [{'role':'system','content':rules}, {'role':'user','content':json.dumps({
             'current_local_date':now.date().isoformat(), 'weekday':now.strftime('%A'),
@@ -131,11 +239,31 @@ class AgendaProvider(LocalFirstReasoningProvider):
         try:
             plan, _, _ = invoke(self, frames, shape, seconds=min(timeout_seconds,6), tokens=160, context_tokens=context_tokens)
             validate(plan, shape)
+            if plan['next_tool'] == 'calculator':
+                phrases = operand_phrases(context['current_user_request'])
+                if not phrases:
+                    return ordinary(context, schema, remaining(deadline), context_tokens)
+                calc_schema = calculator_schema(phrases)
+                frames = [{'role':'system','content':'You are Jarvis. For a single standalone calculation with two explicit integers, select the operation and copy each operand phrase exactly from the request. Identify any remaining work beyond the sum: a separate instruction only about reply language is reply_language_only. Any additional question, action, reminder or lookup is other_work and requires decline. For reply_lead_in write only the optional words before the calculated number, such as The result is. The host inserts the number once. Use an empty lead-in for a bare number.'},
+                          {'role':'user','content':json.dumps({'request':context['current_user_request'],'reply_language':plan['reply_language']})}]
+                calc, _, _ = invoke(self, frames, calc_schema, seconds=min(4,remaining(deadline)), tokens=110, context_tokens=context_tokens)
+                validate(calc, calc_schema)
+                if calc['operation'] != 'decline' and sorted((calc['left_phrase'], calc['right_phrase'])) == sorted(phrases):
+                    found = calculator_goal(calc, context, plan['reply_language'])
+                    if found:
+                        return found
             if (plan['next_tool'] == 'calendar_lookup' and not plan['additional_filter_phrase'].strip()
-                    and plan['member'] in members and 0 < len(plan['goal']) <= 240):
+                    and any(person['member_id'] == plan['member'] and
+                            re.search(r'(?<!\w)' + re.escape(person['name']) + r'(?!\w)', context['current_user_request'], re.IGNORECASE)
+                            for person in roster) and 0 < len(plan['goal']) <= 240):
                 query = {**plan['when'],'member_ids':[plan['member']]}
                 validate(query, context['primary_calendar_query_schema'])
                 context['primary_query_validator'](query)
+                draft = agenda_draft.get()
+                if draft is not None and plan['line_order'] != 'full_writer':
+                    draft['order'] = plan['line_order']
+                    draft['joiner'] = plan['joiner'].strip()
+                    draft['member_id'] = plan['member']
                 return ({'reply_language':plan['reply_language'],'requested_presentation':'none','goals':[{
                     'objective':plan['goal'],'evidence_need':'new_sources','work_need':'none','document_extent':'none',
                     'after_outcomes':[]}]}, {'single_day_agenda':True,'operations_dispatched':0,
@@ -145,12 +273,19 @@ class AgendaProvider(LocalFirstReasoningProvider):
             pass
         return ordinary(context, schema, remaining(deadline), context_tokens)
 
-    def structured_request_bytes(self, *, agenda_lookup=None, agenda_result=None, agenda_limitation=None, **kwargs):
+    def structured_request_bytes(self, *, agenda_lookup=None, agenda_result=None, agenda_limitation=None, calculated_reply=None, **kwargs):
         return super().structured_request_bytes(**kwargs)
 
-    def tool_chat(self, *, messages, tools, agenda_lookup=None, agenda_result=None, agenda_limitation=None, **kwargs):
+    def tool_chat(self, *, messages, tools, agenda_lookup=None, agenda_result=None, agenda_limitation=None, calculated_reply=None, **kwargs):
         deadline = monotonic() + kwargs['timeout_seconds']
         offered = {tool['function']['name']:tool['function']['parameters'] for tool in tools}
+        if calculated_reply and len(messages) == 2 and 'reply_with_sources' in offered:
+            answer, language = calculated_reply
+            params = offered['reply_with_sources']
+            args = to_wire({'response_type':'answer','reply_language':language,'answer':answer,
+                            'outcome_statuses':'A','outcome_proofs':{'outcome_1':[]}},params)
+            validate(args,params)
+            return self._tool_call('reply_with_sources',from_wire(args))
         if agenda_limitation and len(messages) in (2,4) and 'reply_with_sources' in offered:
             status, language = agenda_limitation
             shape = object_schema({'answer':{'type':'string','minLength':1,'maxLength':280}})
@@ -189,7 +324,7 @@ class AgendaProvider(LocalFirstReasoningProvider):
             {'function':{'name':name,'arguments':args},**ownership}]}}
 
     def _agenda_answer(self, messages, agenda_result, parameters, options):
-        handle, packet, language = agenda_result
+        handle, packet, language, draft = agenda_result
         data = packet['data']
         scope = data['query_scope']
         members = scope.get('member_ids') or []
@@ -215,6 +350,16 @@ class AgendaProvider(LocalFirstReasoningProvider):
                           'source_id':row.get('source_id')})
         if not items:
             return None
+        if draft and draft['member_id'] == members[0]:
+            joiner = draft['joiner']
+            if not any(ch.isdigit() or ch in '{}\r\n' for ch in joiner):
+                fields = ('title','local_start_clock') if draft['order'] == 'title_time' else ('local_start_clock','title')
+                answer = '\n'.join(' '.join(filter(None,(item[fields[0]],joiner,item[fields[1]]))) for item in items)
+                if agenda_lists_selected_events(answer,packet):
+                    args = to_wire({'response_type':'answer','reply_language':language,'answer':answer,
+                                    'outcome_statuses':'A','outcome_proofs':{'outcome_1':[handle]}},parameters)
+                    validate(args, parameters)
+                    return self._tool_call('reply_with_sources',from_wire(args))
         shape = object_schema({'next_tool':choice('reply_with_sources','full_assistant'),
                                'source':choice(handle,'none'), 'answer':{'type':'string'}})
         # Keep the actual native writing/language instructions and all source-bound day constraints.
