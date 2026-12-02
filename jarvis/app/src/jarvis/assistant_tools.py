@@ -413,6 +413,25 @@ class AssistantTools:
             if state is not None and state.turn.get('primary_outcomes'):
                 from jarvis.assistant_outcomes import answer_phase,document_phase,reference_access
                 from jarvis.assistant_required_inputs import pending_schema_names
+                # Qwen has already chosen the earlier occurrence and both sources. Advertise the
+                # remaining capabilities through normal schema discovery until it requests one.
+                from jarvis.assistant_required_inputs import required
+                from jarvis.assistant_queries import reference_context
+                goals = state.turn['primary_outcomes']
+                if (getattr(self.owner.provider,'single_day_reads',False) is True
+                        and self.owner.provider.assistant_schema_requests
+                        and state.turn.get('primary_focus_enabled') and len(goals) == 1
+                        and goals[0].get('evidence_need') == 'new_sources' and goals[0].get('work_need') == 'none'
+                        and goals[0].get('document_extent') == 'none' and not state.pending and not state.effects
+                        and not state.turn.get('required_user_input') and not state.turn.get('planning_input')
+                        and state.turn.get('primary_queries') and current_calendar_access.get().read
+                        and set(required(state,1)) == {'dated_calendar_content','household_profile'}):
+                    queries = reference_context(state)
+                    handles = (state.last_answer or {}).get('focus_event_handles') or []
+                    if (len(queries) == 1 and len(handles) == 1 and queries[0]['owners'] == [1]
+                            and queries[0]['selector'].get('kind') == 'events'
+                            and queries[0]['selector'].get('event_handles') == handles):
+                        names=('finish','capabilities_list','assistant_context','household_read','calendar_lookup')
                 names+=tuple(pending_schema_names(state))
                 from jarvis.assistant_governed_operations import compatible_bindings,dated_target_selected
                 from jarvis.assistant_outcomes import work_bindings

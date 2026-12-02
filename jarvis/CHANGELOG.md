@@ -1,3 +1,7 @@
+## 0.45.157
+
+- Load tool descriptions on demand for scoped calendar follow-ups and keep preparation replies focused.
+
 ## 0.45.156
 
 - Verify meeting ownership, distinguish overlapping meetings and report unavailable calendars promptly.

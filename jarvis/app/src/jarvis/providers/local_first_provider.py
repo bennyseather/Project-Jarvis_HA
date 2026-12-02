@@ -492,6 +492,11 @@ class LocalFirstReasoningProvider:
                 if observations[0].get('reread_appointment_locations') and not calendar_role_instruction:
                     from jarvis.assistant_primary_writing import APPOINTMENT_REPLY_GUIDANCE
                     calendar_role_instruction=APPOINTMENT_REPLY_GUIDANCE
+                    reference['appointment_reply_focus'] = (
+                        'Answer the current question directly. For a kit-only request, start with the items to bring '
+                        'and include applicable organiser conditions. Leave out the venue even in the introduction or '
+                        'appointment label. For a location question, identify the exact occurrence and distinguish '
+                        'its recorded location from any usual venue.')
                 if observations[0].get('calendar_reads'):
                     reference['calendar_reply_focus'] = (
                         'Decide which details answer the literal request. For a simple schedule overview, '
