@@ -159,6 +159,8 @@ def render_tool_observation(name,arguments,value,state,messages):
         scope = data.get('query_scope') or {}
         coverage = value.get('coverage') or {}
         handle = value.get('evidence_handle')
+        if arguments.get('view') == 'full_details' and state.turn.get('selected_agenda_detail') and handle:
+            state.turn['agenda_detail_handle'] = handle
         if (arguments.get('view') == 'titles_and_times' and handle and value.get('status') == 'ok'
                 and not value.get('error') and data.get('events') and not data.get('cursor')
                 and not any(coverage.get(key) for key in ('truncated', 'failures', 'refresh_limited'))

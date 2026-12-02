@@ -1,3 +1,7 @@
+## 0.45.156
+
+- Verify meeting ownership, distinguish overlapping meetings and report unavailable calendars promptly.
+
 ## 0.45.155
 
 - Speed up simple arithmetic and single-day appointment lists with the local Qwen assistant.

@@ -575,9 +575,26 @@ def agenda_lists_selected_events(answer, packet):
         except (TypeError, ValueError, KeyError, ZoneInfoNotFoundError):
             return False
         title = row['title'].casefold()
-        if local.date().isoformat() != scope['last_included_date'] or body.count(title) != 1:
+        if local.date().isoformat() != scope['last_included_date']:
             return False
-        entries.append((body.index(title), len(title), local.strftime('%H:%M')))
+        entries.append((title, local.strftime('%H:%M')))
+    titles = {title for title, _ in entries}
+    if len(titles) < len(entries):
+        # With repeated titles require a separate, unambiguous title/time line for each occurrence.
+        from collections import Counter
+        found = []
+        for line in body.splitlines():
+            names = [title for title in titles if title in line]
+            clocks = re.findall(r'(?<![0-9:])[0-2][0-9]:[0-5][0-9](?![0-9:])',line)
+            if not names and not clocks:
+                continue
+            if len(names) != 1 or line.count(names[0]) != 1 or len(clocks) != 1:
+                return False
+            found.append((names[0],clocks[0]))
+        return Counter(found) == Counter(entries)
+    if any(body.count(title) != 1 for title in titles):
+        return False
+    entries = [(body.index(title),len(title),clock) for title,clock in entries]
     entries.sort()
     # Allow the clock either before or after its title, using the same ordering throughout.
     def contains_clock(segment, clock):
@@ -594,8 +611,13 @@ async def compose_review(coordinator, original_review, arguments, state, *, call
     # For a complete agenda selected by Qwen, review its own answer first.
     # All original source checks and recovery on rejection still run below.
     handle = state.turn.get('agenda_evidence_handle')
-    dated = selected_dated_reply(coordinator, arguments, state) if handle else None
-    if not dated or dated[0] != handle or not agenda_lists_selected_events(arguments.get('answer', ''), dated[1]):
+    detail_handle = state.turn.get('agenda_detail_handle')
+    dated = selected_dated_reply(coordinator, arguments, state) if handle or detail_handle else None
+    body = arguments.get('answer', '')
+    detail = state.turn.get('selected_agenda_detail') or {}
+    reviewed_detail = dated and detail_handle == dated[0] and detail.get('reviewed_draft') == (detail_handle,body)
+    reviewed_list = dated and handle == dated[0] and agenda_lists_selected_events(body,dated[1])
+    if not (reviewed_detail or reviewed_list):
         await author_dated_reply(coordinator, arguments, state)
     selected = selected_calendar_input(coordinator, arguments, state)
     if selected is None:

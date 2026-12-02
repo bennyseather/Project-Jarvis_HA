@@ -472,16 +472,31 @@ class SourceTools:
             raise ToolError('calendar_forbidden','That calendar is not shared',status='forbidden')
         rows, failures = [], []
         planner = getattr(self.profile,'_planner',None)
+        failed_reads = state.turn.setdefault('failed_calendar_reads', {})
+        detail = state.turn.get('selected_agenda_detail')
         for entity in entities:
+            read_key = (entity,start.isoformat(),end.isoformat())
+            if read_key in failed_reads:
+                failures.append(dict(failed_reads[read_key]))
+                continue
             try:
                 raw = await self.fetch_calendar(entity,start,end)
-                from jarvis.calendar_membership import identity
+                from jarvis.calendar_membership import identity, uid_identity
                 state.calendar_observations=(state.calendar_observations+[{'source_id':entity,'start':start.isoformat(),'end':end.isoformat(),
                     'keys':{identity(e):digest(e) for e in raw if e.get('status')!='cancelled'},'status':'ok'}])[-32:]
                 for original in raw:
                     if original.get('status')=='cancelled':
                         continue
                     row = self.event(original,entity,planner)
+                    if state.turn.get('single_day_agenda') or detail:
+                        occurrence = uid_identity(original)
+                        if occurrence:
+                            row['occurrence_id'] = occurrence
+                    if detail and (selected != {detail['member']} or detail['member'] not in row['members']
+                                   or (row.get('occurrence_id') or row['raw_revision']) != detail['occurrence']
+                                   or (entity,row['key'],row['title'],row['start']) !=
+                                      (detail['source'],detail['key'],detail['title'],detail['start'])):
+                        continue
                     if row['members'] and not selected.intersection(row['members']):
                         continue
                     if datetime.fromisoformat(row['end'])<=start or datetime.fromisoformat(row['start'])>=end:
@@ -490,7 +505,9 @@ class SourceTools:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                failures.append({'source_id':entity,'status':'unavailable','code':type(exc).__name__})
+                failure = {'source_id':entity,'status':'unavailable','code':type(exc).__name__}
+                failed_reads[read_key] = failure
+                failures.append(failure)
                 state.calendar_observations=(state.calendar_observations+[{'source_id':entity,'start':start.isoformat(),'end':end.isoformat(),'status':'unavailable'}])[-32:]
         rows.sort(key=lambda r:(r['start'],r['title']))
         state.turn.setdefault('calendar_queries',[]).append({'start':start.isoformat(),'end':end.isoformat(),
@@ -543,6 +560,7 @@ class SourceTools:
             'source_availability':row['source_availability']} for row in health['data']['calendars']
             if row['refresh_status'] in ('failed','stale','incomplete') or row['source_availability']=='unavailable'] if health else []
         return result({**({'source_limitations':limitations} if health else {}),
+                      **({'occurrence_selection':'Only the previously selected occurrence still assigned to this member is included. An empty result means that occurrence could not be verified for this member.'} if detail else {}),
                       'query_scope':{'start':start.isoformat(),'start_weekday':start.strftime('%A'),
                           'end_exclusive':end.isoformat(),'end_exclusive_weekday':end.strftime('%A'),
                           'last_included_date':last_day.date().isoformat(),'last_included_weekday':last_day.strftime('%A'),

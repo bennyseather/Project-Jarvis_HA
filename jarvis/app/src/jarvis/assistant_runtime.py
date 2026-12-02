@@ -1606,6 +1606,16 @@ class AssistantCoordinator:
         from jarvis.assistant_qualifications import validate_speaker_identity
         validate_speaker_identity(args['answer'],self.owner.profile._data['members'],
             current_speaker.get().member_id or state.introduced)
+        # A question may quote the start times of the user's previously verified list.
+        # These labels only support clock validation, never a current appointment or an action.
+        clarification_times = []
+        choices = state.turn.get('ambiguous_agenda_detail') or {}
+        if (args.get('clarification') and args['answer'].strip().endswith('?') and current_calendar_access.get().read
+                and (state.turn.get('required_user_input') or {}).get('code') == 'calendar_occurrence_required'
+                and choices.get('field') == 'start time' and choices.get('labels') and not state.effects):
+            from jarvis.assistant_measurements import clocks
+            if clocks(args['answer']) == set(choices['labels']):
+                clarification_times = choices['labels']
         proposed_measurements=self.review_measurement_sources(args,state)
         confirmed_calendar=[deepcopy(row['result']['confirmed_request']) for handle in args['receipt_handles']
             if (row:=state.get(handle,'receipt')).get('status')=='confirmed'
@@ -1812,7 +1822,7 @@ class AssistantCoordinator:
                 lambda:validate_preparation_restrictions(args['answer'],events),
                 lambda:validate_departure_basis(args['answer'],[state.get(h,'evidence').get('data') for h in args['evidence_handles']]),
                 lambda:validate_measurements(args['answer'],events,
-                    [state.get(h,'evidence').get('data') for h in args['evidence_handles']]+measured_operations,
+                    [state.get(h,'evidence').get('data') for h in args['evidence_handles']]+measured_operations+clarification_times,
                     [row['text'] for row in state.utterances[-8:]])]
             calendar_only=bool(args['evidence_handles']) and all(
                 state.evidence_reads.get(handle,{}).get('tool','').startswith('calendar_')
@@ -1858,7 +1868,7 @@ class AssistantCoordinator:
             # user's task, assign a journey leg or select another source.
             # Dropping final references after a chosen read cannot disable it.
             try:validate_measurements(args['answer'],[],
-                [state.get(h,'evidence').get('data') for h in args['evidence_handles']]+measured_operations,
+                [state.get(h,'evidence').get('data') for h in args['evidence_handles']]+measured_operations+clarification_times,
                 [row['text'] for row in state.utterances[-8:]])
             except UnsupportedMeasurements as exc:
                 measurement_issue=exc.message

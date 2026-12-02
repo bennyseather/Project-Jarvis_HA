@@ -217,9 +217,10 @@ def calendar_listing_comparison(previous, current):
 
 
 APPOINTMENT_REPLY_GUIDANCE=(
-    'For packing, give each activity its kit and organiser conditions. End the kit sentence after the items. '
-    'Omit incidental places. For location or travel, give the exact calendar TITLE is at PLACE as a separate '
-    'sentence. If blank, the place is unconfirmed; describe a saved usual venue only as usual.')
+    "For kit questions give only each activity's kit and organiser conditions. Omit all venues unless "
+    'asked about location or travel. Then give the recorded place for that occurrence. A blank place '
+    'is unconfirmed. Label a usual venue as usual.')
+
 
 CALENDAR_REPLY_GUIDANCE=(APPOINTMENT_REPLY_GUIDANCE+' '
     'Keep clocks separate. Dated organiser notes override usual defaults. Preserve clothing alternatives, '
