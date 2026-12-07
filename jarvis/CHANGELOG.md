@@ -1,3 +1,7 @@
+## 0.45.161
+
+- Keep calendar switches within the local processing limit and answer from the named person's verified appointment.
+
 ## 0.45.160
 
 - Check the newly named person's calendar when switching between household members and clarify which appointment they mean.
