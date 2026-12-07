@@ -1,3 +1,7 @@
+## 0.45.159
+
+- Reuse a verified preparation reply from the selected appointment and check its meaning before final source review.
+
 ## 0.45.158
 
 - Resolve appointment follow-ups against the listed agenda, verify the requested person and time, and clarify ambiguous meetings.
