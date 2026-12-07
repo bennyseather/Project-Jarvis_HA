@@ -1,3 +1,7 @@
+## 0.45.158
+
+- Resolve appointment follow-ups against the listed agenda, verify the requested person and time, and clarify ambiguous meetings.
+
 ## 0.45.157
 
 - Load tool descriptions on demand for scoped calendar follow-ups and keep preparation replies focused.

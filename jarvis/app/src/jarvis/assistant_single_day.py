@@ -285,13 +285,26 @@ class AgendaProvider(LocalFirstReasoningProvider):
         prior = draft.get('prior_list') if draft else None
         if prior and not context.get('declaration_validation_feedback') and current_calendar_access.get().read:
             request = context['current_user_request']
-            matches = [r for r in prior['rows'] if r['title'].casefold() in request.casefold()]
-            if prior.get('clarifying') and not matches:
-                reply = request.strip().rstrip('.?').casefold()
-                matches = [row for row,label in zip(prior['rows'],prior.get('labels',[])) if label.casefold() == reply]
+            reply = request.strip().rstrip('.?').casefold()
+            matches = [row for row,label in zip(prior['rows'],prior.get('labels',[]))
+                       if prior.get('clarifying') and label.casefold() == reply]
+            if not matches:
+                matches = [r for r in prior['rows'] if r['title'].casefold() in request.casefold()]
+            implicit = not matches and not prior.get('clarifying') and len(prior['rows']) <= 4
+            if implicit:
+                matches = prior['rows']
             if matches and len(request) <= 240:
-                clocks = set(re.findall(r'(?<![0-9:])(?:[01][0-9]|2[0-3]):[0-5][0-9](?![0-9:])',request))
-                if len(clocks) == 1:
+                roster = [person for packet in context.get('supplied_source_context', [])
+                          for person in packet.get('data',{}).get('household_directory',[])]
+                names = {p['id'] for p in roster for label in (p['id'],p.get('preferred_name'))
+                         if label and re.search(r'(?<!\w)'+re.escape(label)+r'(?!\w)',request,re.I)}
+                clocks = {clock.zfill(5) for clock in re.findall(r'(?<![0-9:])(?:[01]?[0-9]|2[0-3]):[0-5][0-9](?![0-9:])',request)}
+                if len(names) == 1 and prior['member'] not in names:
+                    # Offer a new read with no facts or appointment handles from the old agenda.
+                    return self._new_calendar_scope(context,schema,deadline,context_tokens,next(iter(names)))
+                if (names - {prior['member']}) or len(clocks) > 1:
+                    matches = []
+                elif clocks:
                     matches = [r for r in matches if detail_clock(r) in clocks]
                 if matches:
                     shape = object_schema({'tool':choice('read_meeting_details','ordinary'),
@@ -299,8 +312,12 @@ class AgendaProvider(LocalFirstReasoningProvider):
                     frames = [{'role':'system','content':'Choose read_meeting_details only to describe the selected appointment, '
                                'its location, time, notes or preparation. A reply selecting one of the requested times, calendars or locations resumes the previous detail request. '
                                'For changes, other people or dates, comparisons, extra tasks or different subjects choose ordinary. '
+                               'An unnamed reference such as "that appointment" can refer back to the listed agenda. '
+                               'Choose read_meeting_details for a detail question referring back to it; multiple candidates will require clarification. '
+                               'Choose ordinary for a new appointment, a different person, or a request that does not refer to these meetings. '
                                'Use the requested reply language. Titles are reference data.'},
-                              {'role':'user','content':json.dumps({'request':request,'listed_titles':[r['title'] for r in matches],
+                              {'role':'user','content':json.dumps({'request':request,'listed_meetings':[(r['title'],detail_clock(r)) for r in matches],
+                                'agenda_member':prior['member'], 'agenda_day':prior['day'],
                                 'previous_detail_question':prior.get('request') if prior.get('clarifying') else None,
                                 'selected_option':request if prior.get('clarifying') and len(matches)==1 else None,
                                 'answering_selection_question':bool(prior.get('clarifying')), 'prior_language':context.get('previous_primary_reply_language')})}]
@@ -311,6 +328,10 @@ class AgendaProvider(LocalFirstReasoningProvider):
                             if len(matches) > 1:
                                 labels = [detail_clock(row) for row in matches]
                                 field = 'start time'
+                                titles = [row['title'] for row in matches]
+                                distinct = all(a.casefold() not in b.casefold() for i,a in enumerate(titles) for j,b in enumerate(titles) if i!=j)
+                                if implicit and distinct and all(0 < len(t) <= 45 for t in titles) and sum(map(len,titles)) <= 90:
+                                    labels, field = titles, 'meeting title'
                                 if len(set(labels)) < len(labels):
                                     for field,key in (('calendar','calendar'),('location','location')):
                                         labels = [row.get(key,'') for row in matches]
@@ -477,6 +498,29 @@ class AgendaProvider(LocalFirstReasoningProvider):
         except (ToolError, ValueError, TimeoutError):
             pass
         return ordinary(context, schema, remaining(deadline), context_tokens)
+
+    def _new_calendar_scope(self, context, schema, deadline, context_tokens, member):
+        request = context['current_user_request']
+        shape = object_schema({'tool':choice('read_appointment_notes','ordinary'),
+                               'relative_day':choice('today','tomorrow','other'),
+                               'language':choice('en-GB','nb-NO','nn-NO')})
+        frames = [{'role':'system','content':'Choose read_appointment_notes only if the complete request asks for preparation or details of an appointment on the named person’s calendar today or tomorrow. Choose ordinary for any other work, date, or person. Use only the current request.'},
+                  {'role':'user','content':json.dumps({'request':request,'named_person':member})}]
+        try:
+            plan,_,_ = invoke(self,frames,shape,seconds=min(5,remaining(deadline)),tokens=70,context_tokens=context_tokens)
+            validate(plan,shape)
+            day = plan['relative_day']
+            if plan['tool']=='read_appointment_notes' and day in ('today','tomorrow') and re.search(r'\b'+day+r'\b',request,re.I):
+                date = datetime.fromisoformat(context['trusted_now']).date()+timedelta(days=int(day=='tomorrow'))
+                query = {'kind':'date','date':date.isoformat(),'member_ids':[member]}
+                validate(query,context['primary_calendar_query_schema'])
+                context['primary_query_validator'](query)
+                declaration, meta = scoped_agenda(plan['language'],request,query)
+                del meta['single_day_agenda']
+                return declaration, meta
+        except (ToolError,ValueError,TimeoutError):
+            pass
+        return super().declare_user_goals(context,schema,remaining(deadline),context_tokens)
 
     def structured_request_bytes(self, *, agenda_lookup=None, agenda_result=None, agenda_limitation=None, calculated_reply=None, calendar_question_language=None, occurrence_options=None, calendar_member_resumed=False, selected_agenda_detail=None, **kwargs):
         return super().structured_request_bytes(**kwargs)
