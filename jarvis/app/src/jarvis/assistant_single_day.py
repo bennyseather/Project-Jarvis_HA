@@ -7,7 +7,7 @@ from time import monotonic
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from jarvis import assistant_queries
-from jarvis.assistant_date_claims import calendar_date_literals, weekday_occurrence_dates
+from jarvis.assistant_date_claims import calendar_date_literals, calendar_weekday_literals, weekday_occurrence_dates
 from jarvis.assistant_primary import invoke
 from jarvis.assistant_protocol import ToolError, validate
 from jarvis.assistant_reply_wire import from_wire, to_wire
@@ -26,6 +26,27 @@ def choice(*values):
 
 def object_schema(fields):
     return {'type': 'object', 'properties': fields, 'required': list(fields), 'additionalProperties': False}
+
+
+def named_agenda_days(request, now):
+    """Offer a compact read only for an unambiguous, literal trailing day."""
+    match = re.search(r'\b(today|tomorrow|\d{4}-\d{2}-\d{2}|(?:next|this|upcoming)\s+'
+                      r'(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday))\b[?.!\s]*$', request, re.I)
+    if not match:
+        return {}
+    prefix = request[:match.start()]
+    if (re.search(r'[\d,;/&+]', prefix) or calendar_date_literals(prefix) or calendar_weekday_literals(prefix)
+            or re.search(r'\b(?:today|tomorrow|yesterday|tonight|weekends?|days?|weeks?|months?|years?|'
+                         r'from|before|after|since|until|through|between|except|excluding|instead|versus|not|and|or)\b', prefix, re.I)):
+        return {}
+    label = match[1].lower()
+    if label in ('today','tomorrow'):
+        return {label: {'kind':'date','date':(now.date()+timedelta(days=int(label=='tomorrow'))).isoformat()}}
+    if label[0].isdigit():
+        return {label: {'kind':'date','date':label}}
+    modifier, weekday = label.split()
+    occurrence = {'next':'next','this':'this_week','upcoming':'upcoming_including_today'}[modifier]
+    return {modifier+' '+weekday.title(): {'kind':'weekday','weekday':weekday.title(),'occurrence':occurrence}}
 
 
 # Bound to this request (also inherited by the inference thread).
@@ -455,6 +476,8 @@ class AgendaProvider(LocalFirstReasoningProvider):
                   if person.get('id') in members and person.get('preferred_name')]
         named = {person['member_id'] for person in roster if re.search(
             r'(?<!\w)' + re.escape(person['name']) + r'(?!\w)', context['current_user_request'], re.IGNORECASE)}
+        if len(named) > 1:
+            return ordinary(context, schema, remaining(deadline), context_tokens)
         shape = object_schema({'additional_filter_phrase': {'type':'string','maxLength':64},
                                'next_tool': choice('calendar_lookup', 'ask_calendar_member', 'calculator', 'answer', 'ask', 'full_assistant'),
                                'member': choice(*sorted(named), 'current_speaker', 'none'), 'when': {'oneOf':[
@@ -489,13 +512,28 @@ class AgendaProvider(LocalFirstReasoningProvider):
             'calendar_dates':{day:weekday_occurrence_dates(now.date(),day) for day in
                               ('Monday','Tuesday','Wednesday','Thursday','Friday','Saturday','Sunday')},
             'timezone':context['timezone']}
-        if named and not speaker_member:
-            # Explicit member names need no speaker resolution. Use the established named-agenda planner.
-            shape['properties'].update(additional_filter_phrase={'type':'string'},
-                next_tool=choice('calendar_lookup','calculator','answer','ask','full_assistant'),
-                member=choice(*members,'none'),goal={'type':'string'})
-            shape['properties']['when']['oneOf'][1]['properties']['date'] = {'type':'string'}
-            calendar_context['permitted_members'] = roster
+        named_plan = bool(named) and not speaker_member
+        if named_plan:
+            # Qwen selects the whole request or returns it to the general planner.
+            # Keep the literal objective instead of asking the model to copy it.
+            days = named_agenda_days(context['current_user_request'], now)
+            if not days:
+                return ordinary(context, schema, remaining(deadline), context_tokens)
+            shape = object_schema({'additional_filter_phrase':{'type':'string'}, 'tool':choice('calendar_lookup','calculator','full_assistant'),
+                                   'member':choice(*sorted(named),'none'), 'day':choice(*days,'other'),
+                                   'language':choice('en-GB','nb-NO','nn-NO'), 'order':choice('title_time','time_title','full_writer'),
+                                   'joiner':{'type':'string','maxLength':24}})
+            rules = ('You are Jarvis. Extract additional_filter_phrase from the literal request. The person and day belong '
+                     'in member and day; neither is an additional filter. For a plain agenda return the empty string. '
+                     'Copy any extra filter or additional task verbatim. Examples: "What does Alex have planned Friday?" '
+                     'gives an empty string; "on the sports calendar Friday" gives "sports calendar"; '
+                     '"after school Friday" gives "after school"; "and set a reminder" gives "set a reminder". '
+                     'Choose calendar_lookup ONLY for the whole agenda of one named person for one day. '
+                     'Any other task, preparation, restriction, comparison or change needs full_assistant. '
+                     'Use day other for an unsupported day; never approximate. Choose calculator only for standalone '
+                     'arithmetic. Select the reply language and appointment line order; write a short joiner such as "at". '
+                     'Use full_writer for qualifications. Output compact JSON.')
+            calendar_context = {'named_members':[p for p in roster if p['member_id'] in named]}
         else:
             rules += (' For a request about the speaker (I, my, me), select current_speaker as member. '
                       'For a simple personal agenda with no identified speaker select ask_calendar_member. '
@@ -508,6 +546,12 @@ class AgendaProvider(LocalFirstReasoningProvider):
         try:
             plan, _, _ = invoke(self, frames, shape, seconds=min(timeout_seconds,6), tokens=240, context_tokens=context_tokens)
             validate(plan, shape)
+            if named_plan:
+                if plan['tool']=='calendar_lookup' and plan['day']=='other':
+                    return ordinary(context, schema, remaining(deadline), context_tokens)
+                plan = {'next_tool':plan['tool'], 'member':plan['member'], 'additional_filter_phrase':plan['additional_filter_phrase'],
+                        'when':days.get(plan['day'],{'kind':'none'}), 'reply_language':plan['language'],
+                        'goal':context['current_user_request'], 'line_order':plan['order'], 'joiner':plan['joiner']}
             if plan['next_tool'] == 'calculator':
                 phrases = operand_phrases(context['current_user_request'])
                 if not phrases:

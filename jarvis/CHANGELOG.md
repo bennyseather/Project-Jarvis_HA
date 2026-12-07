@@ -1,3 +1,7 @@
+## 0.45.162
+
+- Reduce waiting time for simultaneous named calendar requests and verify the selected person and day.
+
 ## 0.45.161
 
 - Keep calendar switches within the local processing limit and answer from the named person's verified appointment.
