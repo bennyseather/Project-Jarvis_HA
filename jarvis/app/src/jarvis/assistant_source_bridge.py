@@ -614,7 +614,7 @@ async def compose_review(coordinator, original_review, arguments, state, *, call
     detail_handle = state.turn.get('agenda_detail_handle')
     dated = selected_dated_reply(coordinator, arguments, state) if handle or detail_handle else None
     body = arguments.get('answer', '')
-    detail = state.turn.get('selected_agenda_detail') or {}
+    detail = state.turn.get('selected_agenda_detail') or state.turn.get('fresh_appointment_detail') or {}
     reviewed_detail = dated and detail_handle == dated[0] and detail.get('reviewed_draft') == (detail_handle,body)
     reviewed_list = dated and handle == dated[0] and agenda_lists_selected_events(body,dated[1])
     if not (reviewed_detail or reviewed_list):

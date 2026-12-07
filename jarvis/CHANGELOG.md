@@ -1,3 +1,7 @@
+## 0.45.160
+
+- Check the newly named person's calendar when switching between household members and clarify which appointment they mean.
+
 ## 0.45.159
 
 - Reuse a verified preparation reply from the selected appointment and check its meaning before final source review.

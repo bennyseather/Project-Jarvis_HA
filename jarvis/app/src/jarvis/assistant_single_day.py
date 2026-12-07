@@ -4,7 +4,7 @@ import re
 from contextvars import ContextVar
 from datetime import datetime, timedelta
 from time import monotonic
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from jarvis import assistant_queries
 from jarvis.assistant_date_claims import calendar_date_literals, weekday_occurrence_dates
@@ -121,12 +121,17 @@ def scoped_agenda(language,goal,query):
 
 
 def agenda_references(answer, packet):
+    refs = calendar_references(packet)
+    return refs if refs and agenda_lists_selected_events(answer, packet) else None
+
+
+def calendar_references(packet):
     data = packet.get('data', {})
     scope = data.get('query_scope', {})
     members = scope.get('member_ids', [])
     if (packet.get('status') != 'ok' or packet.get('error') or data.get('cursor') or len(members) != 1
             or len(data.get('events', [])) > 24 or any((packet.get('coverage') or {}).get(k)
-            for k in ('truncated','failures','refresh_limited')) or not agenda_lists_selected_events(answer, packet)):
+            for k in ('truncated','failures','refresh_limited'))):
         return None
     if any(row.get('equivalent_event_handles') for row in data.get('events', [])):
         # The ordinary reader refreshes all contributing calendars for a coalesced appointment.
@@ -146,6 +151,43 @@ def agenda_references(answer, packet):
 
 def detail_clock(row):
     return datetime.fromisoformat(row['start']).astimezone(ZoneInfo('Europe/Oslo')).strftime('%H:%M')
+
+
+def bind_fresh_appointment(state, packet, handle):
+    """Bind only occurrences supplied by the newly requested person's complete dated read."""
+    target = state.turn['fresh_appointment_request']
+    refs = calendar_references(packet)
+    if not refs or (refs['member'],refs['day']) != (target['member'],target['day']):
+        return
+    rows = refs['rows']
+    if len(rows) != len(packet['data']['events']) or any(
+            not row.get('title') or not row.get('start') or row.get('all_day') for row in packet['data']['events']):
+        return
+    # A dated lookup also returns overnight meetings that began before this local day.
+    scope_zone = packet['data']['query_scope'].get('timezone') or 'Europe/Oslo'
+    for event in packet['data']['events']:
+        try:
+            start = datetime.fromisoformat(event['start'])
+            zone = ZoneInfo(event.get('timezone') or scope_zone)
+            if start.tzinfo is None or start.astimezone(zone).date().isoformat() != refs['day']:
+                return
+        except (TypeError, ValueError, ZoneInfoNotFoundError):
+            return
+    if len(rows) == 1:
+        state.turn['fresh_appointment_detail'] = {**rows[0],'member':refs['member'],'detail_request':target['request']}
+        state.turn['agenda_detail_handle'] = handle
+        return
+    labels = [row['title'] for row in rows]
+    if any(not title or len(title)>45 or any(title.casefold() in other.casefold()
+            for j,other in enumerate(labels) if j!=i) for i,title in enumerate(labels)):
+        labels = [detail_clock(row) for row in rows]
+    if len(set(labels)) != len(labels):
+        labels = []
+    state.turn['ambiguous_agenda_detail'] = {**refs,'request':target['request'],'labels':labels,'clarifying':True}
+    state.turn['occurrence_question_proof'] = handle
+    state.turn['required_user_input'] = {'code':'calendar_occurrence_required','missing':['calendar_target'],
+        'message':'Ask which appointment the user means on the newly checked calendar. Do not guess.',
+        'outcome_ids':[state.turn['primary_outcomes'][0]['outcome_id']]}
 
 
 def remaining(deadline):
@@ -185,6 +227,9 @@ class AgendaCoordinator(AssistantCoordinator):
                                         for row in state.last_trace)
 
         if resume and state.turn['single_day_agenda']:
+            state.turn['calendar_member_resumed'] = True
+        if draft.get('fresh_appointment_request') and state.turn['single_day_agenda']:
+            state.turn['fresh_appointment_request'] = draft['fresh_appointment_request']
             state.turn['calendar_member_resumed'] = True
         if draft.get('selected_detail') and state.turn['single_day_agenda']:
             state.turn['selected_agenda_detail'] = draft['selected_detail']
@@ -235,6 +280,8 @@ class AgendaCoordinator(AssistantCoordinator):
             if 1 < len(labels) <= 4:
                 options['calendar_question_language'] = state.turn['request_plan']['reply_language']
                 options['occurrence_options'] = labels
+                if state.turn.get('occurrence_question_proof') in state.turn.get('evidence_handles', []):
+                    options['occurrence_question_proof'] = state.turn['occurrence_question_proof']
                 return options
         if required.get('code') == 'calendar_member_required' and any(name in exposed for name in ('ask_user','reply_with_sources')) and not state.effects:
             options['calendar_question_language'] = state.turn['request_plan']['reply_language']
@@ -263,7 +310,9 @@ class AgendaCoordinator(AssistantCoordinator):
         refs = assistant_queries.available(state)
         if 'calendar_lookup' in exposed and len(refs) == 1:
             options['agenda_lookup'] = refs[0]
-        detail = state.turn.get('selected_agenda_detail')
+        detail = state.turn.get('selected_agenda_detail') or state.turn.get('fresh_appointment_detail')
+        if state.turn.get('fresh_appointment_request'):
+            options['fresh_appointment_lookup'] = True
         if detail:
             options['selected_agenda_detail'] = detail
         handle = state.turn.get('agenda_detail_handle' if detail else 'agenda_evidence_handle')
@@ -504,7 +553,7 @@ class AgendaProvider(LocalFirstReasoningProvider):
         shape = object_schema({'tool':choice('read_appointment_notes','ordinary'),
                                'relative_day':choice('today','tomorrow','other'),
                                'language':choice('en-GB','nb-NO','nn-NO')})
-        frames = [{'role':'system','content':'Choose read_appointment_notes only if the complete request asks for preparation or details of an appointment on the named person’s calendar today or tomorrow. Choose ordinary for any other work, date, or person. Use only the current request.'},
+        frames = [{'role':'system','content':'Choose read_appointment_notes only for preparation or details of an unspecified appointment on the named person’s calendar today or tomorrow. If the request selects a particular title, activity, time, or calendar, choose ordinary. Choose ordinary for any other work, date, or person. Use only the current request.'},
                   {'role':'user','content':json.dumps({'request':request,'named_person':member})}]
         try:
             plan,_,_ = invoke(self,frames,shape,seconds=min(5,remaining(deadline)),tokens=70,context_tokens=context_tokens)
@@ -515,17 +564,16 @@ class AgendaProvider(LocalFirstReasoningProvider):
                 query = {'kind':'date','date':date.isoformat(),'member_ids':[member]}
                 validate(query,context['primary_calendar_query_schema'])
                 context['primary_query_validator'](query)
-                declaration, meta = scoped_agenda(plan['language'],request,query)
-                del meta['single_day_agenda']
-                return declaration, meta
+                agenda_draft.get()['fresh_appointment_request'] = {'member':member,'day':date.isoformat(),'request':request}
+                return scoped_agenda(plan['language'],request,query)
         except (ToolError,ValueError,TimeoutError):
             pass
         return super().declare_user_goals(context,schema,remaining(deadline),context_tokens)
 
-    def structured_request_bytes(self, *, agenda_lookup=None, agenda_result=None, agenda_limitation=None, calculated_reply=None, calendar_question_language=None, occurrence_options=None, calendar_member_resumed=False, selected_agenda_detail=None, **kwargs):
+    def structured_request_bytes(self, *, agenda_lookup=None, agenda_result=None, agenda_limitation=None, calculated_reply=None, calendar_question_language=None, occurrence_options=None, occurrence_question_proof=None, calendar_member_resumed=False, selected_agenda_detail=None, fresh_appointment_lookup=False, **kwargs):
         return super().structured_request_bytes(**kwargs)
 
-    def tool_chat(self, *, messages, tools, agenda_lookup=None, agenda_result=None, agenda_limitation=None, calculated_reply=None, calendar_question_language=None, occurrence_options=None, calendar_member_resumed=False, selected_agenda_detail=None, **kwargs):
+    def tool_chat(self, *, messages, tools, agenda_lookup=None, agenda_result=None, agenda_limitation=None, calculated_reply=None, calendar_question_language=None, occurrence_options=None, occurrence_question_proof=None, calendar_member_resumed=False, selected_agenda_detail=None, fresh_appointment_lookup=False, **kwargs):
         deadline = monotonic() + kwargs['timeout_seconds']
         offered = {tool['function']['name']:tool['function']['parameters'] for tool in tools}
         if calendar_question_language and ('ask_user' in offered or 'reply_with_sources' in offered):
@@ -547,7 +595,7 @@ class AgendaProvider(LocalFirstReasoningProvider):
                 params = offered[clarification_tool]
                 field = 'question' if clarification_tool == 'ask_user' else 'answer'
                 args = to_wire({'response_type':'ask_user','reply_language':calendar_question_language,
-                                field:out['question'],'outcome_statuses':'U','outcome_proofs':{'outcome_1':[]}},params)
+                                field:out['question'],'outcome_statuses':'U','outcome_proofs':{'outcome_1':[occurrence_question_proof] if occurrence_question_proof else []}},params)
                 validate(args,params)
                 return self._tool_call(clarification_tool,from_wire(args))
             except (ToolError,ValueError,TimeoutError):
@@ -577,7 +625,7 @@ class AgendaProvider(LocalFirstReasoningProvider):
             except (ToolError, ValueError, TimeoutError):
                 pass
         if agenda_lookup and (len(messages) == 2 or (calendar_member_resumed and messages[-1].get('role') == 'user')) and 'calendar_lookup' in offered:
-            args = {'query_reference':agenda_lookup,'view':'full_details' if selected_agenda_detail else 'titles_and_times'}
+            args = {'query_reference':agenda_lookup,'view':'full_details' if selected_agenda_detail or fresh_appointment_lookup else 'titles_and_times'}
             validate(args, offered['calendar_lookup'])
             return self._tool_call('calendar_lookup', args, outcome_ids=[1])
         if (agenda_result and (len(messages) == 4 or calendar_member_resumed) and messages[-1].get('tool_name') == 'calendar_lookup'
