@@ -1,3 +1,7 @@
+## 0.45.167
+
+- Use distinctive search terms for scoped preference recall after a name clarification.
+
 ## 0.45.166
 
 - Ask whose preference to read when the speaker is unknown and speed up person-scoped recall.

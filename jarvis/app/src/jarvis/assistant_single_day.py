@@ -751,8 +751,9 @@ class AgendaProvider(LocalFirstReasoningProvider):
                            'language':choice('en-GB','nb-NO','nn-NO')})]}
         frames = [{'role':'system','content':(
             'Choose memory_search only if the entire question asks to recall one previously stated personal preference '
-            'of the supplied member. Choose the '
-            'search terms that identify the stored topic. Choose the requested reply language. This lookup is '
+            'of the supplied member. Search by distinctive topic keywords. Each keyword may independently match '
+            'a record. Omit articles, pronouns, the member name and generic preference words unless essential '
+            'to identify a named subject. Choose the requested reply language. This lookup is '
             'read-only. Choose full_assistant for any requested change, facts about others, new preferences, multiple tasks, historical '
             'comparisons, formatting requests, appointments, general advice or any uncertainty.')},
             {'role':'user','content':json.dumps({'member':member,'speaker':context.get('speaker'),
