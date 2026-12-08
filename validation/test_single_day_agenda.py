@@ -7,6 +7,45 @@ from jarvis import assistant_single_day as agenda
 
 
 class SingleDayTests(unittest.TestCase):
+    def test_preference_writer_requires_one_current_record_for_selected_person(self):
+        lookup={'query':'commuting','member_ids':['mia']}
+        record={'subjects':['mia'],'kind':'preference','currently_applicable':True,
+                'temporal_state':'current','quote':'I usually walk.'}
+        read={'tool':'memory_search','arguments':lookup,'outcome_ids':[1],'status':'ok',
+              'evidence_handle':'current_read','coverage':{'total_matches':1},'data':{'memories':[record]}}
+        state=SimpleNamespace(turn={'outcome_observations':[read],'evidence_handles':['current_read'],
+                                    'request_plan':{'reply_language':'en-GB'}})
+        def request():
+            return agenda.preference_writer_request(state,lookup,'How does Mia usually commute?')
+        self.assertEqual(request()[2:],('current_read','en-GB'))
+        for fields in ({'subjects':['another']},{'temporal_state':'upcoming'},
+                       {'currently_applicable':False},{'valid_until':'tomorrow'}):
+            with self.subTest(fields=fields), patch.dict(record,fields):
+                self.assertIsNone(request())
+        with patch.dict(read['data'],{'memories':[record,record]}):
+            self.assertIsNone(request())
+        with patch.dict(state.turn,{'evidence_handles':[]}):
+            self.assertIsNone(request())
+
+    def test_named_memory_declaration_can_only_select_one_scoped_read(self):
+        provider = object.__new__(agenda.AgendaProvider)
+        context = {'current_user_request':"How does Mia usually travel?"}
+        selected = {'tool':'memory_search','member':'mia','query':'travel','language':'en-GB'}
+        for decision in ({'tool':'full_assistant'}, {**selected,'member':'someone_else'},
+                         {**selected,'tool':'correct_detail'}, selected):
+            draft = {}
+            with self.subTest(decision=decision), patch.object(agenda,'invoke',return_value=(decision,None,0)):
+                result = provider._named_memory_lookup(context,'mia',draft,agenda.monotonic()+8,16384)
+                if decision != selected:
+                    self.assertIsNone(result)
+                    self.assertEqual(draft,{})
+                    continue
+                goal, trace = result
+                self.assertEqual(goal['goals'][0]['work_need'],'none')
+                self.assertEqual(trace['primary_required_input_families'],[['retained_conversation_details']])
+                self.assertEqual(trace['primary_governed_choices'],[None])
+                self.assertEqual(draft['memory_search'],{'query':'travel','member_ids':['mia']})
+
     def test_profile_is_exact(self):
         settings = dict(assistant_profile='qwen9b_primary_v10', model='qwen3.5:9b-q4_K_M',
                         context_tokens=16384, fallback_to_openai=False)

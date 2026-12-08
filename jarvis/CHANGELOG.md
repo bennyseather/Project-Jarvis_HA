@@ -1,3 +1,7 @@
+## 0.45.165
+
+- Verify saved preference corrections and shorten replies to simple named-person preference lookups.
+
 ## 0.45.164
 
 - Keep the selected day and verified empty-agenda reply when a user answers whose calendar to check.

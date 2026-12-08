@@ -319,8 +319,9 @@ class AssistantTools:
             return False
         from jarvis.assistant_required_inputs import required
         number=goals[0]['outcome_id']
-        return (state.turn.get('primary_governed_choices')=={number:'manage_retained_detail'}
-                and not required(state,number))
+        choices = state.turn.get('primary_governed_choices')
+        return (choices=={number:'manage_retained_detail'} or
+                (choices=={number:'replace_selected_detail'} and not state.pending)) and not required(state,number)
 
     def capability_names(self,state=None):
         if standalone_reply(state):return []
@@ -342,6 +343,9 @@ class AssistantTools:
                 names.append(REVISION_TOOL)
             return names
         hidden={'finish','memory_change','time_resolve'}
+        if (state is not None and 'replace_selected_detail' in (state.turn.get('primary_governed_choices') or {}).values()
+                and not any(row['kind'] in ('memory','legacy_memory') for row in state.handles.values())):
+            hidden.add('correct_detail')
         if state is not None and state.turn.get('documentation_catalogue_missing'):
             hidden.update(DOCUMENTATION_READERS)
         if state is not None and getattr(self.owner.provider,'assistant_primary_focus',False) and not self.revisable_calendar_drafts(state):
@@ -373,6 +377,8 @@ class AssistantTools:
             # Offer lookup, save and correction together; the normal dispatch checks still apply.
             memory_tools={'memory_search','household_read','assistant_context','remember_detail',
                           'remember_household_detail','correct_detail','memory_change'}
+            if 'replace_selected_detail' in state.turn['primary_governed_choices'].values():
+                memory_tools={'memory_search','household_read','assistant_context','correct_detail'}
             if not any(row['kind'] in ('memory','legacy_memory') for row in state.handles.values()):
                 memory_tools.discard('correct_detail')
             return [name for name in self.definitions if name in memory_tools and name not in hidden]
@@ -566,6 +572,16 @@ class AssistantTools:
                 if domains:parameters['properties']['domains']['items']['enum']=domains
                 else:parameters['properties'].pop('domains',None)
             if state is not None:
+                if name=='correct_detail' and state.turn.get('primary_focus_enabled'):
+                    parameters['properties']['source_quote']['description']=(
+                        'Copy the words stating the NEW value verbatim from the current user message. '
+                        'Keep pronouns as written. The memory handle identifies the person. '
+                        'Do not substitute their name or quote the old record.')
+                    replacing = 'replace_selected_detail' in (state.turn.get('primary_governed_choices') or {}).values()
+                    if replacing or state.turn.get('retry_memory_quote'):
+                        excerpts=re.split(r'(?<=[.!?;])\s+|[\r\n]+',state.turn['text'].strip())
+                        if len(excerpts)<=12 and all(0<len(s)<=600 and redact_data(s)==s for s in excerpts):
+                            parameters['properties']['source_quote']['examples']=list(dict.fromkeys(excerpts))
                 if name in ('reminder_preview','reminder_preview_before_event') and state.turn.get('primary_focus_enabled'):
                     quote=state.turn.get('text','')
                     if 0<len(quote)<=2000 and redact_data(quote)==quote:

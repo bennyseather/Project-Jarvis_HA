@@ -1660,7 +1660,13 @@ class LocalFirstReasoningProvider:
                     'a different action or target, ambiguous when an essential choice is unclear, not_requested for '
                     'an unrequested effect, and private_export for a disclosure the user did not authorise.')
                 if retained_replacement:
-                    schema['properties']['replacement_value_quote']={'type':'string','minLength':1,'maxLength':1200}
+                    denied=[label for label in schema['properties']['decision']['enum'] if label!='requested']
+                    schema={'oneOf':[
+                        {'type':'object','properties':{'decision':{'type':'string','enum':['requested']},
+                            'replacement_value_quote':{'type':'string','minLength':1,'maxLength':1200}},
+                         'required':['decision','replacement_value_quote'],'additionalProperties':False},
+                        {'type':'object','properties':{'decision':{'type':'string','enum':denied}},
+                         'required':['decision'],'additionalProperties':False}]}
                     instructions+=(' A requested replacement needs replacement_value_quote, the exact words from the '
                         'current user request that state the new value. Copy them from the proposed source_quote. '
                         'An old value, target name or forget command is not a new value.')
@@ -1691,6 +1697,8 @@ class LocalFirstReasoningProvider:
         if focus:
             from jarvis.assistant_primary import parse_reply
             value=parse_reply(response,self.policy.model,16384)
+            if retained_replacement and value=={'decision':'requested'}:
+                return {'allowed':False,'reason':'ambiguous'}
             validate(value,schema)
             reason=value['decision']
             if reason=='requested' and selection_quotes is not None and value.get('target_selection_quote') not in selection_quotes:

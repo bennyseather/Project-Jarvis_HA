@@ -132,6 +132,41 @@ class OperationTests(unittest.IsolatedAsyncioTestCase):
         store._save.assert_not_called();store.deliver.assert_not_awaited()
         self.assertFalse(self.state.receipts)
 
+    async def test_correction_retry_offers_user_words_and_blocked_change_is_unavailable(self):
+        from test_assistant_primary import provider
+        self.f.a.provider=provider('qwen9b_primary_v10')
+        self.f.a.provider.admit_assistant_operation=Mock(side_effect=AssertionError('Paraphrase reached admission'))
+        runtime=AssistantCoordinator(self.f.a);self.addAsyncCleanup(runtime.close)
+        self.turn('Correct the saved preference. She now prefers the ferry.')
+        self.state.turn['primary_focus_enabled']=True
+        with self.assertRaises(ToolError) as invalid:
+            await runtime.admit_tool('correct_detail',{'memory_handle':'unknown',
+                'source_quote':'Mia prefers the ferry.'},self.state)
+        self.assertEqual(invalid.exception.code,'ungrounded_user_statement')
+        quotes=runtime.tools.exposed('correct_detail',self.state)['function']['parameters']['properties']['source_quote']['examples']
+        self.assertEqual(quotes,['Correct the saved preference.','She now prefers the ferry.'])
+        self.state.turn.update(primary_governed_choices={1:'replace_selected_detail'},
+            accepted_outcome_results=[{'outcome_id':1,'status':'blocked','references':[]}])
+        self.state.turn.pop('retry_memory_quote')
+        self.assertNotIn('correct_detail',runtime.tools.capability_names(self.state))
+        self.state.handle('memory',{'id':'fixture','revision':'1'})
+        self.assertIn('correct_detail',runtime.tools.capability_names(self.state))
+        quotes=runtime.tools.exposed('correct_detail',self.state)['function']['parameters']['properties']['source_quote']['examples']
+        self.assertIn('She now prefers the ferry.',quotes)
+        self.state.turn['text']='Can you correct the saved preference to "Mia prefers the ferry"?'
+        quote_schema=runtime.tools.exposed('correct_detail',self.state)['function']['parameters']['properties']['source_quote']
+        from jarvis.assistant_protocol import validate
+        validate('Mia prefers the ferry',quote_schema)
+        args={'answer':'The correction could not be saved.','basis':'general','evidence_handles':[],
+            'receipt_handles':[],'focus_event_handles':[],'focus_member_ids':[],
+            'pending_review_handles':[],'presentation':'none','clarification':False}
+        for family in ('replace_selected_detail','manage_retained_detail'):
+            with self.subTest(family=family):
+                self.state.turn['primary_governed_choices']={1:family}
+                delivery=runtime.finish(args,self.state)
+                self.assertEqual(delivery['status'],'unavailable')
+                self.assertFalse(delivery['assistant_receipts'])
+
     async def test_reminder_admission_checks_literal_quote_and_exposes_real_speaker_binding(self):
         from test_assistant_primary import provider
         self.f.a.provider=provider('qwen9b_primary_v10')

@@ -567,6 +567,14 @@ class AssistantCoordinator:
         if definition:validate(args,definition['function']['parameters'])
         if name=='home_action':self.tools.home_action_preflight(args,state)
         proposal=redact_data(dict(args))
+        if state.turn.get('primary_focus_enabled') and name=='correct_detail':
+            from jarvis.assistant_actions import ActionTools
+            try:
+                ActionTools(self.owner,self.tools.sources).quote(args.get('source_quote',''),state)
+            except ToolError as exc:
+                if exc.code=='ungrounded_user_statement':
+                    state.turn['retry_memory_quote']=True
+                raise
         if self.compact_context and (name in ('remember_detail','remember_household_detail')
                 or name=='memory_change' and args.get('operation')=='remember'):
             from jarvis.assistant_actions import ActionTools
@@ -2219,7 +2227,13 @@ class AssistantCoordinator:
                     state.awaiting={'operation':'clarify','original_request':state.turn['text'],'question':args['answer'],
                         'source_statement':state.utterances[-1],'expires':self.owner.clock()+1200}
             else:state.awaiting={}
-        return self.reply(answer,'clarification_required' if args['clarification'] else 'success',
+        status='clarification_required' if args['clarification'] else 'success'
+        families=state.turn.get('primary_governed_choices') or {}
+        if not args['clarification'] and any(outcome['status']=='blocked'
+                and families.get(outcome['outcome_id']) in ('replace_selected_detail','manage_retained_detail')
+                for outcome in state.turn.get('accepted_outcome_results',[])):
+            status='unavailable'
+        return self.reply(answer,status,
                           sources=sources,assistant_trace=state.last_trace,assistant_receipts=receipts,assistant_proposals=proposals,
                           assistant_knowledge_generation=self.knowledge_generation)
 
