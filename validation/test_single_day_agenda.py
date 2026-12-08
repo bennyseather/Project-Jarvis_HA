@@ -7,6 +7,31 @@ from jarvis import assistant_single_day as agenda
 
 
 class SingleDayTests(unittest.TestCase):
+    def test_remaining_work_is_scoped_to_the_member_and_occurrence(self):
+        selected = dict(member='mia', source='family', key='abc', start='2026-10-29T19:00:00',
+                        title='Rehearsal', checklist=True, detail_request='What does Mia need for rehearsal?')
+        row = dict(source_id='family', key='abc', start=selected['start'], title='Rehearsal',
+                   members=['mia', 'benny'])
+        packet = {'status':'ok', 'data':{'events':[row], 'query_scope':{'member_ids':['mia']}}}
+        def writer():
+            return agenda.AgendaProvider._detail_writer_request(('proof',packet,'en-GB',None),selected)
+        self.assertIsNone(writer()[2]['remaining'])
+        self.assertEqual(writer()[2]['checklist_owner'],'mia')
+        self.assertEqual(writer()[2]['question'],selected['detail_request'])
+        done = {'text':'Instrument', 'kind':'equipment', 'ready':True}
+        todo = {'text':'Music', 'kind':'equipment', 'ready':False,'basis':'reported for this appointment'}
+        usual = {'text':'Warm up', 'kind':'preparation','ready':False,'basis':'usual preparation; check organiser notes'}
+        mia = {'person':'mia', 'checklist':[done, todo, usual]}
+        row['reported_preparation'] = {'records':[mia, {'person':'benny', 'checklist':[
+            {'text':'Camera', 'kind':'equipment', 'ready':False}]}]}
+        self.assertEqual(writer()[2]['remaining'], {
+            'reported_for_this_appointment':[{'task':'Music','kind':'equipment'}],
+            'usual_only_unconfirmed_for_this_appointment':[{'task':'Warm up','kind':'preparation'}]})
+        mia['checklist'] = [done]
+        self.assertEqual(writer()[2]['remaining'], {})
+        row['start'] = '2026-10-30T19:00:00'
+        self.assertIsNone(writer())
+
     def test_unidentified_preference_never_offers_a_personal_read(self):
         provider = object.__new__(agenda.AgendaProvider)
         context = {'current_user_request':'How do I usually commute?', 'supplied_source_context':['private fixture']}

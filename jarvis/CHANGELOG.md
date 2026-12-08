@@ -1,3 +1,7 @@
+## 0.45.168
+
+- Answer preparation questions from the selected person and appointment, distinguishing usual items from dated reports.
+
 ## 0.45.167
 
 - Use distinctive search terms for scoped preference recall after a name clarification.
