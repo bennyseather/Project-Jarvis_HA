@@ -1,3 +1,7 @@
+## 0.45.164
+
+- Keep the selected day and verified empty-agenda reply when a user answers whose calendar to check.
+
 ## 0.45.163
 
 - Only list appointments assigned to the requested person and verify an empty agenda against the calendar.

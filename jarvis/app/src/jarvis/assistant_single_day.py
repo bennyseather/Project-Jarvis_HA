@@ -444,6 +444,8 @@ class AgendaProvider(LocalFirstReasoningProvider):
                     return ordinary(context,schema,remaining(deadline),context_tokens)
                 if resume['order'] != 'full_writer':
                     draft.update(order=resume['order'],joiner=resume['joiner'],member_id=member)
+                    if resume.get('if_empty') and query['kind'] == 'date':
+                        draft.update(if_empty=resume['if_empty'], agenda_date=query['date'])
                 return scoped_agenda(resume['language'],resume['goal'],query)
         if not fresh_read.get() or context.get('declaration_validation_feedback'):
             return ordinary(context, schema, remaining(deadline), context_tokens)
@@ -538,6 +540,11 @@ class AgendaProvider(LocalFirstReasoningProvider):
                      '"No appointments listed." Omit names, dates and explanations. Output compact JSON.')
             calendar_context = {'calendar_lookup':{'member':named_member,'day':named_day}}
         else:
+            if not speaker_member:
+                shape['properties']['if_empty'] = {'type':'string','maxLength':48}
+                shape['required'].append('if_empty')
+                rules += (' In if_empty write just the local-language equivalent of "No appointments listed." '
+                          'Omit names, dates and explanations. Only a verified empty calendar can use it.')
             rules += (' For a request about the speaker (I, my, me), select current_speaker as member. '
                       'For a simple personal agenda with no identified speaker select ask_calendar_member. '
                       'Never guess a person from the household list. For an identified speaker choose calendar_lookup. '
@@ -573,9 +580,15 @@ class AgendaProvider(LocalFirstReasoningProvider):
                     and not plan['additional_filter_phrase'].strip()):
                 draft = agenda_draft.get()
                 if draft is not None and plan['when']['kind'] in ('date','weekday'):
-                    draft['pending_member'] = {'when':plan['when'], 'language':plan['reply_language'],
+                    # Resolve on the asking turn. A name supplied after midnight must retain this day.
+                    when = plan['when']
+                    day = (when['date'] if when['kind'] == 'date' else
+                           weekday_occurrence_dates(now.date(),when['weekday'])[when['occurrence']])
+                    draft['pending_member'] = {'when':{'kind':'date','date':day}, 'language':plan['reply_language'],
                                                'order':plan['line_order'],'joiner':plan['joiner'].strip(),
                                                'goal':context['current_user_request']}
+                    if plan.get('if_empty') and when in named_agenda_days(context['current_user_request'],now).values():
+                        draft['pending_member']['if_empty'] = plan['if_empty'].strip()
                 return ({'reply_language':plan['reply_language'],'requested_presentation':'none','goals':[{
                     'objective':context['current_user_request'],'evidence_need':'conversation','work_need':'none',
                     'document_extent':'none','after_outcomes':[]}]}, {
