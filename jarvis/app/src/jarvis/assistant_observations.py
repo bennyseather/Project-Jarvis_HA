@@ -164,8 +164,10 @@ def render_tool_observation(name,arguments,value,state,messages):
         if arguments.get('view') == 'full_details' and state.turn.get('fresh_appointment_request') and handle:
             from jarvis.assistant_single_day import bind_fresh_appointment
             bind_fresh_appointment(state, state.get(handle, 'evidence'), handle)
-        if (arguments.get('view') == 'titles_and_times' and handle and value.get('status') == 'ok'
-                and not value.get('error') and data.get('events') and not data.get('cursor')
+        if (arguments.get('view') == 'titles_and_times' and handle
+                and ((value.get('status') == 'ok' and data.get('events')) or
+                     (value.get('status') == 'ok_empty' and coverage.get('assigned_only') and data.get('events') == []))
+                and not value.get('error') and not data.get('cursor')
                 and not any(coverage.get(key) for key in ('truncated', 'failures', 'refresh_limited'))
                 and scope.get('start') and scope.get('last_included_date') == scope['start'][:10]):
             state.turn['agenda_evidence_handle'] = handle

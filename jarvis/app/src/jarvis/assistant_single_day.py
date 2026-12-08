@@ -12,7 +12,7 @@ from jarvis.assistant_primary import invoke
 from jarvis.assistant_protocol import ToolError, validate
 from jarvis.assistant_reply_wire import from_wire, to_wire
 from jarvis.assistant_runtime import AssistantCoordinator
-from jarvis.assistant_source_bridge import agenda_lists_selected_events
+from jarvis.assistant_source_bridge import agenda_lists_selected_events, verified_empty_agenda
 from jarvis.calendar_context import current_calendar_access
 from jarvis.providers.local_first_provider import LocalFirstReasoningProvider
 
@@ -342,7 +342,7 @@ class AgendaCoordinator(AssistantCoordinator):
         handle = state.turn.get('agenda_detail_handle' if detail else 'agenda_evidence_handle')
         if 'reply_with_sources' in exposed and handle and handle in state.turn.get('evidence_handles', []):
             packet = state.get(handle, 'evidence')
-            if (packet.get('status') == 'ok' or (detail and packet.get('status') == 'ok_empty')) and not packet.get('error'):
+            if packet.get('status') in ('ok','ok_empty') and not packet.get('error'):
                 options['agenda_result'] = (handle, packet, state.turn['request_plan']['reply_language'], state.turn.get('agenda_reply_draft'))
         return options
 
@@ -519,21 +519,24 @@ class AgendaProvider(LocalFirstReasoningProvider):
             days = named_agenda_days(context['current_user_request'], now)
             if not days:
                 return ordinary(context, schema, remaining(deadline), context_tokens)
+            named_member, = named
+            named_day, = days
             shape = object_schema({'additional_filter_phrase':{'type':'string'}, 'tool':choice('calendar_lookup','calculator','full_assistant'),
-                                   'member':choice(*sorted(named),'none'), 'day':choice(*days,'other'),
                                    'language':choice('en-GB','nb-NO','nn-NO'), 'order':choice('title_time','time_title','full_writer'),
-                                   'joiner':{'type':'string','maxLength':24}})
-            rules = ('You are Jarvis. Extract additional_filter_phrase from the literal request. The person and day belong '
-                     'in member and day; neither is an additional filter. For a plain agenda return the empty string. '
+                                   'joiner':{'type':'string','maxLength':24}, 'if_empty':{'type':'string','maxLength':48}})
+            rules = ('You are Jarvis. The offered calendar_lookup reads exactly the supplied member and day. '
+                     'Choose it only if both match the requested subject and date. Neither is an additional filter. '
+                     'For a plain agenda return the empty string for additional_filter_phrase. '
                      'Copy any extra filter or additional task verbatim. Examples: "What does Alex have planned Friday?" '
                      'gives an empty string; "on the sports calendar Friday" gives "sports calendar"; '
                      '"after school Friday" gives "after school"; "and set a reminder" gives "set a reminder". '
                      'Choose calendar_lookup ONLY for the whole agenda of one named person for one day. '
                      'Any other task, preparation, restriction, comparison or change needs full_assistant. '
-                     'Use day other for an unsupported day; never approximate. Choose calculator only for standalone '
+                     'Use full_assistant for a different or unclear day; never approximate. Choose calculator only for standalone '
                      'arithmetic. Select the reply language and appointment line order; write a short joiner such as "at". '
-                     'Use full_writer for qualifications. Output compact JSON.')
-            calendar_context = {'named_members':[p for p in roster if p['member_id'] in named]}
+                     'Use full_writer for qualifications. In if_empty write just the local-language equivalent of '
+                     '"No appointments listed." Omit names, dates and explanations. Output compact JSON.')
+            calendar_context = {'calendar_lookup':{'member':named_member,'day':named_day}}
         else:
             rules += (' For a request about the speaker (I, my, me), select current_speaker as member. '
                       'For a simple personal agenda with no identified speaker select ask_calendar_member. '
@@ -547,11 +550,10 @@ class AgendaProvider(LocalFirstReasoningProvider):
             plan, _, _ = invoke(self, frames, shape, seconds=min(timeout_seconds,6), tokens=240, context_tokens=context_tokens)
             validate(plan, shape)
             if named_plan:
-                if plan['tool']=='calendar_lookup' and plan['day']=='other':
-                    return ordinary(context, schema, remaining(deadline), context_tokens)
-                plan = {'next_tool':plan['tool'], 'member':plan['member'], 'additional_filter_phrase':plan['additional_filter_phrase'],
-                        'when':days.get(plan['day'],{'kind':'none'}), 'reply_language':plan['language'],
-                        'goal':context['current_user_request'], 'line_order':plan['order'], 'joiner':plan['joiner']}
+                plan = {'next_tool':plan['tool'], 'member':named_member, 'additional_filter_phrase':plan['additional_filter_phrase'],
+                        'when':days[named_day], 'reply_language':plan['language'],
+                        'goal':context['current_user_request'], 'line_order':plan['order'], 'joiner':plan['joiner'],
+                        'if_empty':plan['if_empty']}
             if plan['next_tool'] == 'calculator':
                 phrases = operand_phrases(context['current_user_request'])
                 if not phrases:
@@ -590,6 +592,10 @@ class AgendaProvider(LocalFirstReasoningProvider):
                     draft['order'] = plan['line_order']
                     draft['joiner'] = plan['joiner'].strip()
                     draft['member_id'] = target
+                    if plan.get('if_empty'):
+                        draft['if_empty'] = plan['if_empty'].strip()
+                        draft['agenda_date'] = (query['date'] if query['kind'] == 'date' else
+                            weekday_occurrence_dates(now.date(), query['weekday'])[query['occurrence']])
                 return scoped_agenda(plan['reply_language'],plan['goal'],query)
         except (ToolError, ValueError, TimeoutError):
             pass
@@ -787,11 +793,18 @@ class AgendaProvider(LocalFirstReasoningProvider):
         scope = data['query_scope']
         members = scope.get('member_ids') or []
         coverage = packet.get('coverage') or {}
-        if (packet.get('status') != 'ok' or packet.get('error') or len(members) != 1 or data.get('cursor')
+        if (packet.get('status') not in ('ok','ok_empty') or packet.get('error') or len(members) != 1 or data.get('cursor')
                 or any(coverage.get(key) for key in ('failures','truncated','refresh_limited'))
                 or str(scope.get('start',''))[:10] != scope.get('last_included_date')
                 or len(data.get('events',[])) > 24):
             return None
+        if packet['status'] == 'ok_empty':
+            if not draft or not verified_empty_agenda(packet,draft.get('member_id'),draft.get('agenda_date'),language,draft.get('if_empty')):
+                return None
+            args = to_wire({'response_type':'answer','reply_language':language,'answer':draft['if_empty'],
+                            'outcome_statuses':'A','outcome_proofs':{'outcome_1':[handle]}},parameters)
+            validate(args, parameters)
+            return self._tool_call('reply_with_sources',from_wire(args))
         items = []
         for row in data['events']:
             if members[0] not in (row.get('members') or []):

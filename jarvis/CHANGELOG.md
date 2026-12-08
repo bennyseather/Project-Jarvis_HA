@@ -1,3 +1,7 @@
+## 0.45.163
+
+- Only list appointments assigned to the requested person and verify an empty agenda against the calendar.
+
 ## 0.45.162
 
 - Reduce waiting time for simultaneous named calendar requests and verify the selected person and day.

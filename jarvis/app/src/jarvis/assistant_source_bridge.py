@@ -553,6 +553,37 @@ async def review_native_calculation(coordinator, original_review, arguments, sta
         return result
 
 
+def verified_empty_agenda(packet, member, expected_day, language, answer):
+    """Recognise a narrow, model-authored absence statement with complete personal evidence."""
+    from datetime import date, datetime, timedelta
+    from zoneinfo import ZoneInfo
+    if not isinstance(expected_day, str):
+        return False
+    try:
+        day = date.fromisoformat(expected_day)
+        midnight = datetime.combine(day, datetime.min.time(), tzinfo=ZoneInfo('Europe/Oslo'))
+        next_midnight = midnight + timedelta(days=1)
+    except (ValueError, OverflowError):
+        return False
+    data = packet.get('data') or {}
+    scope = data.get('query_scope') or {}
+    coverage = packet.get('coverage') or {}
+    sources = set(scope.get('source_ids') or ())
+    wording = {'en-GB': ('no appointments listed', 'no appointments are listed'),
+               'nb-NO': ('ingen avtaler oppført', 'ingen avtaler er oppført'),
+               'nn-NO': ('ingen avtalar oppførte', 'ingen avtalar er oppførte')}
+    return bool(isinstance(answer,str) and answer.strip().removesuffix('.').casefold() in wording.get(language,())
+                and member and scope.get('member_ids') == [member]
+                and scope.get('timezone') == 'Europe/Oslo' and scope.get('last_included_date') == expected_day
+                and scope.get('start') == midnight.isoformat() and scope.get('end_exclusive') == next_midnight.isoformat()
+                and coverage.get('unrestricted_member_day') is True
+                and packet.get('status') == 'ok_empty' and not packet.get('error')
+                and data.get('events') == [] and data.get('cursor') == ''
+                and coverage.get('assigned_only') is True and coverage.get('total_returned') == 0
+                and coverage.get('failures') == [] and coverage.get('truncated') is False and not coverage.get('refresh_limited')
+                and sources and sources <= {r.get('source_id') for r in packet.get('sources',[])})
+
+
 def agenda_lists_selected_events(answer, packet):
     from datetime import datetime
     from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -617,7 +648,10 @@ async def compose_review(coordinator, original_review, arguments, state, *, call
     detail = state.turn.get('selected_agenda_detail') or state.turn.get('fresh_appointment_detail') or {}
     reviewed_detail = dated and detail_handle == dated[0] and detail.get('reviewed_draft') == (detail_handle,body)
     reviewed_list = dated and handle == dated[0] and agenda_lists_selected_events(body,dated[1])
-    if not (reviewed_detail or reviewed_list):
+    draft = state.turn.get('agenda_reply_draft') or {}
+    authored_empty = (dated and handle == dated[0] and body == draft.get('if_empty')
+                      and verified_empty_agenda(dated[1],draft.get('member_id'),draft.get('agenda_date'),dated[3],body))
+    if not (reviewed_detail or reviewed_list or authored_empty):
         await author_dated_reply(coordinator, arguments, state)
     selected = selected_calendar_input(coordinator, arguments, state)
     if selected is None:

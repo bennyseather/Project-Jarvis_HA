@@ -462,6 +462,8 @@ class SourceTools:
             raise ToolError('calendar_interval_required','Resolve the requested relative date with date_weekday or date_period first; then use its date_handle',missing=['date_handle'])
         selected = self.people(a.get('member_ids', []))
         entities = [h if h in self.allowed and h.startswith('calendar.') else state.get(h,'source')['entity'] for h in a.get('source_handles',[])] or sorted(e for e in self.allowed if e.startswith('calendar.'))
+        assigned_only = (state.turn.get('single_day_agenda') and len(a.get('member_ids', [])) == 1
+                         and not state.turn.get('fresh_appointment_request') and not state.turn.get('selected_agenda_detail'))
         if (getattr(self.owner.provider,'assistant_compact_context',False) and not a.get('source_handles')
                 and 'benny' not in selected):
             # These calendars' records are already assigned to their known
@@ -470,6 +472,8 @@ class SourceTools:
             entities=[entity for entity in entities if entity not in {CALENDARS['work'],CALENDARS['travel']}]
         if any(e not in self.allowed for e in entities):
             raise ToolError('calendar_forbidden','That calendar is not shared',status='forbidden')
+        if assigned_only and not entities:
+            raise ToolError('calendar_forbidden','No calendar is shared for this read.',status='forbidden')
         rows, failures = [], []
         planner = getattr(self.profile,'_planner',None)
         failed_reads = state.turn.setdefault('failed_calendar_reads', {})
@@ -497,7 +501,7 @@ class SourceTools:
                                    or (entity,row['key'],row['title'],row['start']) !=
                                       (detail['source'],detail['key'],detail['title'],detail['start'])):
                         continue
-                    if row['members'] and not selected.intersection(row['members']):
+                    if (row['members'] or assigned_only) and not selected.intersection(row['members']):
                         continue
                     if datetime.fromisoformat(row['end'])<=start or datetime.fromisoformat(row['start'])>=end:
                         continue
@@ -577,7 +581,13 @@ class SourceTools:
                                 **({'upstream_creation_or_deletion':'not_determined_by_this_read','refresh_limited':refresh_limited} if health else {}),
                                 'source_information':{e:self.calendar_information(e) for e in entities},
                                 'missing_event_meaning':'Not returned in this scoped read is not proof that an appointment was never created, deleted, or absent upstream. Check ownership, query scope and calendar_health before diagnosing missing appointments.',
-                                'scope':'Connected calendars only; routines are separate; unassigned events remain visible.'})
+                                'scope':('Connected calendars only; only events assigned to the selected member are included.'
+                                         if assigned_only else 'Connected calendars only; routines are separate; unassigned events remain visible.'),
+                                **({'assigned_only':True,
+                                    'unrestricted_member_day':not any(a.get(k) for k in ('source_handles','query','cursor'))
+                                        and start.time() == end.time() == datetime.min.time()
+                                        and end.date() == start.date() + timedelta(days=1)}
+                                   if assigned_only else {})})
 
     def calendar_school_context(self,selected,start,end):
         """Read usual school context for the primary's exact calendar people.
