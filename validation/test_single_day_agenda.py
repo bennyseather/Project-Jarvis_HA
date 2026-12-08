@@ -7,6 +7,19 @@ from jarvis import assistant_single_day as agenda
 
 
 class SingleDayTests(unittest.TestCase):
+    def test_unidentified_preference_never_offers_a_personal_read(self):
+        provider = object.__new__(agenda.AgendaProvider)
+        context = {'current_user_request':'How do I usually commute?', 'supplied_source_context':['private fixture']}
+        for failure in (TimeoutError(), ValueError()):
+            draft = {}
+            with self.subTest(failure=failure), patch.object(agenda,'invoke',side_effect=failure) as call:
+                _,trace = provider._speaker_preference(context,None,draft,agenda.monotonic()+5,16384)
+                self.assertTrue(trace['preference_subject_missing'])
+                self.assertEqual(trace['primary_required_input_families'],[[]])
+                self.assertNotIn('memory_search',str(call.call_args.args[2]))
+                self.assertNotIn('private fixture',str(call.call_args.args[1]))
+                self.assertNotIn('memory_search',draft)
+
     def test_preference_writer_requires_one_current_record_for_selected_person(self):
         lookup={'query':'commuting','member_ids':['mia']}
         record={'subjects':['mia'],'kind':'preference','currently_applicable':True,

@@ -14,6 +14,7 @@ from jarvis.assistant_reply_wire import from_wire, to_wire
 from jarvis.assistant_runtime import AssistantCoordinator
 from jarvis.assistant_source_bridge import agenda_lists_selected_events, verified_empty_agenda
 from jarvis.calendar_context import current_calendar_access
+from jarvis.household_speaker import PERSONAL
 from jarvis.providers.local_first_provider import LocalFirstReasoningProvider
 
 agenda_draft = ContextVar('agenda_draft', default=None)
@@ -262,7 +263,7 @@ class AgendaCoordinator(AssistantCoordinator):
                     and not state.pending and not state.tasks and not state.awaiting and not state.last_plan)
         token = fresh_read.set(('allowed' if current_calendar_access.get().read else 'denied') if eligible else False)
         last = state.last_answer or {}
-        resume = (last.get('calendar_member_request') if last.get('clarification')
+        resume = ((last.get('calendar_member_request') or last.get('preference_member_request')) if last.get('clarification')
                   and last.get('clock',0) + 1200 > self.owner.clock() and not state.pending
                   and state.awaiting.get('operation') in (None,'clarify') and current_calendar_access.get().read else None)
         draft = {'resume':resume} if resume else {}
@@ -303,9 +304,16 @@ class AgendaCoordinator(AssistantCoordinator):
             state.turn['ambiguous_agenda_detail'] = choices
         if draft.get('pending_member'):
             state.turn['pending_calendar_member'] = draft['pending_member']
+        if any(row.get('primary_outcome_declaration', {}).get('preference_subject_missing') for row in state.last_trace):
+            state.turn['required_user_input'] = {
+                'code':'speaker_name_required','missing':['speaker_name'],'message':'Ask who is speaking.',
+                'outcome_ids':[state.turn['primary_outcomes'][0]['outcome_id']]}
+            state.turn['speaker_question'] = draft.get('speaker_question')
         if draft.get('memory_search') and any(row.get('primary_outcome_declaration', {}).get('named_memory_lookup')
                 for row in state.last_trace):
             state.turn['selected_memory_search'] = draft['memory_search']
+            if resume and 'preference' in resume:
+                state.turn['resumed_preference'] = resume['preference']
         if draft.get('order') and state.turn['single_day_agenda']:
             state.turn['agenda_reply_draft'] = draft
 
@@ -323,6 +331,8 @@ class AgendaCoordinator(AssistantCoordinator):
         if pending and (state.last_answer or {}).get('clarification'):
             state.last_answer['calendar_member_request'] = pending
         last = state.last_answer
+        if last and last.get('clarification') and 'speaker_question' in state.turn:
+            last['preference_member_request'] = {'preference':state.turn['text']}
         if last and last.get('clarification') and state.turn.get('ambiguous_agenda_detail'):
             last['listed_calendar'] = state.turn['ambiguous_agenda_detail']
         elif last and not last.get('clarification') and state.turn.get('single_day_agenda') and not state.turn.get('selected_agenda_detail'):
@@ -340,10 +350,13 @@ class AgendaCoordinator(AssistantCoordinator):
                 and not state.turn.get('required_user_input') and not state.turn.get('planning_input')):
             options['selected_memory_search'] = lookup
             if 'reply_with_sources' in exposed and not state.effects:
-                writer = preference_writer_request(state,lookup,text)
+                writer = preference_writer_request(state,lookup,state.turn.get('resumed_preference',text))
                 if writer:
                     options['preference_writer'] = writer
         required = state.turn.get('required_user_input') or {}
+        if required.get('code') == 'speaker_name_required' and state.turn.get('speaker_question') and not state.effects:
+            options['speaker_question'] = state.turn['speaker_question']
+            return options
         if required.get('code') == 'calendar_occurrence_required' and current_calendar_access.get().read and not state.effects:
             choices = state.turn.get('ambiguous_agenda_detail') or {}
             labels = choices.get('labels',[])
@@ -482,6 +495,11 @@ class AgendaProvider(LocalFirstReasoningProvider):
                        if person.get('id') in permitted and person.get('preferred_name','').casefold() == supplied}
             if len(matches) == 1:
                 member = matches.pop()
+                if 'preference' in resume:
+                    selected = self._named_memory_lookup(
+                        {**context,'current_user_request':resume['preference'],'selected_subject':member},
+                        member,draft,deadline,context_tokens)
+                    return selected or ordinary(context,schema,remaining(deadline),context_tokens)
                 query = {**resume['when'],'member_ids':[member]}
                 try:
                     validate(query,context['primary_calendar_query_schema'])
@@ -561,6 +579,11 @@ class AgendaProvider(LocalFirstReasoningProvider):
                               ('Monday','Tuesday','Wednesday','Thursday','Friday','Saturday','Sunday')},
             'timezone':context['timezone']}
         named_plan = bool(named) and not speaker_member
+        request = context['current_user_request']
+        if draft is not None and not named and PERSONAL.search(request) and not named_agenda_days(request, now):
+            selected = self._speaker_preference(context, speaker_member, draft, deadline, context_tokens)
+            if selected:
+                return selected
         if named_plan:
             # Qwen selects the whole request or returns it to the general planner.
             # Keep the literal objective instead of asking the model to copy it.
@@ -686,6 +709,39 @@ class AgendaProvider(LocalFirstReasoningProvider):
             pass
         return super().declare_user_goals(context,schema,remaining(deadline),context_tokens)
 
+    def _speaker_preference(self, context, member, draft, deadline, context_tokens):
+        if member:
+            return self._named_memory_lookup(context, member, draft, deadline, context_tokens)
+        shape = {'oneOf':[object_schema({'tool':choice('full_assistant')}),
+                          object_schema({'tool':choice('ask_user'),'language':choice('en-GB','nb-NO','nn-NO'),
+                                         'question':{'type':'string','minLength':4,'maxLength':120}})]}
+        frames = [{'role':'system','content':(
+            'You are Jarvis. The speaker is unidentified. If the user asks for their own remembered preference, '
+            'choose ask_user and write one short question asking for their name in their language. '
+            'No names or personal facts are available. Choose full_assistant for other requests.')},
+            {'role':'user','content':context['current_user_request']}]
+        try:
+            plan, _, _ = invoke(self,frames,shape,seconds=min(4,remaining(deadline)),tokens=80,context_tokens=context_tokens)
+            validate(plan,shape)
+        except (ToolError,ValueError,TimeoutError):
+            # A failed shortcut cannot establish whose facts to read. Let the existing
+            # missing-speaker workflow ask for the name with the remaining time.
+            return self._missing_preference_subject(context, None, draft)
+        if plan['tool'] != 'ask_user':
+            return None
+        return self._missing_preference_subject(context,plan,draft)
+
+    @staticmethod
+    def _missing_preference_subject(context, plan, draft):
+        language = plan['language'] if plan else context.get('previous_primary_reply_language') or 'en-GB'
+        if plan:
+            draft['speaker_question'] = (language,plan['question'])
+        return ({'reply_language':language,'requested_presentation':'none','goals':[{
+            'objective':context['current_user_request'],'evidence_need':'conversation','work_need':'none',
+            'document_extent':'none','after_outcomes':[]}]},
+            {'preference_subject_missing':True,'operations_dispatched':0,'primary_calendar_query_definitions':[{'kind':'none'}],
+             'primary_required_input_families':[[]],'primary_governed_choices':[None]})
+
     def _named_memory_lookup(self, context, member, draft, deadline, context_tokens):
         """Let the primary choose a scoped lookup and its arguments in its declaration."""
         shape = {'oneOf':[
@@ -699,7 +755,9 @@ class AgendaProvider(LocalFirstReasoningProvider):
             'search terms that identify the stored topic. Choose the requested reply language. This lookup is '
             'read-only. Choose full_assistant for any requested change, facts about others, new preferences, multiple tasks, historical '
             'comparisons, formatting requests, appointments, general advice or any uncertainty.')},
-            {'role':'user','content':json.dumps({'member':member,'request':context['current_user_request']})}]
+            {'role':'user','content':json.dumps({'member':member,'speaker':context.get('speaker'),
+                                                'subject_explicitly_selected_in_reply':context.get('selected_subject'),
+                                                'request':context['current_user_request']})}]
         try:
             plan, _, _ = invoke(self, frames, shape, seconds=min(4,remaining(deadline)), tokens=100,
                                 context_tokens=context_tokens)
@@ -717,6 +775,7 @@ class AgendaProvider(LocalFirstReasoningProvider):
              'primary_governed_choices':[None]})
 
     def structured_request_bytes(self, *, selected_memory_search=None, preference_writer=None, agenda_lookup=None, agenda_result=None, agenda_limitation=None, calculated_reply=None, calendar_question_language=None, occurrence_options=None, occurrence_question_proof=None, calendar_member_resumed=False, selected_agenda_detail=None, fresh_appointment_lookup=False, **kwargs):
+        kwargs.pop('speaker_question',None)
         if preference_writer and kwargs['messages'][-1].get('tool_name') == 'memory_search':
             return len(json.dumps(preference_writer[:2],ensure_ascii=False).encode())
         if (fresh_appointment_lookup and calendar_member_resumed and agenda_result and selected_agenda_detail
@@ -732,6 +791,14 @@ class AgendaProvider(LocalFirstReasoningProvider):
     def tool_chat(self, *, messages, tools, selected_memory_search=None, preference_writer=None, agenda_lookup=None, agenda_result=None, agenda_limitation=None, calculated_reply=None, calendar_question_language=None, occurrence_options=None, occurrence_question_proof=None, calendar_member_resumed=False, selected_agenda_detail=None, fresh_appointment_lookup=False, **kwargs):
         deadline = monotonic() + kwargs['timeout_seconds']
         offered = {tool['function']['name']:tool['function']['parameters'] for tool in tools}
+        question = kwargs.pop('speaker_question',None)
+        if question and ('ask_user' in offered or 'reply_with_sources' in offered):
+            tool = 'ask_user' if 'ask_user' in offered else 'reply_with_sources'
+            field = 'question' if tool == 'ask_user' else 'answer'
+            args = to_wire({'response_type':'ask_user','reply_language':question[0],field:question[1],
+                            'outcome_statuses':'U','outcome_proofs':{'outcome_1':[]}},offered[tool])
+            validate(args,offered[tool])
+            return self._tool_call(tool,from_wire(args))
         if preference_writer and messages[-1].get('tool_name') == 'memory_search' and 'reply_with_sources' in offered:
             frames, shape, handle, language = preference_writer
             try:
@@ -746,7 +813,7 @@ class AgendaProvider(LocalFirstReasoningProvider):
                     return self._tool_call('reply_with_sources',from_wire(args))
             except (ValueError,TimeoutError):
                 pass
-        if (selected_memory_search and len(messages) == 2 and messages[-1].get('role') == 'user'
+        if (selected_memory_search and messages[-1].get('role') == 'user'
                 and 'memory_search' in offered and kwargs.get('outcome_ids') == [1]):
             try:
                 validate(selected_memory_search,offered['memory_search'])

@@ -1,3 +1,7 @@
+## 0.45.166
+
+- Ask whose preference to read when the speaker is unknown and speed up person-scoped recall.
+
 ## 0.45.165
 
 - Verify saved preference corrections and shorten replies to simple named-person preference lookups.
