@@ -514,13 +514,14 @@ class ActionTools:
         """Check the current approval and its bound proposal before any dispatch."""
         normalise=lambda value:' '.join(value.strip().casefold().strip(' .!').split())
         quote=normalise(a['user_confirmation_quote'])
-        if quote!=normalise(state.turn['text']) or quote not in {
+        row=state.pending.get(a['pending_handle'])
+        report_approval=bool(row and row['kind']=='planning_report' and quote=='yes, confirm that update')
+        if quote!=normalise(state.turn['text']) or (not report_approval and quote not in {
                 'yes','yes please','yes, please','confirm','go ahead','approved','do it','ja','ja takk','bekreft','gjør det','gjer det',
                 'apply that change','please apply that change',
-                'confirm household change','confirm reminder'}:
+                'confirm household change','confirm reminder'}):
             raise ToolError('confirmation_required','An explicit current confirmation of the displayed proposal is required',status='forbidden')
         handle=a['pending_handle']
-        row=state.pending.get(handle)
         if not row or row['binding']!=state.binding or row['expires']<=self.owner.clock():
             raise ToolError('confirmation_expired','That proposal expired or belongs to another conversation; review it again')
         if row['profile_revision']!=self.owner.profile._data['revision']:
@@ -629,7 +630,10 @@ class ActionTools:
             out=self.receipt(state,'disabled_routine_draft',done,status='confirmed' if done.get('status')=='success' else 'uncertain')
         elif kind=='planning_report':
             done=await self.owner.followups.confirm(payload['session'],payload['owner'],payload['token'])
-            out=self.receipt(state,'dated_report_saved',done,status='confirmed' if done.get('state')=='confirmed' else 'uncertain')
+            item=done.get('item') or {}
+            outcome={key:item[key] for key in ('title','person','date','version') if key in item}
+            outcome.update(state=done.get('state'),message=done.get('message'))
+            out=self.receipt(state,'dated_report_saved',outcome,status='confirmed' if done.get('state')=='confirmed' else 'uncertain')
         else:
             raise ToolError('pending_kind_unsupported','The pending operation needs its supported service confirmation')
         state.pending.pop(handle,None)
@@ -1011,7 +1015,11 @@ class ActionTools:
         review=preview.get('token') or preview.get('review_token')
         if not review:
             return result(preview,status='ambiguous')
-        return self.pending(state,'planning_report',{'session':token,'owner':owner,'token':review,'preview':preview,'event_handle':a['event_handle']},'Save the reviewed dated preparation report: '+quote)
+        if preview.get('kind')!='report' or preview.get('scope')!='one_off':
+            followups.cancel_pending(followups.session(token,owner))
+            return result({'message':'This tool reviews preparation for one appointment only.'},status='conflict')
+        summary=' '.join([item['name']+' — '+item['title']+' ('+item['date']+').',*preview['lines']])
+        return self.pending(state,'planning_report',{'session':token,'owner':owner,'token':review,'event_handle':a['event_handle']},summary)
 
     async def issue_or_development(self, a, state):
         self.sources.require_household()

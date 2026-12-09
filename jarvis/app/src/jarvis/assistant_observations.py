@@ -159,6 +159,16 @@ def render_tool_observation(name,arguments,value,state,messages):
         scope = data.get('query_scope') or {}
         coverage = value.get('coverage') or {}
         handle = value.get('evidence_handle')
+        prep=state.turn.get('preparation')
+        if prep:
+            from jarvis import assistant_queries
+            ref=arguments.get('query_reference')
+            registration=state.turn.get('primary_queries',{}).get(ref)
+            state.turn.pop('prep_handle',None)
+            if (handle and arguments.get('view')=='full_details' and assistant_queries.owners(state,ref)==[1]
+                    and registration['selector']==prep['query']
+                    and assistant_queries.complete_calendar_scope(state.get(handle,'evidence'))==prep['scope']):
+                state.turn['prep_handle']=handle
         if arguments.get('view') == 'full_details' and state.turn.get('selected_agenda_detail') and handle:
             state.turn['agenda_detail_handle'] = handle
         if arguments.get('view') == 'full_details' and state.turn.get('fresh_appointment_request') and handle:

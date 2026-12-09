@@ -505,6 +505,9 @@ def is_retained_replacement(operation,proposal):
 
 def admission_focus(operation,proposal):
     """Give Qwen the criteria for the operation it already selected."""
+    if operation=='action_confirm' and proposal.get('reviewed_kind')=='planning_report':
+        return ('A dated preparation report has been displayed. Accept an explicit current approval to save '
+                'that exact report. Reject revisions, questions, quotations, different targets and conditional approvals.')
     if operation=='home_goal_or_routine' and proposal.get('operation')=='action_proposal':
         return ('The selected goal_name identifies one existing saved goal. Check whether the current request '
             'asks to use that exact goal. Asking to show or inspect a goal or learned routine does not request execution.')

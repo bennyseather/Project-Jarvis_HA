@@ -7,6 +7,51 @@ from jarvis import assistant_single_day as agenda
 
 
 class SingleDayTests(unittest.TestCase):
+    def test_preparation_receipt_proves_only_its_own_acknowledgement(self):
+        from jarvis.assistant_qualifications import confirmed_preparation_acknowledgement as proven
+        receipt={'effect':'dated_report_saved','status':'confirmed','result':{'state':'confirmed'}}
+        self.assertTrue(proven('I saved the preparation report.',[receipt]))
+        self.assertFalse(proven('I saved the preparation report.',[]))
+        self.assertFalse(proven('I saved the preparation report.',[{**receipt,'status':'uncertain'}]))
+        self.assertFalse(proven('I saved the preparation report and changed the appointment.',[receipt]))
+        self.assertFalse(proven('I saved the appointment.',[receipt]))
+
+    def test_preparation_requires_complete_matching_scope_and_individual_occurrences(self):
+        start='2026-10-29T18:40:00+01:00'
+        end='2026-10-30T00:00:00+01:00'
+        sources=['calendar.family']
+        members=['benny','mia']
+        scope={'start':start,'end_exclusive':end,'member_ids':members,'source_ids':sources}
+        row={'title':'Rehearsal','start':'2026-10-29T18:30:00+01:00','members':['mia']}
+        packet={'status':'ok','data':{'query_scope':scope,'events':[row]},'sources':[{'source_id':sources[0]}]}
+        prep={'mode':'suggest','query':{'start':start},'scope':(start,end,tuple(members),tuple(sources))}
+        provider=object.__new__(agenda.AgendaProvider)
+        def attempt():
+            return provider._preparation_answer(('ref',packet,'en-GB',None),prep,{}, {},0)
+        with patch.object(agenda,'invoke') as infer:
+            self.assertIsNone(attempt())  # Already in progress.
+            row['start']='2026-10-29T20:00:00+01:00'
+            for field,narrower in [('start',row['start']),('member_ids',['mia']),('source_ids',[])]:
+                with self.subTest(field=field),patch.dict(scope,{field:narrower}):
+                    self.assertIsNone(attempt())
+            with patch.dict(row,{'equivalent_event_handles':['other']}):
+                self.assertIsNone(attempt())
+            infer.assert_not_called()
+
+    def test_only_planning_report_accepts_explicit_update_phrase(self):
+        from jarvis.assistant_actions import ActionTools
+        from jarvis.assistant_protocol import ToolError
+        owner=SimpleNamespace(container=None,clock=lambda:1,profile=SimpleNamespace(_data={'revision':4}))
+        actions=ActionTools(owner,SimpleNamespace())
+        row={'kind':'planning_report','expires':30,'binding':'one','profile_revision':4}
+        state=SimpleNamespace(turn={'text':'Yes, confirm that update.'},binding='one',pending={'r':row})
+        args={'pending_handle':'r','user_confirmation_quote':state.turn['text']}
+        with patch.object(actions,'write_access'):
+            self.assertIs(actions.confirmation_preflight(args,state),row)
+            for kind in ('calendar','home','memory_forget'):
+                with self.subTest(kind=kind),patch.dict(row,{'kind':kind}),self.assertRaises(ToolError):
+                    actions.confirmation_preflight(args,state)
+
     def test_remaining_work_is_scoped_to_the_member_and_occurrence(self):
         selected = dict(member='mia', source='family', key='abc', start='2026-10-29T19:00:00',
                         title='Rehearsal', checklist=True, detail_request='What does Mia need for rehearsal?')

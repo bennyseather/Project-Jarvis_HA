@@ -448,6 +448,12 @@ class SourceTools:
         except (ValueError,TypeError):
             raise ToolError('invalid_interval','Give explicit timezone-aware start/end within a bounded calendar window')
 
+    def default_calendar_sources(self, selected):
+        entities=sorted(e for e in self.allowed if e.startswith('calendar.'))
+        if getattr(self.owner.provider,'assistant_compact_context',False) and 'benny' not in selected:
+            entities=[e for e in entities if e not in {CALENDARS['work'],CALENDARS['travel']}]
+        return entities
+
     async def calendar_search(self, a, state):
         self.require_household()
         a=deepcopy(a)
@@ -461,15 +467,9 @@ class SourceTools:
         else:
             raise ToolError('calendar_interval_required','Resolve the requested relative date with date_weekday or date_period first; then use its date_handle',missing=['date_handle'])
         selected = self.people(a.get('member_ids', []))
-        entities = [h if h in self.allowed and h.startswith('calendar.') else state.get(h,'source')['entity'] for h in a.get('source_handles',[])] or sorted(e for e in self.allowed if e.startswith('calendar.'))
+        entities = [h if h in self.allowed and h.startswith('calendar.') else state.get(h,'source')['entity'] for h in a.get('source_handles',[])] or self.default_calendar_sources(selected)
         assigned_only = (state.turn.get('single_day_agenda') and len(a.get('member_ids', [])) == 1
                          and not state.turn.get('fresh_appointment_request') and not state.turn.get('selected_agenda_detail'))
-        if (getattr(self.owner.provider,'assistant_compact_context',False) and not a.get('source_handles')
-                and 'benny' not in selected):
-            # These calendars' records are already assigned to their known
-            # owner below. Avoid fetching unrelated owner-only sources for an
-            # explicitly selected different member; shared/unknown sources stay.
-            entities=[entity for entity in entities if entity not in {CALENDARS['work'],CALENDARS['travel']}]
         if any(e not in self.allowed for e in entities):
             raise ToolError('calendar_forbidden','That calendar is not shared',status='forbidden')
         if assigned_only and not entities:

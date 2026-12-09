@@ -647,6 +647,18 @@ def validate_reported_lock_completion(answer,receipts,attempted_entities,selecte
                     'The stated lock completion has no matching current confirmed receipt. Report the actual denial, missing confirmation, uncertain dispatch or checked state without claiming that the lock changed.')
 
 
+def confirmed_preparation_acknowledgement(answer,receipts):
+    """A receipt proves a narrow acknowledgement of the report itself."""
+    if not any(r.get('effect')=='dated_report_saved' and r.get('status')=='confirmed'
+               and (r.get('result') or {}).get('state')=='confirmed' for r in receipts):
+        return False
+    subject=r'(?:(?:the|your|this) )?(?:dated )?(?:appointment )?preparation report'
+    predicate=r'(?:saved|recorded)'
+    text=' '.join(answer.strip().casefold().split()).rstrip('.!')
+    return bool(re.fullmatch(r'(?:(?:i(?: have|\x27ve)? )?'+predicate+' '+subject+'|'+
+                             subject+r' (?:(?:has been|was|is) )?'+predicate+')',text))
+
+
 def memory_replacement_proven(receipts):
     return any(receipt.get('status')=='confirmed' and receipt.get('effect')=='memory_saved'
         and ((data:=receipt.get('result') or {}).get('operation')=='replaced_selected_record'

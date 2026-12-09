@@ -643,7 +643,8 @@ async def compose_review(coordinator, original_review, arguments, state, *, call
     # All original source checks and recovery on rejection still run below.
     handle = state.turn.get('agenda_evidence_handle')
     detail_handle = state.turn.get('agenda_detail_handle')
-    dated = selected_dated_reply(coordinator, arguments, state) if handle or detail_handle else None
+    prep_handle = state.turn.get('prep_handle')
+    dated = selected_dated_reply(coordinator, arguments, state) if handle or detail_handle or prep_handle else None
     body = arguments.get('answer', '')
     detail = state.turn.get('selected_agenda_detail') or state.turn.get('fresh_appointment_detail') or {}
     reviewed_detail = dated and detail_handle == dated[0] and detail.get('reviewed_draft') == (detail_handle,body)
@@ -651,7 +652,9 @@ async def compose_review(coordinator, original_review, arguments, state, *, call
     draft = state.turn.get('agenda_reply_draft') or {}
     authored_empty = (dated and handle == dated[0] and body == draft.get('if_empty')
                       and verified_empty_agenda(dated[1],draft.get('member_id'),draft.get('agenda_date'),dated[3],body))
-    if not (reviewed_detail or reviewed_list or authored_empty):
+    reviewed_prep = (dated and prep_handle == dated[0] and
+                     (state.turn.get('preparation') or {}).get('reviewed_draft') == (prep_handle,body))
+    if not (reviewed_detail or reviewed_list or authored_empty or reviewed_prep):
         await author_dated_reply(coordinator, arguments, state)
     selected = selected_calendar_input(coordinator, arguments, state)
     if selected is None:

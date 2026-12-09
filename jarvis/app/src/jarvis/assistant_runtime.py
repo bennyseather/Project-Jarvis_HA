@@ -616,6 +616,8 @@ class AssistantCoordinator:
                     'basis':'current_review','seconds':round(time.monotonic()-started,4)})
                 return
             proposal['reviewed_change']=pending['summary']
+            if name=='action_confirm' and pending['kind']=='planning_report':
+                proposal['reviewed_kind']='planning_report'
         if args.get('goal_handle'):
             proposal['goal_name']=state.get(args['goal_handle'],'goal')['name']
         if args.get('event_handle'):
@@ -1940,6 +1942,11 @@ class AssistantCoordinator:
                     'claims_scoped_to_unsaved_draft':len(claims)-len(remaining)})
             claims=remaining
         actual={r.get('effect') for r in receipts if r.get('status')=='confirmed'}
+        if state.turn.get('confirm_report') and claims:
+            from jarvis.assistant_qualifications import confirmed_preparation_acknowledgement
+            if confirmed_preparation_acknowledgement(args['answer'],receipts):
+                claims=[{**row,'effect':'dated_report_saved'} if row['effect'] in ('calendar_change','memory_saved','other')
+                        else row for row in claims]
         if 'household_goal' in actual:actual.add('goal_action')
         if any(r.get('effect')=='home_action' and r.get('status')=='sent' for r in receipts):actual.add('home_action_dispatched')
         from jarvis.assistant_qualifications import memory_replacement_proven

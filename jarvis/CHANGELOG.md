@@ -1,3 +1,7 @@
+## 0.45.169
+
+- Confirm dated preparation updates and read outstanding household tasks and priorities from current appointments.
+
 ## 0.45.168
 
 - Answer preparation questions from the selected person and appointment, distinguishing usual items from dated reports.

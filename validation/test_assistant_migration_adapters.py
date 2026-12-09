@@ -130,14 +130,18 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
     async def test_dated_report_matches_native_event_key_and_source(self):
         found=await self.call('calendar_search',{'start':'2026-10-29T00:00:00+01:00','end':'2026-10-30T00:00:00+01:00','member_ids':['mia']})
         handle=found['data']['events'][0]['event_handle'];ref=self.state.get(handle,'event')
-        service=SimpleNamespace(enabled=lambda:False,items={'one':{'id':'one','version':'v','_event':{'key':ref['key']},'source':ref['entity'],'person':'mia'}},
+        service=SimpleNamespace(enabled=lambda:False,items={'one':{'id':'one','version':'v','_event':{'key':ref['key']},'source':ref['entity'],'person':'mia',
+            'name':'Mia','title':ref['event']['title'],'date':'2026-10-29'}},
             refresh=AsyncMock(),open=AsyncMock(return_value={'session':'native-session'}),
-            answer=AsyncMock(return_value={'token':'native-review','state':'review'}))
+            answer=AsyncMock(return_value={'token':'native-review','state':'review','kind':'report','scope':'one_off',
+                'lines':['Reported ready: instrument.']}))
         self.f.a.followups=service;self.turn('Her instrument is packed.')
         out=await self.call('preparation_report_preview',{'event_handle':handle,'source_quote':self.state.turn['text']})
         self.assertEqual(out['status'],'needs_confirmation');self.assertEqual(service.open.call_args.args[:2],('one','v'))
         payload=self.state.pending[out['data']['pending_handle']]['payload']
         self.assertEqual((payload['session'],payload['token']),('native-session','native-review'))
+        self.assertIn('Reported ready: instrument.',out['data']['summary'])
+        self.assertNotIn('native-review',out['data']['summary'])
 
     async def test_booked_travel_withholds_stale_cached_brief_and_rejects_changed_trip(self):
         from jarvis.companion_travel import journeys
