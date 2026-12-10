@@ -1,6 +1,8 @@
 """Bounded exact observation bodies in turn RAM; page reads confer no freshness."""
 from copy import deepcopy
 import json
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 from jarvis.assistant_protocol import ToolError,digest,redact_data
 
@@ -14,6 +16,14 @@ def content_kind(tool):
     if tool=='docs_search':return 'documentation_index'
     if tool in ('plan_between_events','update_meal_plan','event_journey','plan_calculate'):return 'calculation'
     return tool
+
+
+def starts_on_local_day(row, day):
+    try:
+        when=datetime.fromisoformat(row['start'])
+        return when.tzinfo is not None and when.astimezone(ZoneInfo('Europe/Oslo')).date().isoformat()==day
+    except (KeyError, ValueError, TypeError):
+        return False
 
 
 class ObservationLedger:
@@ -159,6 +169,20 @@ def render_tool_observation(name,arguments,value,state,messages):
         scope = data.get('query_scope') or {}
         coverage = value.get('coverage') or {}
         handle = value.get('evidence_handle')
+        readiness=state.turn.get('readiness_preview')
+        if readiness:
+            from jarvis import assistant_queries
+            ref=arguments.get('query_reference')
+            reg=state.turn.get('primary_queries',{}).get(ref) or {}
+            for key in ('selected_handle','title','evidence'):
+                readiness.pop(key,None)
+            actual=assistant_queries.complete_calendar_scope(state.get(handle,'evidence')) if handle else None
+            if (arguments.get('view')=='full_details' and assistant_queries.owners(state,ref)==[1]
+                    and reg.get('selector')==readiness['query'] and actual==readiness['scope']):
+                matches=[row for row in data['events'] if readiness['appointment'] in row['title'].casefold()
+                         and readiness['member'] in row.get('members',[]) and starts_on_local_day(row,readiness['day'])]
+                if len(matches)==1 and not matches[0].get('equivalent_event_handles'):
+                    readiness.update(selected_handle=matches[0]['event_handle'],title=matches[0]['title'],evidence=handle)
         prep=state.turn.get('preparation')
         if prep:
             from jarvis import assistant_queries

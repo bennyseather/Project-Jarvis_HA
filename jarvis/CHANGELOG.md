@@ -1,3 +1,7 @@
+## 0.45.170
+
+- Preview reported packing changes and answer preparation questions from checked calendar data.
+
 ## 0.45.169
 
 - Confirm dated preparation updates and read outstanding household tasks and priorities from current appointments.

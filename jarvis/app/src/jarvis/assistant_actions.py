@@ -998,6 +998,13 @@ class ActionTools:
     async def preparation_report_preview(self, a, state):
         self.write_access()
         quote=self.quote(a['source_quote'],state)
+        from jarvis.planning_followup_model import PackingClarification,conditional_packing
+        def clarify(exc):
+            state.turn['packing_question']=exc.facts
+            raise ToolError('packing_clarification',exc.facts['reason'],missing=['packing_detail'],needs_user=True)
+        if conditional_packing(state.turn['text']):clarify(PackingClarification('conditional_is_not_a_report'))
+        if quote!=state.turn['text'] and re.search(r'\b(?:packed|pakket|pakka)\b',state.turn['text'],re.I):
+            clarify(PackingClarification('clarify_entire_report'))
         await self.sources.calendar_read({'event_handles':[a['event_handle']]},state)
         ref=state.get(a['event_handle'],'event')
         followups=self.owner.followups
@@ -1007,11 +1014,32 @@ class ActionTools:
         if len(items)!=1:
             raise ToolError('report_target_ambiguous','This appointment does not have one current preparation item; check its person and date')
         owner=digest(state.binding[:3]);item=items[0]
-        opened=await followups.open(item['id'],item['version'],owner)
-        token=opened.get('session')
-        if not token:
-            return result(opened,status='conflict')
-        preview=await followups.answer(token,owner,quote)
+        plan=state.turn.get('readiness_preview') or {}
+        hints=None
+        if plan.get('selected_handle')==a['event_handle']:
+            if quote!=state.turn['text'] or plan['member']!=item['person'] or plan['day']!=item['date']:
+                raise ToolError('report_scope_changed','Please recheck the current person and appointment date.',status='conflict')
+            hints=(plan['packed'],plan['outstanding'])
+        consent=plan.get('consent')
+        if consent:
+            if not hints or consent['id']!=item['id'] or consent['version']!=item['version']:
+                raise ToolError('report_scope_changed','The original appointment changed. Check the current appointment.',status='conflict')
+            token=consent['session']
+            preview=await followups.review_packing_addition(token,owner,item['id'],item['version'])
+        else:
+            opened=await followups.open(item['id'],item['version'],owner)
+            token=opened.get('session')
+            if not token:
+                return result(opened,status='conflict')
+            try:
+                preview=await followups.answer(token,owner,quote,**({'readiness':hints} if hints else {}))
+            except PackingClarification as exc:
+                if hints and exc.facts['reason']=='ask_before_adding':
+                    from jarvis.companion_store import digest as planning_digest
+                    followups.session(token,owner)['packing_offer']={'quote':quote,'facts':deepcopy(exc.facts),'checklist':planning_digest(item['checklist'])}
+                    state.turn['packing_offer']={**{k:deepcopy(plan[k]) for k in ('appointment','packed','outstanding','query','day','member')},
+                        'consent':{'id':item['id'],'version':item['version'],'session':token},'unlisted':list(exc.facts['unlisted'])}
+                clarify(exc)
         review=preview.get('token') or preview.get('review_token')
         if not review:
             return result(preview,status='ambiguous')

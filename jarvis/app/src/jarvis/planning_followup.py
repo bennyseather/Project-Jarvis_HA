@@ -83,6 +83,10 @@ class PlanningFollowups:
    if not safe(label,300):return
    sid='C'+digest([kind,label])[:12];item['checklist'].append({'id':sid,'kind':kind,'text':label,'basis':basis,'ready':sid in (report or {}).get('checked',[])})
   for value in equipment[:12]:step('equipment',value,'reported for this appointment' if 'equipment' in details else 'usual equipment; check organiser notes')
+  if details.get('include_usual_equipment'):
+   known={title_key(v) for v in [*equipment,*details.get('excluded_usual_equipment',[])]}
+   for value in (usual or {}).get('equipment',[]):
+    if title_key(value) not in known:step('equipment',value,'usual equipment; check organiser notes')
   if preparation:step('preparation',preparation,'reported for this appointment' if 'preparation' in details else 'usual preparation; check organiser notes')
   if event['notes']:step('organiser','Review the organiser notes','calendar notes; requirements are not inferred')
   item['report']=({k:report[k] for k in ('recorded_at','quote','basis')} if report else None)
@@ -139,15 +143,18 @@ class PlanningFollowups:
  def summary(self,details):
   lines=[]
   if details.get('venue'):lines.append('Venue: '+details['venue'])
-  if 'equipment' in details:lines.append('Equipment: '+(', '.join(details['equipment']) or 'none recorded'))
+  if 'equipment' in details:
+   label='Equipment specifically reported for this appointment: ' if details.get('include_usual_equipment') else 'Equipment: '
+   lines.append(label+(', '.join(details['equipment']) or 'none recorded'))
+  if details.get('excluded_usual_equipment'):lines.append('Usual equipment left off this appointment’s checklist: '+', '.join(details['excluded_usual_equipment']))
   if details.get('preparation'):lines.append('Preparation: '+details['preparation'])
   if details.get('journey_minutes'):lines.append('Home journey: '+str(details['journey_minutes'])+' minutes (your estimate)')
   return lines
- async def answer(self,token,owner,text,*,scope=None,active_step=None,expected_detail=None):
+ async def answer(self,token,owner,text,*,scope=None,active_step=None,expected_detail=None,readiness=None):
   session=self.session(token,owner)
   async with session['lock']:
    item=await self.resolve(session['item'],session['version']);self.cancel_pending(session)
-   frame=await extract(self.owner,item,text,active_step,scope,expected_detail=expected_detail);self.session(token,owner)
+   frame=await extract(self.owner,item,text,active_step,scope,expected_detail=expected_detail,**({'readiness':readiness} if readiness else {}));self.session(token,owner)
    await self.resolve(session['item'],session['version'])
    if frame['intent'] in ('unrelated','unclear') or frame['scope']=='unclear':return {'state':'conversation','session':token,'item':self.public(item),'message':frame['question'] or 'Please give the detail for this appointment, or use Ask Jarvis for another topic.'}
    pending={'token':secrets.token_hex(18),'kind':frame['intent'],'frame':frame,'quote':text,'expires':self.owner.clock()+300,'item':deepcopy(item),'scope':frame['scope'],'report_digest':digest(self.reports.get(item))}
@@ -178,6 +185,35 @@ class PlanningFollowups:
     if details==previous.get('details',{}) and sorted(checked)==sorted(previous.get('checked',[])):return {'state':'conversation','session':token,'item':self.public(item),'message':'I did not find a new preparation detail or readiness change to save.'}
    session['pending']=pending
    return {'state':'review','session':token,'token':pending['token'],'scope':pending['scope'],'kind':pending['kind'],'lines':lines,'message':'Review before confirming. Nothing has been saved yet.'}
+ async def review_packing_addition(self,token,owner,expected_id,expected_version):
+  from jarvis.planning_followup_model import packing_ids
+  session=self.session(token,owner)
+  async with session['lock']:
+   item=await self.resolve(expected_id,expected_version)
+   self.session(token,owner)
+   offer=session.get('packing_offer')
+   if (not offer or session['item']!=expected_id or session['version']!=expected_version or session.get('pending')
+       or offer['checklist']!=digest(item['checklist'])):raise ValueError('The checklist changed. Review the current appointment again.')
+   facts=offer['facts'];added=facts['unlisted']
+   previous=self.reports.get(item) or {};details=deepcopy(previous.get('details',{}))
+   if not added or len(item['checklist'])+len(added)>20 or len(details.get('equipment',[]))+len(added)>12:
+    raise ValueError('The addition exceeds the checklist limit.')
+   if 'equipment' not in details:details['include_usual_equipment']=True
+   details['equipment']=[*details.get('equipment',[]),*added]
+   if details.get('excluded_usual_equipment'):
+    excluded=[v for v in details['excluded_usual_equipment'] if title_key(v) not in {title_key(w) for w in added}]
+    if excluded:details['excluded_usual_equipment']=excluded
+    else:details.pop('excluded_usual_equipment')
+   extended={**item,'checklist':[*item['checklist'],*({'text':v,'id':'C'+digest(['equipment',v])[:12]} for v in added)]}
+   ready,missing=packing_ids(extended,offer['quote'],(facts['packed'],facts['outstanding']))
+   checked=set(previous.get('checked',[])).union(ready).difference(missing)
+   pending={'token':secrets.token_hex(18),'kind':'report','scope':'one_off','details':details,'checked':sorted(checked),
+            'quote':offer['quote'],'expires':self.owner.clock()+300,'item':deepcopy(item),'report_digest':digest(self.reports.get(item))}
+   lines=['Add to this appointment’s checklist: '+', '.join(added)+'.']
+   for label,key in [('Reported packed','packed'),('Still needed','outstanding')]:
+    if facts[key]:lines.append(label+': '+', '.join(facts[key])+'.')
+   session.pop('packing_offer');session['pending']=pending
+   return {'state':'review','session':token,'token':pending['token'],'kind':'report','scope':'one_off','lines':lines}
  async def calendar_review(self,token,owner,venue):
   session=self.session(token,owner)
   async with session['lock']:

@@ -28,7 +28,11 @@ class PlanningReports:
  def save(self,item,details,checked,quote,actor):
   quote=bounded(quote,700)
   if not quote or secret(quote) or instruction_attempt(quote):raise ValueError('Use a direct preparation report without credentials or instructions.')
-  if not isinstance(details,dict) or set(details)-{'venue','equipment','preparation','journey_minutes','journey_quote'}:raise ValueError('Unsupported dated detail')
+  if not isinstance(details,dict) or set(details)-{'venue','equipment','include_usual_equipment','excluded_usual_equipment','preparation','journey_minutes','journey_quote'}:raise ValueError('Unsupported dated detail')
+  if 'include_usual_equipment' in details and (details['include_usual_equipment'] is not True or 'equipment' not in details):raise ValueError('Invalid equipment source')
+  if 'excluded_usual_equipment' in details and (not details.get('include_usual_equipment') or
+      not isinstance(details['excluded_usual_equipment'],list) or len(details['excluded_usual_equipment'])>12 or
+      any(not safe(v,100) for v in details['excluded_usual_equipment'])):raise ValueError('Invalid equipment exclusion')
   for field,maximum in (('venue',180),('preparation',240),('journey_quote',160)):
    if field in details and not safe(details[field],maximum):raise ValueError('Invalid dated detail text')
   if 'equipment' in details and (not isinstance(details['equipment'],list) or len(details['equipment'])>12 or any(not safe(v,100) for v in details['equipment'])):raise ValueError('Invalid dated equipment')

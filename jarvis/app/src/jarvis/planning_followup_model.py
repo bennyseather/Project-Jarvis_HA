@@ -34,9 +34,57 @@ For a duration use a supplied duration_phrase and only an explicitly stated HOME
 journey, not meal/activity length. Do not invent a venue, kit, instructions or time.
 question is one brief English clarification only when needed. Never confirm/save.
 """
-async def extract(owner,item,text,active_step=None,scope=None,*,expected_detail=None):
+class PackingClarification(ValueError):
+ def __init__(self,reason,packed=(),outstanding=(),unlisted=()):
+  super().__init__(reason)
+  self.facts=dict(reason=reason,packed=list(packed),outstanding=list(outstanding),unlisted=list(unlisted))
+
+def conditional_packing(text):
+ return bool(re.search(r"\b(?:if|unless|assuming|provided|supposing|hvis|dersom|viss)\b",text,re.I)
+             and re.search(r"\b(?:packed|ready|prepared|pakket|pakka|klart|klar)\b",text,re.I))
+
+def packing_ids(item,text,readiness):
+ """Verify a model-proposed list against the complete assertion before opening a native review."""
+ def names(values):
+  if isinstance(values,str):values=[values] if values else []
+  return [v.strip().casefold() for v in values]
+ packed,needed=map(names,readiness)
+ labels={}
+ for step in item['checklist']:labels.setdefault(step['text'].casefold(),[]).append(step['id'])
+ words=packed+needed
+ if (not words or len(words)>12 or len(set(words))!=len(words) or any(not safe(w,90) or
+     not re.fullmatch(r"[\w’' -]+",w) or re.search(r"\b(?:and|or|if|not)\b",w) for w in words)):
+  raise PackingClarification('clarify_entire_report')
+ def listing(items):
+  return r'(?:(?:the|a|an|her|his|their) )?'+r'(?:,\s*(?:and\s+)?|\s+and\s+)(?:(?:the|a|an|her|his|their) )?'.join(map(re.escape,items))
+ # Only certify an entire literal statement. No dropped clauses, qualifications, or partial lists.
+ assertion=text.strip().casefold().replace('’',"'")
+ prefix=re.match(r"for ([\w '-]+?) (today|tomorrow),\s*",assertion)
+ if prefix:
+  who,sep,title=prefix[1].partition("'s ")
+  if not sep or who!=item['name'].casefold() or not title or title not in item['title'].casefold():raise PackingClarification('clarify_entire_report')
+  assertion=assertion[prefix.end():]
+ clauses=[]
+ if packed:clauses.append(listing(packed)+r' (?:is|are) (?:already )?(?:packed|ready|prepared)')
+ if needed:clauses.append(r'(?:(?:she|he|they) still needs? (?:to (?:bring|pack) )?|still needed: )'+listing(needed))
+ if not re.fullmatch(r'(?:[.,;]\s*|\s+and\s+)'.join(clauses)+r'[.!]?',assertion):
+  # Independent sentences can state one item at a time, in either order.
+  unmatched={(status,w) for status,values in [('packed',packed),('needed',needed)] for w in values}
+  for clause in re.split(r'[.;!]\s*',assertion.rstrip('.!')):
+   matches={(status,w) for status,w in unmatched if re.fullmatch(
+       listing([w])+r' is (?:already )?(?:packed|ready|prepared)' if status=='packed' else r'(?:she|he|they) still needs? '+listing([w]),clause)}
+   if len(matches)!=1:raise PackingClarification('clarify_entire_report')
+   unmatched-=matches
+  if unmatched:raise PackingClarification('clarify_entire_report')
+ unknown=[w for w in words if w not in labels]
+ if unknown:raise PackingClarification('ask_before_adding',packed,needed,unknown)
+ if any(len(labels[w])!=1 for w in words):raise PackingClarification('clarify_entire_report')
+ return [labels[w][0] for w in packed],[labels[w][0] for w in needed]
+
+async def extract(owner,item,text,active_step=None,scope=None,*,expected_detail=None,readiness=None):
  text=bounded(text,700)
  if not text or secret(text) or instruction_attempt(text):raise ValueError('Please give the preparation detail without credentials or instructions.')
+ if conditional_packing(text):raise PackingClarification('conditional_is_not_a_report')
  if active_step is not None and active_step not in [s['id'] for s in item.get('checklist',[])]:raise ValueError('Choose a current checklist item')
  steps=[s['id'] for s in item.get('checklist',[])];durations=reported_duration_quotes(text)
  all_reported=bool(re.search(r'\b(?:all|everything)\b.{0,25}\b(?:ready|packed|done|prepared)\b',text,re.I))
@@ -51,12 +99,27 @@ async def extract(owner,item,text,active_step=None,scope=None,*,expected_detail=
  if available:
   props['intent']['enum']=['readiness'];props['ready']['items']['enum']=available;props['ready']['maxItems']=len(available)
  schema={'type':'object','properties':props,'required':list(props),'additionalProperties':False}
- frame=await local_json(owner.provider,PROMPT,{'appointment':{k:item[k] for k in ('title','person','date','source')},'gaps':item.get('gaps',[]),'checklist':item.get('checklist',[]),'active_step':active_step,'awaiting_detail':expected_detail,'latest':text,'duration_phrases':durations},schema,tokens=440)
+ frame=None
+ if readiness:
+  ready,missing=packing_ids(item,text,readiness)
+  frame=dict(intent='readiness',scope='one_off',venue='',equipment=[],equipment_mode='keep',preparation='',journey_quote='',
+             ready=ready,not_ready=missing,member='',question='')
+ if frame is None:
+  frame=await local_json(owner.provider,PROMPT,{'appointment':{k:item[k] for k in ('title','person','date','source')},'gaps':item.get('gaps',[]),'checklist':item.get('checklist',[]),'active_step':active_step,'awaiting_detail':expected_detail,'latest':text,'duration_phrases':durations},schema,tokens=440)
  if not isinstance(frame,dict) or set(frame)!=set(props):raise ValueError('I could not reliably interpret that preparation detail.')
+ if not readiness and frame.get('intent')=='details' and frame.get('equipment') and re.search(r'\b(?:packed|pakket|pakka)\b',text,re.I):
+  new=[w for w in frame['equipment'] if isinstance(w,str) and w.casefold() in text.casefold()
+       and w.casefold() not in {s['text'].casefold() for s in item['checklist']}]
+  if new:raise PackingClarification('ask_before_adding',unlisted=new)
+  raise PackingClarification('clarify_entire_report')
  for field in ('intent','scope','equipment_mode','member'):
   if frame[field] not in props[field]['enum']:raise ValueError('Invalid preparation decision')
  if '?' in text or re.match(r'^(?:what|when|where|how|is|are|does|did|can|could|hva|hvor|er|har)\b',text.strip(),re.I):
   frame.update(intent='unclear',ready=[],not_ready=[],question='Are you reporting a preparation detail, or asking what is already recorded?')
+ if not readiness and frame.get('intent')=='readiness' and re.search(r'\bpacked\b',text,re.I) and (frame.get('ready') or frame.get('not_ready')):
+  ready=[s['text'] for s in item['checklist'] if s['id'] in frame.get('ready',[])]
+  needed=[s['text'] for s in item['checklist'] if s['id'] in frame.get('not_ready',[])]
+  packing_ids(item,text,(ready,needed))
  if frame['intent'] in ('readiness','clear','unrelated','unclear'):
   frame.update(venue='',equipment=[],preparation='',journey_quote='',equipment_mode='keep')
  def quote(value,maximum):
@@ -104,6 +167,24 @@ def details_after(previous,frame,usual=None):
  if frame['equipment']:
   base=result.get('equipment',list((usual or {}).get('equipment',[])))
   op=frame['equipment_mode']
+  if result.get('include_usual_equipment'):
+   inherited={title_key(v):v for v in (usual or {}).get('equipment',[])}
+   excluded={title_key(v):v for v in result.get('excluded_usual_equipment',[])}
+   changes={title_key(v) for v in frame['equipment']}
+   if op=='remove':
+    if changes-({title_key(v) for v in base}|(inherited.keys()-excluded.keys())):
+     raise ValueError('That equipment item is not recorded for this activity')
+    result['equipment']=[v for v in base if title_key(v) not in changes]
+    excluded.update({k:v for k,v in inherited.items() if k in changes})
+    if excluded:result['excluded_usual_equipment']=list(excluded.values())
+    # Keep the ordinary path below for other simultaneous user-reported details.
+    op='keep';base=result['equipment']
+   elif op=='replace':
+    result.pop('include_usual_equipment');result.pop('excluded_usual_equipment',None)
+   elif op=='append' and excluded:
+    kept=[v for k,v in excluded.items() if k not in changes]
+    if kept:result['excluded_usual_equipment']=kept
+    else:result.pop('excluded_usual_equipment')
   if op=='replace':base=frame['equipment']
   elif op=='append':base=list({title_key(v):v for v in base+frame['equipment']}.values())
   elif op=='remove':

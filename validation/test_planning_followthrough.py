@@ -11,6 +11,52 @@ from jarvis.planning_followup_model import extract
 from jarvis.household_planner import get_planner
 from jarvis.planning_reports import PlanningReports
 class FollowupTests(unittest.IsolatedAsyncioTestCase):
+ async def test_removing_one_off_equipment_does_not_confirm_usual_items(self):
+  from jarvis.planning_followup_model import details_after
+  item,_=await self.opened();event=self.f.items[item['id']]['_event']
+  usual={'title':item['title'],'person':item['person'],'source':'family','equipment':['instrument','sheet music']}
+  self.p._data.setdefault('activity_profiles',[]).append(usual)
+  initial={'equipment':['test folder'],'include_usual_equipment':True}
+  for removed,expected in [('test folder',{'instrument','sheet music'}),('instrument',{'sheet music','test folder'})]:
+   frame={**self.frame,'venue':'','preparation':'','journey_quote':'','equipment':[removed],'equipment_mode':'remove'}
+   details=details_after(initial,frame,usual)
+   self.f.reports.save(item,details,[],'Remove '+removed,'fixture')
+   steps={s['text']:s['basis'] for s in self.f.build(event,item['person'])['checklist'] if s['kind']=='equipment'}
+   self.assertEqual(set(steps),expected)
+   for text,basis in steps.items():self.assertEqual('usual' in basis,text!='test folder')
+   self.assertEqual(usual['equipment'],['instrument','sheet music'])
+ def test_packing_preview_requires_unconditional_consent(self):
+  from jarvis.assistant_single_day import explicit_packing_consent
+  for reply in ('Yes','Yes, add the folder for this appointment only.'):
+   self.assertTrue(explicit_packing_consent(reply,['test folder']))
+  for reply in ('No','Yes, but not the folder','If it is packed, yes','Yes, add the camera','Yes, add it and cancel rehearsal'):
+   self.assertFalse(explicit_packing_consent(reply,['test folder']))
+ async def test_consent_opens_one_occurrence_review_without_saving(self):
+  from jarvis.companion_store import digest
+  item,token=await self.opened()
+  f=self.f;subject=self.f.items[item['id']]
+  facts=dict(unlisted=['test folder'],packed=['test folder'],outstanding=[])
+  f.session(token,'owner')['packing_offer']=dict(quote='The test folder is packed.',facts=facts,checklist=digest(subject['checklist']))
+  with self.assertRaises(ValueError):await f.review_packing_addition(token,'someone_else',item['id'],item['version'])
+  with self.assertRaises(ValueError):await f.review_packing_addition(token,'owner',item['id'],'stale')
+  result=await f.review_packing_addition(token,'owner',item['id'],item['version'])
+  self.assertIsNone(f.reports.get(item))
+  self.assertEqual(result['state'],'review')
+  with self.assertRaises(ValueError):await f.review_packing_addition(token,'owner',item['id'],item['version'])
+  with self.assertRaises(ValueError):await f.confirm(token,'owner','not-the-review-token')
+  await f.confirm(token,'owner',result['token'])
+  saved=f.reports.get(item)
+  self.assertEqual(saved['details']['equipment'],['test folder'])
+  self.assertEqual(saved['checked'],['C'+digest(['equipment','test folder'])[:12]])
+ async def test_native_packing_checks_every_sentence_without_fast_hints(self):
+  item,_=await self.opened()
+  item={**item,'checklist':[{'id':'C1','text':'instrument'},{'id':'C2','text':'folder'}]}
+  text='The instrument is packed. The folder is packed.'
+  self.frame.update(intent='readiness',ready=['C1'],not_ready=[],scope='one_off')
+  with self.assertRaises(ValueError):await extract(self.a,item,text)
+  self.frame['ready']=['C1','C2']
+  self.assertEqual((await extract(self.a,item,text))['ready'],['C1','C2'])
+  with self.assertRaises(ValueError):await extract(self.a,item,"If it’s packed, we can go.")
  setUpBase=learning.LearningTests.setUp
  def setUp(self):
   self.setUpBase();self.container.proactive_allowed_entities=tuple(self.c.events)
