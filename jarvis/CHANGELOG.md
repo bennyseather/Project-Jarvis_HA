@@ -1,3 +1,7 @@
+## 0.45.172
+
+- Reuse the locally drafted packing question once the appointment checklist verifies the item is new.
+
 ## 0.45.171
 
 - Let Assist review packing for a current appointment even when its checklist is empty.
