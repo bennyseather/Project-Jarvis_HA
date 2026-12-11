@@ -60,6 +60,13 @@ def packing_ids(item,text,readiness):
  # Only certify an entire literal statement. No dropped clauses, qualifications, or partial lists.
  assertion=text.strip().casefold().replace('’',"'")
  prefix=re.match(r"for ([\w '-]+?) (today|tomorrow),\s*",assertion)
+ if not prefix and assertion.startswith('for '):
+  from jarvis.assistant_date_claims import calendar_date_literals
+  literals=calendar_date_literals(assertion)
+  if len(literals)==1 and 'year' in literals[0]:
+   day=literals[0]
+   if item.get('date')==f"{day['year']:04d}-{day['month']:02d}-{day['day']:02d}":
+    prefix=re.match(r"for ([\w '-]+?) (?:on )?"+re.escape(day['text'])+r",\s*",assertion)
  if prefix:
   who,sep,title=prefix[1].partition("'s ")
   if not sep or who!=item['name'].casefold() or not title or title not in item['title'].casefold():raise PackingClarification('clarify_entire_report')

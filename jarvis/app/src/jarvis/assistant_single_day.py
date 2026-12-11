@@ -2,7 +2,7 @@
 import json
 import re
 from contextvars import ContextVar
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from time import monotonic
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -44,6 +44,28 @@ def packing_permission(question, facts):
                              + re.escape(item) + r"\1 to (?:the checklist for this appointment only|"
                              r"this appointment(?:'|’)s checklist only)\?",
                              question, re.IGNORECASE))
+
+
+def written_packing_day(request, today):
+    """Offer one fully specified local date inside the existing report window."""
+    literals = calendar_date_literals(request)
+    if len(literals) != 1 or 'year' not in literals[0] or calendar_weekday_literals(request):
+        return None
+    if re.search(r'\b(today|tomorrow|yesterday|tonight|i dag|i morgen|i går)\b', request, re.I):
+        return None
+    literal = literals[0]
+    day = date(literal['year'], literal['month'], literal['day'])
+    return day if today <= day < today + timedelta(days=7) else None
+
+
+def checked_permission_draft(clarification, draft):
+    if not clarification or not draft:
+        return None
+    facts, language, proof = clarification
+    if not proof or language != 'en-GB' or len(facts['unlisted']) != 1:
+        return None
+    question = draft.replace('{item}', facts['unlisted'][0])
+    return question if packing_permission(question, facts) else None
 
 
 def named_agenda_days(request, now):
@@ -750,9 +772,12 @@ class AgendaProvider(LocalFirstReasoningProvider):
         request = context['current_user_request']
         subject = (speaker_member if not named else
                    next(iter(named)) if not PERSONAL.search(request) else None)
-        if (draft is not None and subject and not named_agenda_days(request, now)
-                and re.search(r'\b(today|tomorrow)\b',request,re.I)):
-            scope = self._new_calendar_scope(context,deadline,context_tokens,subject)
+        explicit_day = (written_packing_day(request, now.astimezone(ZoneInfo(context['timezone'])).date())
+                        if draft is not None and subject and current_calendar_access.get().write else None)
+        trailing_day = named_agenda_days(request, now)
+        if (draft is not None and subject and not trailing_day and
+                (explicit_day or (not calendar_date_literals(request) and re.search(r'\b(today|tomorrow)\b',request,re.I)))):
+            scope = self._new_calendar_scope(context,deadline,context_tokens,subject,explicit_day=explicit_day)
             if scope:
                 return scope
         if draft is not None and not named and PERSONAL.search(request) and not named_agenda_days(request, now):
@@ -809,6 +834,10 @@ class AgendaProvider(LocalFirstReasoningProvider):
                         'when':days[named_day], 'reply_language':plan['language'],
                         'goal':context['current_user_request'], 'line_order':plan['order'], 'joiner':plan['joiner'],
                         'if_empty':plan['if_empty']}
+            if explicit_day and trailing_day and plan['next_tool'] == 'full_assistant':
+                scope = self._new_calendar_scope(context,deadline,context_tokens,subject,explicit_day=explicit_day)
+                if scope:
+                    return scope
             if plan['next_tool'] == 'calculator':
                 phrases = operand_phrases(context['current_user_request'])
                 if not phrases:
@@ -894,7 +923,7 @@ class AgendaProvider(LocalFirstReasoningProvider):
             pass
         return None
 
-    def _new_calendar_scope(self, context, deadline, context_tokens, member, *, read_followup=False):
+    def _new_calendar_scope(self, context, deadline, context_tokens, member, *, read_followup=False, explicit_day=None):
         request = context['current_user_request']
         shape = object_schema({'tool':choice('read_appointment_notes','read_appointment_checklist','ordinary'),
                                'relative_day':choice('today','tomorrow','other'),
@@ -915,24 +944,33 @@ class AgendaProvider(LocalFirstReasoningProvider):
                 'Copy item names, omit articles, use empty arrays for unstated lists. For other tools leave appointment and both lists empty. '
                 'Only for a single English item draft a permission question e.g. "May I add {item} to the checklist for this appointment only?" '
                 'Use the literal placeholder {item}. Otherwise leave question empty.')
+            if explicit_day:
+                shape['properties']['tool'] = choice('report_readiness','ordinary')
+                shape['properties']['relative_day'] = choice(explicit_day.isoformat(),'other')
+                frames[0]['content'] += (' For a packing report on the supplied date, select that date. '
+                    'Choose ordinary for any other purpose, a date range, a relative or conflicting date, or another appointment.')
         try:
             plan,_,_ = invoke(self,frames,shape,seconds=min(5,remaining(deadline)),tokens=155,context_tokens=context_tokens)
             validate(plan,shape)
             day = plan['relative_day']
-            if plan['tool']!='ordinary' and day in ('today','tomorrow') and re.search(r'\b'+day+r'\b',request,re.I):
-                date = datetime.fromisoformat(context['trusted_now']).date()+timedelta(days=int(day=='tomorrow'))
-                query = {'kind':'date','date':date.isoformat(),'member_ids':[member]}
+            selected_date = None
+            if explicit_day and day == explicit_day.isoformat() and plan['tool'] == 'report_readiness':
+                selected_date = explicit_day
+            elif day in ('today','tomorrow') and re.search(r'\b'+day+r'\b',request,re.I):
+                selected_date = datetime.fromisoformat(context['trusted_now']).date()+timedelta(days=int(day=='tomorrow'))
+            if plan['tool']!='ordinary' and selected_date is not None:
+                query = {'kind':'date','date':selected_date.isoformat(),'member_ids':[member]}
                 validate(query,context['primary_calendar_query_schema'])
                 context['primary_query_validator'](query)
                 if plan['tool']=='report_readiness':
                     goals,trace=self._report_goal(plan['language'],request,query)
                     spans={'appointment':plan['appointment'].strip().casefold(),**{k:[v.strip().casefold() for v in plan[k]] for k in ('packed','outstanding')}}
                     if spans['appointment'] and all(v in request.casefold() for v in [spans['appointment'],*spans['packed'],*spans['outstanding']]):
-                        agenda_draft.get()['readiness_preview']={**spans,'day':date.isoformat(),'member':member,'query':query,
+                        agenda_draft.get()['readiness_preview']={**spans,'day':query['date'],'member':member,'query':query,
                                                                   'permission_question':plan.get('question','').strip()}
                         trace['readiness_preview']=True
                     return goals,trace
-                agenda_draft.get()['fresh_appointment_request'] = {'member':member,'day':date.isoformat(),'request':request,
+                agenda_draft.get()['fresh_appointment_request'] = {'member':member,'day':query['date'],'request':request,
                     'checklist':plan['tool']=='read_appointment_checklist'}
                 return scoped_agenda(plan['language'],request,query)
         except (ToolError,ValueError,TimeoutError):
@@ -1073,11 +1111,19 @@ class AgendaProvider(LocalFirstReasoningProvider):
         kwargs.pop('preparation',None)
         kwargs.pop('confirm_report',None)
         kwargs.pop('report_receipt',None)
-        kwargs.pop('report_args',None)
+        report_args = kwargs.pop('report_args',None)
         kwargs.pop('report_review',None)
-        kwargs.pop('packing_question',None)
-        kwargs.pop('packing_permission_draft',None)
+        clarification = kwargs.pop('packing_question',None)
+        draft = kwargs.pop('packing_permission_draft',None)
         kwargs.pop('packing_declined',None)
+        # These two continuations consume only the validated choice or question
+        # from Qwen's plan. Neither sends a general tool envelope to the model.
+        offered = {t['function']['name'] for t in kwargs['tools']}
+        if (report_args and not clarification and 'preparation_report_preview' in offered
+                and kwargs['messages'][-1].get('tool_name') == 'calendar_lookup'):
+            return len(json.dumps(report_args,ensure_ascii=False).encode())
+        if offered.intersection(('ask_user','reply_with_sources')) and checked_permission_draft(clarification,draft):
+            return len(json.dumps([clarification,draft],ensure_ascii=False).encode())
         if preference_writer and kwargs['messages'][-1].get('tool_name') == 'memory_search':
             return len(json.dumps(preference_writer[:2],ensure_ascii=False).encode())
         if (fresh_appointment_lookup and calendar_member_resumed and agenda_result and selected_agenda_detail
@@ -1110,8 +1156,6 @@ class AgendaProvider(LocalFirstReasoningProvider):
         clarification=kwargs.pop('packing_question',None)
         if clarification and ('ask_user' in offered or 'reply_with_sources' in offered):
             facts,language,proof=clarification
-            if draft_question and len(facts['unlisted']) == 1:
-                draft_question = draft_question.replace('{item}', facts['unlisted'][0])
             shape=object_schema({'question':{'type':'string','minLength':4,'maxLength':360}})
             rules='You are Jarvis. Ask one short clarification question in the requested language about what is actually packed. There is no confirmed update.'
             if facts['reason']=='ask_before_adding':
@@ -1121,8 +1165,9 @@ class AgendaProvider(LocalFirstReasoningProvider):
                     shape=object_schema({'reported_status':{'type':'string','maxLength':220},**shape['properties']})
             frames=[{'role':'system','content':rules},
                     {'role':'user','content':json.dumps({'facts':facts,'language':language})}]
-            if proof and language == 'en-GB' and packing_permission(draft_question, facts):
-                out = {'question':draft_question}
+            approved_question = checked_permission_draft(clarification,draft_question)
+            if approved_question:
+                out = {'question':approved_question}
             else:
                 out,_,_=invoke(self,frames,shape,seconds=min(4,remaining(deadline)),tokens=112,context_tokens=kwargs['context_tokens'])
             validate(out,shape)

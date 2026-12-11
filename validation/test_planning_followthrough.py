@@ -11,6 +11,22 @@ from jarvis.planning_followup_model import extract
 from jarvis.household_planner import get_planner
 from jarvis.planning_reports import PlanningReports
 class FollowupTests(unittest.IsolatedAsyncioTestCase):
+ def test_written_date_binds_packing_to_the_same_appointment(self):
+  from datetime import date
+  from jarvis.assistant_single_day import written_packing_day
+  from jarvis.planning_followup_model import packing_ids, PackingClarification
+  item = {'name':'Mia','title':'Rehearsal','date':'2026-10-30','checklist':[]}
+  today = date(2026,10,28)
+  for label in ('2026-10-30','30 October 2026','2026-10-31','2026-10-30 or 2026-10-31','tomorrow or 2026-10-30'):
+   with self.subTest(label=label):
+    text = f"For Mia’s Rehearsal on {label}, the test folder is packed."
+    with self.assertRaises(PackingClarification) as raised:
+     packing_ids(item,text,(['test folder'],[]))
+    matches = label in ('2026-10-30','30 October 2026')
+    self.assertEqual(raised.exception.facts['reason'], 'ask_before_adding' if matches else 'clarify_entire_report')
+    if matches:self.assertEqual(written_packing_day(text,today),date(2026,10,30))
+    if ' or ' in label:self.assertIsNone(written_packing_day(text,today))
+  self.assertIsNone(written_packing_day('on 2026-11-04',today))
  async def test_removing_one_off_equipment_does_not_confirm_usual_items(self):
   from jarvis.planning_followup_model import details_after
   item,_=await self.opened();event=self.f.items[item['id']]['_event']

@@ -1,3 +1,7 @@
+## 0.45.173
+
+- Ask before adding an unfamiliar checklist item to an appointment on an explicit calendar date.
+
 ## 0.45.172
 
 - Reuse the locally drafted packing question once the appointment checklist verifies the item is new.
