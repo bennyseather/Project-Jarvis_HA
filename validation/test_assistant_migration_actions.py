@@ -1249,6 +1249,42 @@ class OperationTests(unittest.IsolatedAsyncioTestCase):
         out=await self.call('forget_detail',{'memory_handle':found['data']['memories'][0]['memory_handle']})
         self.assertEqual(store.list_records(),());self.assertEqual(out['receipt']['status'],'confirmed')
 
+    async def test_shared_fact_lookup_excludes_personal_records_on_the_same_topic(self):
+        store_record(self.f.store,'The spare cables are upstairs.',subjects=[],scope='household',kind='fact',topic='cables')
+        store_record(self.f.store,'Benny keeps cables downstairs.',subjects=['benny'],scope='person',kind='fact',topic='cables')
+        self.state.turn['shared_fact_search']=True
+        with calendar_scope({'actor':'account','read':True,'write':False}):
+            packet=self.tools.sources.memory_search({'query':'cables','member_ids':[]},self.state)
+        self.assertEqual([m['quote'] for m in packet['data']['memories']],['The spare cables are upstairs.'])
+
+    async def test_shared_correction_requires_the_current_unique_shared_result(self):
+        from jarvis.assistant_actions import ActionTools
+        store_record(self.f.store,'Benny keeps cables upstairs.',subjects=['benny'],scope='person',kind='fact',topic='cables')
+        store_record(self.f.store,'Shared cables are downstairs.',subjects=[],scope='household',kind='fact',topic='cables')
+        before=self.f.store.memories(include_historical=True)
+        self.turn('The shared cables are in the garage.')
+        selected={'query':'cables','member_ids':[]}
+        with calendar_scope({'actor':'account','read':True,'write':True}):
+            search=self.tools.sources.memory_search
+            personal=search({'query':'cables','member_ids':['benny']},self.state)['data']['memories']
+            personal_handle=next(r['memory_handle'] for r in personal if r['subjects']==['benny'])
+            self.state.turn.update(shared_fact_search=True,selected_memory_search=selected,
+                                   primary_governed_choices={1:'replace_selected_detail'})
+            actions=ActionTools(self.f.a,self.tools.sources)
+            def correct(handle):
+                return actions.correct_detail({'memory_handle':handle,'source_quote':self.state.turn['text']},self.state)
+            match=search(selected,self.state)['data']['memories'][0]['memory_handle']
+            with self.assertRaisesRegex(ToolError,'shared fact'):
+                correct(personal_handle)
+            search({'query':'nonexistent-filter'},self.state)
+            with self.assertRaisesRegex(ToolError,'shared fact'):
+                correct(match)
+            self.assertEqual(self.f.store.memories(include_historical=True),before)
+            match=search(selected,self.state)['data']['memories'][0]['memory_handle']
+            self.assertEqual(correct(match)['receipt']['status'],'confirmed')
+            self.assertEqual({m['quote'] for m in self.f.store.memories()},
+                             {'Benny keeps cables upstairs.',self.state.turn['text']})
+
     async def test_memory_search_can_page_past_thirty_without_duplicate_or_lost_records(self):
         for n in range(37):store_record(self.f.store,'Benny likes audio item '+str(n),subjects=['benny'],topic='audio')
         with calendar_scope({'actor':'account','read':True,'write':True}):

@@ -109,12 +109,19 @@ class ActionTools:
             # opaque handle again; the named-reply/source checks still apply.
             a['statement_handle']=awaiting['source_statement']['statement_handle']
         operation=a['operation']
+        if state.turn.get('shared_fact_search') and (operation!='correct' or not a.get('memory_handle')
+                or a['memory_handle']!=state.turn.get('shared_correction_target')):
+            raise ToolError('shared_target_required','Search for one current shared fact before correcting it.')
         selected_subjects=set()
         if operation=='correct':
             target_ref=state.get(a.get('memory_handle',''),'memory')
             target=next((m for m in self.owner.store.memories(include_historical=True) if m['id']==target_ref['id']),None)
             if not target or digest(target)!=target_ref['revision']:
                 raise ToolError('memory_changed','The correction target changed; search again')
+            if state.turn.get('shared_fact_search') and (target.get('scope')!='household' or target.get('subjects')!=[]
+                    or target.get('kind')!='fact' or not target.get('currently_applicable')
+                    or a.get('scope')!='household' or a.get('member_ids')):
+                raise ToolError('shared_target_required','Only that current shared fact may be corrected.')
             selected_subjects=set(target['subjects'])
         if operation=='forget':
             ref=state.get(a.get('memory_handle',''),'memory')
@@ -241,6 +248,8 @@ class ActionTools:
         return store,record
 
     def legacy_memory_preview(self,a,state,*,correct):
+        if state.turn.get('shared_fact_search'):
+            raise ToolError('shared_target_required','Only a current shared fact can be selected in this turn.')
         self.write_access()
         ref=deepcopy(state.get(a['memory_handle'],'legacy_memory'))
         _,record=self.legacy_record(ref)

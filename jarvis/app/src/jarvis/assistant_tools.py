@@ -379,6 +379,10 @@ class AssistantTools:
                           'remember_household_detail','correct_detail','memory_change'}
             if 'replace_selected_detail' in state.turn['primary_governed_choices'].values():
                 memory_tools={'memory_search','household_read','assistant_context','correct_detail'}
+                if state.turn.get('shared_fact_search'):
+                    memory_tools={'memory_search'}
+                    if state.turn.get('shared_correction_target'):
+                        memory_tools.add('correct_detail')
             if not any(row['kind'] in ('memory','legacy_memory') for row in state.handles.values()):
                 memory_tools.discard('correct_detail')
             return [name for name in self.definitions if name in memory_tools and name not in hidden]

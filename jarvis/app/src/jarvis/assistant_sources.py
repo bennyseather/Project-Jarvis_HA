@@ -263,6 +263,7 @@ class SourceTools:
                                      self.source('household_memory',self.owner.store.revision)])
 
     def memory_search(self, a, state):
+        state.turn.pop('shared_correction_target',None)
         self.require_household()
         members = self.people(a.get('member_ids', []))
         query = a['query']
@@ -275,6 +276,9 @@ class SourceTools:
                 and (a.get('include_historical') or m.get('status') not in ('superseded','retracted')))
         rows = []
         for item in memories:
+            if state.turn.get('shared_fact_search') and (item.get('scope') != 'household' or item.get('subjects')
+                    or item.get('kind') != 'fact' or not item.get('currently_applicable')):
+                continue
             row = deepcopy(item)
             row.pop('id',None)
             row['_reference']={'kind':'memory','value':{'id':item['id'], 'revision':digest(item)}}
@@ -283,6 +287,8 @@ class SourceTools:
         terms = set(re.findall(r'[^\W_]+',query.casefold()))
         legacy_revisions={}
         for name in ('memory_store','knowledge_store'):
+            if state.turn.get('shared_fact_search'):
+                break
             store = getattr(self.container,name,None)
             if not store:
                 continue
@@ -305,7 +311,10 @@ class SourceTools:
                                      'currently_applicable':not expired and value.get('status','active')=='active',
                                      '_reference':{'kind':'legacy_memory','value':{'store':name,'id':value.get('memory_id') or value.get('knowledge_id'),'revision':digest(value)}}})
         revision=digest([self.owner.store.revision,legacy_revisions])
-        query_key=digest([query,sorted(members),bool(a.get('include_historical'))])
+        key_parts=[query,sorted(members),bool(a.get('include_historical'))]
+        if state.turn.get('shared_fact_search'):
+            key_parts.append('current_shared_facts')
+        query_key=digest(key_parts)
         offset=0
         if a.get('cursor'):
             page=state.get(a['cursor'],'memory_search_cursor')
@@ -315,6 +324,10 @@ class SourceTools:
         selected=deepcopy(rows[offset:offset+30])
         for row in selected:
             ref=row.pop('_reference');row['memory_handle']=state.handle(ref['kind'],ref['value'])
+        if (state.turn.get('shared_fact_search') and a==state.turn.get('selected_memory_search')
+                and 'replace_selected_detail' in (state.turn.get('primary_governed_choices') or {}).values()
+                and len(rows)==1 and len(selected)==1):
+            state.turn['shared_correction_target']=selected[0]['memory_handle']
         cursor=state.handle('memory_search_cursor',{'query':query_key,'revision':revision,'offset':offset+30}) if offset+30<len(rows) else ''
         return result({'memories':selected,'cursor':cursor}, status='ok' if selected else 'ok_empty',
                       sources=[self.source('household_memory',self.owner.store.revision)]+[self.source(k,v) for k,v in legacy_revisions.items()],

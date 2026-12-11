@@ -1,3 +1,7 @@
+## 0.45.174
+
+- Recall shared household facts and verify the selected record before confirming corrections.
+
 ## 0.45.173
 
 - Ask before adding an unfamiliar checklist item to an appointment on an explicit calendar date.
