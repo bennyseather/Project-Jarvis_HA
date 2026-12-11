@@ -1009,8 +1009,7 @@ class ActionTools:
         ref=state.get(a['event_handle'],'event')
         followups=self.owner.followups
         await followups.refresh()
-        items=[item for item in followups.items.values() if item.get('_event',{}).get('key')==ref['key']
-               and item.get('source')==ref['entity'] and item.get('person') in ref['event']['members']]
+        items=followups.report_targets(ref['entity'],ref['key'],ref['event']['members'])
         if len(items)!=1:
             raise ToolError('report_target_ambiguous','This appointment does not have one current preparation item; check its person and date')
         owner=digest(state.binding[:3]);item=items[0]
@@ -1027,7 +1026,7 @@ class ActionTools:
             token=consent['session']
             preview=await followups.review_packing_addition(token,owner,item['id'],item['version'])
         else:
-            opened=await followups.open(item['id'],item['version'],owner)
+            opened=await followups.open(item['id'],item['version'],owner,for_report=True)
             token=opened.get('session')
             if not token:
                 return result(opened,status='conflict')

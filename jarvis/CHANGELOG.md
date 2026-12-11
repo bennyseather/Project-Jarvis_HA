@@ -1,3 +1,7 @@
+## 0.45.171
+
+- Let Assist review packing for a current appointment even when its checklist is empty.
+
 ## 0.45.170
 
 - Preview reported packing changes and answer preparation questions from checked calendar data.

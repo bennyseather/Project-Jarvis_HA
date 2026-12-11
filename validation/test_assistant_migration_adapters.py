@@ -130,13 +130,16 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
     async def test_dated_report_matches_native_event_key_and_source(self):
         found=await self.call('calendar_search',{'start':'2026-10-29T00:00:00+01:00','end':'2026-10-30T00:00:00+01:00','member_ids':['mia']})
         handle=found['data']['events'][0]['event_handle'];ref=self.state.get(handle,'event')
-        service=SimpleNamespace(enabled=lambda:False,items={'one':{'id':'one','version':'v','_event':{'key':ref['key']},'source':ref['entity'],'person':'mia',
-            'name':'Mia','title':ref['event']['title'],'date':'2026-10-29'}},
+        target={'id':'one','version':'v','_event':{'key':ref['key']},'source':ref['entity'],'person':'mia',
+            'name':'Mia','title':ref['event']['title'],'date':'2026-10-29'}
+        service=SimpleNamespace(enabled=lambda:False,report_targets=Mock(return_value=[target]),
             refresh=AsyncMock(),open=AsyncMock(return_value={'session':'native-session'}),
             answer=AsyncMock(return_value={'token':'native-review','state':'review','kind':'report','scope':'one_off',
                 'lines':['Reported ready: instrument.']}))
         self.f.a.followups=service;self.turn('Her instrument is packed.')
         out=await self.call('preparation_report_preview',{'event_handle':handle,'source_quote':self.state.turn['text']})
+        service.report_targets.assert_called_once_with(ref['entity'],ref['key'],ref['event']['members'])
+        self.assertTrue(service.open.call_args.kwargs['for_report'])
         self.assertEqual(out['status'],'needs_confirmation');self.assertEqual(service.open.call_args.args[:2],('one','v'))
         payload=self.state.pending[out['data']['pending_handle']]['payload']
         self.assertEqual((payload['session'],payload['token']),('native-session','native-review'))

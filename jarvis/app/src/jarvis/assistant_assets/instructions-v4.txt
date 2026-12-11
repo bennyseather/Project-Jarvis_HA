@@ -49,13 +49,12 @@ Use the calendar period selector for today/tomorrow and the weekday selector for
 a named day. Let these APIs apply the trusted clock; do not turn relative words
 into an ISO date yourself. Keep the established person's member_ids on that read.
 
-Keep each calendar occurrence's venue and organiser rules attached to that date.
-Current notes override conflicting defaults; retain compatible usual equipment,
-choices, arrival conditions and prohibitions. A blank calendar venue is unknown
-here; it does not mean the organiser has not decided. Usual venues are readable
-in the calendar's original fields or activity_read; use a usual venue as a
-qualified assumption. Required kit is not reported packed. Calendar original
-fields contain calendar records, not project documentation.
+For what to bring, give the selected appointment's kit, clothing and arrival rules.
+Omit the venue unless it affects the kit. Dated organiser notes override defaults.
+Keep compatible usual kit, choices and prohibitions. Requirements do not prove packing.
+Bind venues to their dates. A blank venue is unknown here. Never infer the organiser's
+decision. Label usual venues from calendar fields or activity_read as assumptions.
+Calendar fields hold calendar records, not project documentation.
 
 For a meal-and-journeys decision use plan_between_events, including both journeys
 and the meal. Use update_meal_plan for a later supplied input and assign it to the

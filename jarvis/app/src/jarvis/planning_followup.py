@@ -18,6 +18,7 @@ class PlanningFollowups:
   self.owner=owner;self.reports=PlanningReports(owner.store);self.items={};self.sessions={};self.checked_at=None;self.checked_clock=-1000.;self.status='preparing';self.source_health={};self.failures=[];self.task=None;self.work=None;self.binding=None;self.brief=None
   from jarvis.planning_changes import PlanningChanges
   self.changes=PlanningChanges(owner)
+  self._report_only_items={}
  def enabled(self):return bool(self.owner.policy.data['enabled'] and self.owner.agenda.enabled())
  def scope(self):return (self.owner.profile._data['revision'],tuple(sorted(self.owner.container.proactive_allowed_entities)),self.owner.now().astimezone(ZONE).date().isoformat(),self.owner.store.generation,self.reports.revision,self.owner.store.revision)
  def start(self):
@@ -52,19 +53,26 @@ class PlanningFollowups:
   rows=[e for e in data['events'] if e['source'] not in blocked and datetime.fromisoformat(e['end'])>self.owner.now()]
   return rows,health,list(data['source_failures'])+['Calendar refresh needs checking' for _ in blocked],data['truncated']
  async def refresh(self):
-  if not self.enabled():self.items={};self.status='disabled';return
+  if not self.enabled():self.items={};self._report_only_items={};self.status='disabled';return
   scope=self.scope();today=self.owner.now().astimezone(ZONE).date()
   rows,health,failures,truncated=await self.load(today.isoformat(),(today+timedelta(days=7)).isoformat())
   if scope!=self.scope() or not self.enabled():return
   items={}
+  report_only={}
   for e in rows[:60]:
    if not safe(e['title'],160):continue
    for person in e['members'] or [None]:
     item=self.build(e,person)
     if item['gaps'] or item['checklist'] or item.get('report'):items[item['id']]=item
+    elif person:report_only[item['id']]=item
   from jarvis.assistant_priorities import priority_key
   self.items=dict(sorted(items.items(),key=lambda pair:priority_key(pair[1])));self.source_health=health;self.failures=failures+(['Some appointments are outside this brief'] if truncated else []);self.binding=scope;self.checked_at=self.owner.now().isoformat();self.checked_clock=self.owner.clock();self.status='partial' if self.failures else 'ready'
   self.sessions={k:v for k,v in self.sessions.items() if v['expires']>self.owner.clock()}
+  self._report_only_items=report_only
+ def report_targets(self,entity,key,members):
+  if not self.enabled() or self.binding!=self.scope() or self.status not in ('ready','partial'):return []
+  return [item for group in (self.items,self._report_only_items) for item in group.values()
+          if item['_event']['key']==key and item['source']==entity and item['person'] in members]
  def build(self,event,person):
   source=SOURCE_NAMES[event['source']];version=digest({k:event[k] for k in ('key','title','start','end','all_day','members','location','notes')})[:20]
   key='P'+digest([event['source'],event['key'],person])[:14];date=datetime.fromisoformat(event['start']).astimezone(ZONE).date().isoformat()
@@ -120,6 +128,8 @@ class PlanningFollowups:
  async def resolve(self,item_id,version):
   if not self.enabled():raise ValueError('Household planning is paused')
   item=self.items.get(item_id)
+  if item is None and self.binding==self.scope() and self.status in ('ready','partial'):
+   item=self._report_only_items.get(item_id)
   if item is None or item['version']!=version:raise ValueError('That appointment changed or left this brief. Refresh and choose it again.')
   today=self.owner.now().astimezone(ZONE).date();day=datetime.fromisoformat(item['date']).date()
   if not today<=day<today+timedelta(days=7):raise ValueError('Choose a current appointment in the next seven days')
@@ -130,7 +140,8 @@ class PlanningFollowups:
  def question(self,item):
   gap=(item['gaps'] or ['checklist'])[0]
   return {'person':'Who is this appointment for?','venue':'Where will this appointment take place?','venue_conflict':'Your reported venue differs from the calendar. Which location should be corrected?','preparation':'What does '+item['name']+' need to bring or prepare?','checklist':'What is ready, or which detail would you like to clarify?'}[gap]
- async def open(self,item_id,version,owner):
+ async def open(self,item_id,version,owner,*,for_report=False):
+  if not for_report and item_id not in self.items:raise ValueError('Choose an appointment from the current brief.')
   item=await self.resolve(item_id,version);token=secrets.token_hex(18)
   if len(self.sessions)>=128:raise ValueError('Too many open planning conversations. Close one or wait for it to expire.')
   self.sessions[token]={'owner':owner,'item':item_id,'version':version,'binding':self.scope(),'expires':self.owner.clock()+1200,'pending':None,'lock':asyncio.Lock()}
