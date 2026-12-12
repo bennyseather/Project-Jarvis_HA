@@ -505,6 +505,15 @@ def is_retained_replacement(operation,proposal):
 
 def admission_focus(operation,proposal):
     """Give Qwen the criteria for the operation it already selected."""
+    if operation=='remember_household_detail' and proposal.get('lighting_observation'):
+        if proposal['lighting_observation'].get('correction'):
+            return ('Allow only an explicit correction of the usual household lighting level in this room. '
+                    'The proposed percentage must be the NEW value. This resets the evidence count to one. '
+                    'Deny personal or temporary choices, questions, examples, conditions, and device operations.')
+        return ('This records one observation toward a learned preference. Allow a direct statement that the '
+                'household likes the proposed brightness in that room. Repeated mentions are evidence. '
+                'Require the stated percentage, area and household scope. Reject a personal or guest preference, '
+                'a conflicted or corrected value, an example, an instruction to set the lights, or a refusal to retain it.')
     if operation=='action_confirm' and proposal.get('reviewed_kind')=='planning_report':
         return ('A dated preparation report has been displayed. Accept an explicit current approval to save '
                 'that exact report. Reject revisions, questions, quotations, different targets and conditional approvals.')

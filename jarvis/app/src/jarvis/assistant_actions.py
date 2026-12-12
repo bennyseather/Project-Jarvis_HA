@@ -211,6 +211,24 @@ class ActionTools:
         return self.memory_change({**a,'operation':'remember','scope':'person'},state)
 
     def remember_household_detail(self,a,state):
+        observation = state.turn.get('lighting_observation')
+        if observation:
+            self.write_access()
+            quote = self.quote(a.get('source_quote'),state)
+            if quote != state.turn['text'] or not self.owner.policy.data.get('automatic_learning'):
+                raise ToolError('observation_unavailable','This observation cannot be saved under the current learning policy.')
+            if 'lighting_receipt' in state.turn:
+                return state.turn['lighting_receipt']
+            service = self.container.adaptive_preferences
+            if service.lighting_proposal(observation['area'],quote) != observation:
+                raise ToolError('observation_changed','The lighting preference changed before this update.')
+            data = service.household_lighting(observation['area'],quote,observation['percent'],state.turn['key'],
+                                              correction=observation['correction'])
+            if not data:
+                raise ToolError('observation_unavailable','No matching household lighting observation was accepted.')
+            receipt = self.receipt(state,'memory_saved',{'operation':'lighting_observation',**data})
+            state.turn['lighting_receipt'] = receipt
+            return receipt
         return self.memory_change({**a,'operation':'remember','scope':'household'},state)
 
     def correct_detail(self,a,state):

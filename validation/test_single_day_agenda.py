@@ -7,6 +7,40 @@ from jarvis import assistant_single_day as agenda
 
 
 class SingleDayTests(unittest.TestCase):
+    def test_shared_lighting_requires_matching_period_and_relearns_after_correction(self):
+        from jarvis.learning.adaptive_preferences import (
+            AdaptiveLearningPolicy, AdaptivePreferenceController, SQLiteAdaptivePreferenceStore)
+        store = SQLiteAdaptivePreferenceStore(':memory:')
+        self.addCleanup(store.close)
+        service = AdaptivePreferenceController(store, AdaptiveLearningPolicy())
+        service.set_area_references(['Living Room','Kitchen'])
+        room = 'living room'
+        text = 'We like the living room lights at 25 percent in the evening.'
+        question = 'What lighting would suit the living room tonight?'
+        for count in range(1,4):
+            row = service.household_lighting(room,text,25,str(count))
+            self.assertEqual(row['observations'],count)
+            self.assertEqual(row['status'],'approved' if count==3 else 'observed')
+            if count<3:
+                self.assertIsNone(service.household_lighting(room,question))
+        service.set_area_references(['Living Room','Kitchen'])
+        self.assertEqual(service.household_lighting(room,question)['percent'],25)
+        self.assertIsNone(service.household_lighting(room,question.replace('tonight','this morning')))
+        self.assertIsNone(service.lighting_proposal(room,'Living room and kitchen at 20%.'))
+        self.assertIsNone(service.lighting_proposal(room,'Living room at 20%?'))
+        for period in ('on Saturdays','on Monday','on weekends','in the morning and evening'):
+            limited = 'We like the living room lights at 25 percent ' + period
+            self.assertIsNone(service.lighting_proposal(room,limited))
+            self.assertIsNone(service.household_lighting(room,limited,25,'other'))
+            self.assertIsNone(service.household_lighting(room,limited))
+        self.assertIsNone(service.household_lighting(room,'How should we light the living room on Monday?'))
+        correction = 'We now prefer 40% instead of 25% in the living room in the evening.'
+        self.assertIsNone(service.household_lighting(room,correction,40,'4'))
+        self.assertEqual(service.household_lighting(room,correction,40,'4',correction=True)['observations'],1)
+        self.assertIsNone(service.household_lighting(room,question))
+        self.assertIsNone(service.lighting_proposal(room,correction.replace('40%','45%')))
+        self.assertEqual(len(store.list()),1)
+
     def test_preparation_receipt_proves_only_its_own_acknowledgement(self):
         from jarvis.assistant_qualifications import confirmed_preparation_acknowledgement as proven
         receipt={'effect':'dated_report_saved','status':'confirmed','result':{'state':'confirmed'}}

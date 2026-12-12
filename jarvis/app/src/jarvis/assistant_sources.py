@@ -267,6 +267,11 @@ class SourceTools:
         self.require_household()
         members = self.people(a.get('member_ids', []))
         query = a['query']
+        area = state.turn.get('approved_lighting_area')
+        if area and a == state.turn.get('selected_memory_search'):
+            setting = self.container.adaptive_preferences.household_lighting(area,state.turn['text'])
+            return result({'approved_lighting':setting},status='ok' if setting else 'ok_empty',
+                          sources=[self.source('adaptive_preferences',digest(setting))])
         memories = self.owner.store.relevant(query, sorted(members), maximum=5000,include_historical=True)
         if not a.get('include_historical',False):
             memories=[m for m in memories if m.get('status') not in ('superseded','retracted')]

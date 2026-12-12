@@ -400,6 +400,8 @@ class AssistantTools:
                 for name in self.capability_names(state)]
 
     def initial(self,state=None):
+        if state is not None and state.turn.get('lighting_observation'):
+            return [self.exposed(name,state) for name in ('finish','capabilities_list','remember_household_detail')]
         if standalone_reply(state):
             return [self.exposed('finish',state)]
         if state is not None and state.turn.get('saved_goal_execution_selected'):

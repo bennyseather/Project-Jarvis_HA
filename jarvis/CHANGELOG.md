@@ -1,3 +1,7 @@
+## 0.45.175
+
+- Learn shared room lighting preferences after repeated observations and reset the count on correction.
+
 ## 0.45.174
 
 - Recall shared household facts and verify the selected record before confirming corrections.

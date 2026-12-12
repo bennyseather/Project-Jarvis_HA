@@ -582,6 +582,8 @@ class AssistantCoordinator:
             if name=='remember_detail':capture['scope']='person'
             elif name=='remember_household_detail':capture['scope']='household'
             preflight=ActionTools(self.owner,self.tools.sources).memory_change(capture,state,validate_only=True)
+            if name=='remember_household_detail' and state.turn.get('lighting_observation'):
+                proposal['lighting_observation']=state.turn['lighting_observation']
             comparison=preflight['data'].get('retained_comparison')
             if comparison:proposal['related_active_details']=redact_data(comparison)
         if name=='action_confirm':

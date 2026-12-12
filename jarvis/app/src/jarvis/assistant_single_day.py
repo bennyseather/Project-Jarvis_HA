@@ -285,10 +285,24 @@ def preference_writer_request(state, lookup, question):
     read = observations[0]
     handle = read.get('evidence_handle')
     if (read.get('tool') != 'memory_search' or read.get('arguments') != lookup
-            or read.get('outcome_ids') != [1] or read.get('status') != 'ok' or read.get('error')
+            or read.get('outcome_ids') != [1] or read.get('status') not in ('ok','ok_empty') or read.get('error')
             or not handle or handle not in state.turn.get('evidence_handles', [])):
         return None
     data = read.get('data') or {}
+    lighting = data.get('approved_lighting')
+    if state.turn.get('approved_lighting_area') and 'approved_lighting' in data:
+        language = state.turn['request_plan']['reply_language']
+        if lighting and lighting['status']=='approved' and lighting['area']==state.turn['approved_lighting_area']:
+            instruction = 'Recommend the approved brightness percentage and attribute it to repeated household feedback.'
+        elif lighting is None and read['status']=='ok_empty':
+            instruction = 'Say there is no established lighting preference for this time. Give a simple suggestion without numbers, as general advice only.'
+        else:
+            return None
+        frames = [{'role':'system','content':instruction+' Use one short sentence in the requested language. You have taken no device action.'},
+                  {'role':'user','content':json.dumps({'request':question,'language':language,'approved':lighting})}]
+        return frames,object_schema({'answer':{'type':'string','maxLength':320}}),handle,language
+    if read['status'] != 'ok':
+        return None
     coverage = read.get('coverage') or {}
     records = data.get('memories') or []
     if (coverage.get('total_matches') != 1 or coverage.get('truncated') or data.get('cursor')
@@ -325,6 +339,13 @@ class AgendaCoordinator(AssistantCoordinator):
                   and last.get('clock',0) + 1200 > self.owner.clock() and not state.pending
                   and state.awaiting.get('operation') in (None,'clarify') and current_calendar_access.get().read else None)
         draft = {'resume':resume} if resume else {}
+        adaptive = getattr(self.owner.container,'adaptive_preferences',None)
+        if adaptive and eligible and current_calendar_access.get().read and callable(getattr(adaptive,'mentioned_areas',None)):
+            if adaptive.policy.enabled and (areas := adaptive.mentioned_areas(text)):
+                draft['lighting_areas'] = areas
+                draft['lighting_period'] = adaptive.lighting_period(text)
+                if len(areas)==1 and current_calendar_access.get().write and self.owner.policy.data.get('automatic_learning'):
+                    draft['lighting_candidate'] = adaptive.lighting_proposal(areas[0],text)
         offer=getattr(state,'packing_offer',None)
         state.packing_offer=None
         if (last.get('clarification') and offer and offer['turn_id']==state.awaiting.get('turn_id') and not state.pending and not state.effects
@@ -409,6 +430,9 @@ class AgendaCoordinator(AssistantCoordinator):
                 state.turn['shared_fact_search'] = True
             if resume and 'preference' in resume:
                 state.turn['resumed_preference'] = resume['preference']
+        for key in ('lighting_observation','approved_lighting_area'):
+            if key in draft and any(row.get('primary_outcome_declaration',{}).get(key) for row in state.last_trace):
+                state.turn[key] = draft[key]
         if draft.get('order') and state.turn['single_day_agenda']:
             state.turn['agenda_reply_draft'] = draft
 
@@ -448,6 +472,10 @@ class AgendaCoordinator(AssistantCoordinator):
 
     def tool_context_options(self, state, exposed, text):
         options = super().tool_context_options(state, exposed, text)
+        if state.turn.get('lighting_observation') and 'remember_household_detail' in exposed:
+            options['lighting_quote'] = text
+        if state.turn.get('lighting_receipt') and 'reply_with_sources' in exposed:
+            options['lighting_feedback'] = (state.turn['lighting_receipt']['data'],state.turn['request_plan']['reply_language'])
         if state.turn.get('packing_declined') and not state.pending and not state.effects:
             options['packing_declined']=(state.turn['packing_declined'],state.turn['request_plan']['reply_language'])
         plan=state.turn.get('readiness_preview')
@@ -1027,11 +1055,18 @@ class AgendaProvider(LocalFirstReasoningProvider):
                 and not named_agenda_days(request,now) and not re.search(r'\b(today|tomorrow)\b',request,re.I)):
             queries['read_named_appointment_preparation'] = {'kind':'window','start':now.isoformat(),
                 'end':(now+timedelta(days=7)).isoformat(),'member_ids':sorted(named)}
-        if not queries:
+        areas = draft.get('lighting_areas') or []
+        lighting_tools = []
+        if len(areas)==1 and not named and draft.get('lighting_period'):
+            lighting_tools.append('read_approved_lighting')
+            candidate = draft.get('lighting_candidate')
+            if candidate and current_calendar_access.get().write:
+                lighting_tools.append('correct_household_lighting' if candidate['correction'] else 'observe_household_lighting')
+        if not queries and not lighting_tools:
             return None
         modes={'rank_from_previous_brief':'suggest','read_household_evening_preparation':'brief',
                'read_named_appointment_preparation':'remaining'}
-        shape=object_schema({'tool':choice(*queries,'ordinary'),'language':choice('en-GB','nb-NO','nn-NO'),
+        shape=object_schema({'tool':choice(*queries,*lighting_tools,'ordinary'),'language':choice('en-GB','nb-NO','nn-NO'),
             'appointment_word':{'type':'string','maxLength':80}})
         frames=[{'role':'system','content':'Choose one tool only if it covers the entire request. '
             'read_named_appointment_preparation reads the named person’s outstanding tasks for a particular upcoming appointment. '
@@ -1041,10 +1076,33 @@ class AgendaProvider(LocalFirstReasoningProvider):
             'For these two tools leave appointment_word empty. Choose ordinary for other dates, people, filters, additional tasks, '
             'ambiguous scope, any update, reminders, or questions unrelated to preparation. Use the requested reply language.'},
             {'role':'user','content':json.dumps({'request':request,'available_lookups':queries},ensure_ascii=False)}]
+        if lighting_tools:
+            shape['properties']['lighting_scope'] = choice('general','morning','afternoon','evening','night','other')
+            shape['required'].append('lighting_scope')
+            frames[0]['content'] += (' For lighting, select the exact period. Tonight means evening. General means unrestricted. '
+                'Use ordinary and other for any extra timing, event, day of week, condition or multiple periods. ')
+            frames[0]['content'] += (' Choose read_approved_lighting when asked how to light the named room or what lighting is usual. '
+                'Choose observe_household_lighting only for a direct statement of the household’s own usual brightness with an explicit percentage. '
+                'Choose correct_household_lighting only to explicitly replace an earlier household preference. Select the NEW percentage. '
+                'For these tools leave appointment_word empty. A personal preference, hypothetical, negation, request to operate lights or additional task needs ordinary.')
         try:
             plan,_,_=invoke(self,frames,shape,seconds=min(5,remaining(deadline)),tokens=75,context_tokens=context_tokens)
             validate(plan,shape)
             tool=plan['tool']
+            if tool in lighting_tools:
+                if plan['lighting_scope'] != draft['lighting_period']:
+                    return None
+                area = areas[0]
+                goals,trace = scoped_agenda(plan['language'],request,{'kind':'none'})
+                trace['single_day_agenda'] = False
+                if tool=='read_approved_lighting':
+                    draft.update(approved_lighting_area=area,memory_search={'query':area,'member_ids':[]})
+                    trace.update(approved_lighting_area=True,selected_memory_lookup=True,primary_required_input_families=[['retained_conversation_details']])
+                else:
+                    draft['lighting_observation'] = candidate
+                    goals['goals'][0].update(work_need='governed_operation',evidence_need='operation_results')
+                    trace.update(lighting_observation=True,primary_governed_choices=['save_new_detail'],primary_required_input_families=[[]])
+                return goals,trace
             if tool not in queries:
                 return None
             fragment=plan['appointment_word'].strip().casefold()
@@ -1143,6 +1201,8 @@ class AgendaProvider(LocalFirstReasoningProvider):
         kwargs.pop('confirm_report',None)
         kwargs.pop('report_receipt',None)
         kwargs.pop('shared_save_language',None)
+        kwargs.pop('lighting_quote',None)
+        kwargs.pop('lighting_feedback',None)
         report_args = kwargs.pop('report_args',None)
         kwargs.pop('report_review',None)
         clarification = kwargs.pop('packing_question',None)
@@ -1176,6 +1236,14 @@ class AgendaProvider(LocalFirstReasoningProvider):
         confirmation = kwargs.pop('confirm_report',None)
         receipt = kwargs.pop('report_receipt',None)
         shared_save_language = kwargs.pop('shared_save_language',None)
+        lighting_quote = kwargs.pop('lighting_quote',None)
+        feedback = kwargs.pop('lighting_feedback',None)
+        if lighting_quote and messages[-1].get('role')=='user' and 'remember_household_detail' in offered:
+            args = {'source_quote':lighting_quote,'kind':'fact'}
+            validate(args,offered['remember_household_detail'])
+            return self._tool_call('remember_household_detail',args,outcome_ids=[1])
+        if feedback and messages[-1].get('tool_name')=='remember_household_detail' and 'reply_with_sources' in offered:
+            feedback,shared_save_language = feedback
         report_args=kwargs.pop('report_args',None)
         review=kwargs.pop('report_review',None)
         declined=kwargs.pop('packing_declined',None)
@@ -1247,6 +1315,12 @@ class AgendaProvider(LocalFirstReasoningProvider):
             shape=object_schema({'answer':{'type':'string','minLength':1,'maxLength':220}})
             rules = ('Tell the user in a complete short sentence that you have saved the fact in shared household memory. Use an explicit past-tense save verb. Do not imply that you changed the physical location or notified anyone.' if saved_memory else
                      'Acknowledge this successful save in one short sentence. Name only the saved object (the preparation report). The user already reviewed its contents. Omit names, dates, calendar details and all other actions.')
+            if feedback:
+                status='approved' if feedback['status']=='approved' else 'tentative'
+                rules=('Briefly acknowledge the saved lighting observation. State the exact count and the status '+status+
+                       '. Omit any device actions, future promises or other claims.')
+                result={**feedback,'status':status}
+                saved_object='lighting observation'
             frames=[{'role':'system','content':rules+' Use the requested language.'},
                     {'role':'user','content':json.dumps({'receipt':result,'saved_object':saved_object,'language':language})}]
             try:

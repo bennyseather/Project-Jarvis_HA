@@ -248,6 +248,76 @@ class AdaptivePreferenceController:
         }
         self._canonicalize_existing()
 
+    def mentioned_areas(self, text):
+        return sorted({area for area in self._area_names if re.search(
+            r"(?<!\w)" + re.escape(area) + r"(?!\w)", text, re.I)})
+
+    @staticmethod
+    def brightness_values(text):
+        values = re.findall(r'(?<![\d.\-])(\d{1,3})\s*(?:%|percent\b|per cent\b)', text, re.I)
+        return values if all(int(v) <= 100 for v in values) else []
+
+    @staticmethod
+    def lighting_period(text):
+        """Validate a single supported recurring period. Reject compound and date-specific scopes."""
+        words = re.findall(r'\b\w+\b',text.casefold())
+        if any(word.rstrip('s') in {'monday','tuesday','wednesday','thursday','friday','saturday','sunday',
+                                   'weekday','workday','weekend','tomorrow','yesterday'} for word in words):
+            return None
+        periods = {'evening' if word=='tonight' else word.rstrip('s') for word in words
+                   if word.rstrip('s') in ('morning','afternoon','evening','night','tonight')}
+        if len(periods)>1:
+            return None
+        return next(iter(periods),'general')
+
+    def lighting_scope(self, area, text):
+        period = self.lighting_period(text)
+        if period is None:
+            return None
+        scope = 'household__' + self._scope(area)
+        return scope if period=='general' else scope+'__'+period
+
+    def lighting_proposal(self, area, text):
+        """Bind the available observation to the current room, period and stored value."""
+        if not self.policy.enabled or 'lighting' in self._disabled_categories or self.mentioned_areas(text) != [area]:
+            return None
+        levels = self.brightness_values(text)
+        if '?' in text or len(levels) not in (1,2):
+            return None
+        scope = self.lighting_scope(area,text)
+        if not scope:
+            return None
+        current = self.store.get_by_key('lighting.' + scope)
+        if len(levels)==2:
+            if not current or current.value not in levels or levels[0]==levels[1]:
+                return None
+            levels.remove(current.value)
+        return {'area':area,'percent':int(levels[0]),'previous':current.value if current else None,
+                'correction':bool(current and current.value != levels[0])}
+
+    def household_lighting(self, area, text, percentage=None, conversation_id=None, *, correction=False):
+        """Record one grounded observation, or read approved lighting advice for this room."""
+        if not self.policy.enabled or 'lighting' in self._disabled_categories or self.mentioned_areas(text) != [area]:
+            return None
+        scope = self.lighting_scope(area,text)
+        if not scope:
+            return None
+        key = 'lighting.' + scope
+        if percentage is not None:
+            proposal = self.lighting_proposal(area,text)
+            if not proposal or proposal['percent'] != percentage or proposal['correction'] != correction:
+                return None
+            result = self._observe('lighting',scope,str(percentage),text=text,conversation_id=conversation_id,
+                                   correction=correction)
+            if result.get('status') != 'success':
+                return None
+        record = self.store.get_by_key(key)
+        if percentage is None and record is None:
+            record = self.store.get_by_key('lighting.household__' + self._scope(area))
+        if not record or (percentage is None and record.status != 'approved'):
+            return None
+        return {'area':area,'percent':int(record.value),'observations':record.evidence_count,'status':record.status}
+
     def handle(self, text, conversation_id):
         if not self.policy.enabled:
             return None
@@ -369,7 +439,8 @@ class AdaptivePreferenceController:
             return {"status": "forbidden", "message": f"Learning for {category.replace('_', ' ')} is disabled."}
         if any(term in text.casefold() for term in self._FORBIDDEN):
             return {"status": "forbidden", "message": "That category cannot be learned as a preference."}
-        scope = self._contextual_scope(scope, text)
+        if not scope.startswith('household__'):
+            scope = self._contextual_scope(scope, text)
         key = f"{category}.{scope}"
         now = self._clock()
         current = self.store.get_by_key(key)
@@ -602,6 +673,8 @@ class AdaptivePreferenceController:
 
     def _canonicalize_existing(self):
         for item in self.store.list():
+            if item.scope.startswith('household__'):
+                continue
             canonical = self._canonical_area(item.scope.replace("_", " "))
             if canonical is None:
                 continue
