@@ -7,6 +7,52 @@ from jarvis import assistant_single_day as agenda
 
 
 class SingleDayTests(unittest.TestCase):
+    def test_learned_routine_review_cannot_remove_changed_evidence(self):
+        from datetime import datetime, timedelta
+        from jarvis.learning.contextual_routines import (
+            ContextualRoutineController, RoutineLearningPolicy, SQLiteRoutineLearningStore)
+        policy = RoutineLearningPolicy()
+        store = SQLiteRoutineLearningStore(':memory:', policy)
+        self.addCleanup(store.close)
+        now = datetime(2026, 12, 7, 19).astimezone()
+        service = ContextualRoutineController(store, policy, clock=lambda: now)
+        def observe():
+            service.observe_event('state_changed','media_player.tv',now,'on','off')
+            service.observe_event('state_changed','light.lamp',now+timedelta(minutes=1),'on','off')
+        observe()
+        now += timedelta(minutes=30)
+        observe()
+        now += timedelta(days=1)
+        observe()
+        self.assertEqual(service.routine_summary()['total'],0)
+        now += timedelta(days=1)
+        observe()
+        self.assertEqual(service.routine_summary()['routines'][0]['distinct_days'],3)
+        reviewed, = store.list()
+        now += timedelta(days=1)
+        observe()
+        current, = store.list()
+        self.assertFalse(service.forget_selected(reviewed))
+        self.assertEqual(store.list(),(current,))
+        from dataclasses import replace
+        duplicate = store.save(replace(current,routine_id='second',signature='other',
+            action_entity='light.other',description='  '+current.description.upper()+'  '))
+        self.assertFalse(service.unique_description(current))
+        self.assertFalse(service.forget_selected(current))
+        self.assertEqual(set(store.list()),{current,duplicate})
+        store.delete(duplicate.routine_id)
+        preview = service.propose_automation('test')
+        self.assertTrue(service.forget_selected(current))
+        self.assertFalse(service.forget_selected(current))
+        self.assertEqual(service.confirm(preview['token'],preview['action_payload'])['status'],'forbidden')
+        self.assertEqual(store.list(),())
+        now += timedelta(days=1)
+        observe()
+        learned, = store.list()
+        self.assertNotEqual(learned.routine_id,current.routine_id)
+        self.assertEqual(len(learned.evidence_days),1)
+        self.assertEqual(service.routine_summary()['total'],0)
+
     def test_shared_lighting_requires_matching_period_and_relearns_after_correction(self):
         from jarvis.learning.adaptive_preferences import (
             AdaptiveLearningPolicy, AdaptivePreferenceController, SQLiteAdaptivePreferenceStore)

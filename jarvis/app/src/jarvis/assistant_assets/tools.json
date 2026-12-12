@@ -1205,6 +1205,7 @@
                 "inspect",
                 "teach_preview",
                 "action_proposal",
+                "forget_preview",
                 "disabled_blueprint_preview"
               ]
             },

@@ -161,30 +161,33 @@ def retire_retained_proposal(state,number,tool,arguments):
         state.turn.setdefault('retained_operation_denials',{}).setdefault(number,set()).add(rejected)
 
 
-def inspected_goal_handles(state,number):
+def inspected_goal_handles(state,number,kind='goal'):
     """Saved goal references from the current outcome's actual inspection."""
     from jarvis.assistant_outcomes import good,rows_for
-    return list(dict.fromkeys(item['goal_handle'] for row in rows_for(state,number)
+    key=kind+'_handle'
+    return list(dict.fromkeys(item[key] for row in rows_for(state,number)
         if row['tool']=='home_goal_or_routine' and row.get('source_read')
         and row['arguments'].get('operation')=='inspect' and good(row)
-        for item in (row.get('data') or {}).get('goals',[])
-        if state.handles.get(item.get('goal_handle'),{}).get('kind')=='goal'))
+        for item in (row.get('data') or {}).get(kind+'s',[])
+        if state.handles.get(item.get(key),{}).get('kind')==kind))
 
 
 def saved_goal_argument_choices(parameters,state):
     """A model-selected saved goal can inspect, then use a current reference."""
-    handles=inspected_goal_handles(state,state.turn['primary_outcomes'][0]['outcome_id'])
+    kind,operation=('routine','forget_preview') if state.turn.get('routine_forget_selected') else ('goal','action_proposal')
+    key=kind+'_handle'
+    handles=inspected_goal_handles(state,state.turn['primary_outcomes'][0]['outcome_id'],kind)
     parameters['properties']={'operation':{'type':'string','enum':['inspect']}}
     parameters['required']=['operation']
     if not handles:
         return
     inspect=deepcopy(parameters)
     action=deepcopy(inspect)
-    action['properties']['operation']['enum']=['action_proposal']
-    action['properties']['goal_handle']={'type':'string','enum':handles}
-    action['required']=['operation','goal_handle']
-    parameters['properties']['operation']['enum'].append('action_proposal')
-    parameters['properties']['goal_handle']=deepcopy(action['properties']['goal_handle'])
+    action['properties']['operation']['enum']=[operation]
+    action['properties'][key]={'type':'string','enum':handles}
+    action['required']=['operation',key]
+    parameters['properties']['operation']['enum'].append(operation)
+    parameters['properties'][key]=deepcopy(action['properties'][key])
     parameters['oneOf']=[inspect,action]
 
 
@@ -334,6 +337,9 @@ def require_matching_family(tool,arguments,outcome_ids,state,work):
             (', '.join(declared) or 'no governed operation')+
             '. Bind one compatible outcome, use its exact typed tool, and obtain any target it requires.')
     number=outcome_ids[0]
+    if (tool=='home_goal_or_routine' and arguments.get('operation')=='forget_preview'
+            and arguments.get('routine_handle') not in inspected_goal_handles(state,number,'routine')):
+        raise ToolError('routine_read_required','Inspect routines and choose a current reference.')
     if (tool=='home_goal_or_routine' and arguments.get('operation')=='action_proposal'
             and arguments.get('goal_handle') not in inspected_goal_handles(state,number)):
         raise ToolError('saved_goal_read_required','Inspect the saved goals for this outcome and choose one of its returned goal references. No action ran.')
@@ -517,6 +523,9 @@ def admission_focus(operation,proposal):
     if operation=='action_confirm' and proposal.get('reviewed_kind')=='planning_report':
         return ('A dated preparation report has been displayed. Accept an explicit current approval to save '
                 'that exact report. Reject revisions, questions, quotations, different targets and conditional approvals.')
+    if operation=='home_goal_or_routine' and proposal.get('operation')=='forget_preview':
+        return ('Require an explicit request to forget the exact learned sequence identified by routine_sequence. '
+                'Reject ambiguity, questions, conditional requests, disabling devices or changing automations.')
     if operation=='home_goal_or_routine' and proposal.get('operation')=='action_proposal':
         return ('The selected goal_name identifies one existing saved goal. Check whether the current request '
             'asks to use that exact goal. Asking to show or inspect a goal or learned routine does not request execution.')

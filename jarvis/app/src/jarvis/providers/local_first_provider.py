@@ -15,7 +15,7 @@ from jarvis.sentence_stream import sentence_sink
 
 ASSISTANT_EFFECTS=['none','memory_saved','memory_forgotten','calendar_change','home_action','goal_saved',
     'reminder_saved','household_change','development_case_opened','tests_run','code_deployed','speaker_introduced',
-    'speaker_cleared','home_action_dispatched','disabled_routine_draft','goal_action','stewardship','dated_report_saved',
+    'speaker_cleared','home_action_dispatched','disabled_routine_draft','routine_forgotten','goal_action','stewardship','dated_report_saved',
     'assistant_policy_changed','personality_changed','conversation_summary_forgotten','conversation_summary_changed','pending_cancelled','answer_problem_recorded','documentation_read','documentation_complete','other']
 
 
@@ -1741,6 +1741,7 @@ class LocalFirstReasoningProvider:
         schema={'type':'object','properties':{'claims':claims_schema},'required':['claims'],'additionalProperties':False}
         meanings={'memory_saved':'saved/retained new knowledge or a preference',
             'memory_forgotten':'deleted one or more retained details, such as saved facts or preferences',
+            'routine_forgotten':'forgot or removed a learned household routine, pattern or sequence of device events',
             'conversation_summary_forgotten':'cleared the summary or retained context of the current conversation',
             'calendar_change':'added/changed/deleted a calendar appointment','reminder_saved':'scheduled a reminder',
             'home_action':'completed a home-device action','home_action_dispatched':'sent a device command; completion may be pending',

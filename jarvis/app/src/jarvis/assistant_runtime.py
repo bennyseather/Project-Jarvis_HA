@@ -158,7 +158,7 @@ class AssistantCoordinator:
                             CALENDAR_SERIES_SCOPE,CHANGE_SCOPED_LEARNING,CONVERSATIONAL_IDENTITY,
                             DEVELOPMENT_CASE,DEVELOPMENT_STATUS,NO_CURRENT_REVIEW,PRIOR_APPOINTMENT_FACT,PRIOR_APPOINTMENT_TIMING,
                             REPORT_APPOINTMENT_READY,PRIOR_APPOINTMENT_TOPIC,PRIOR_CALENDAR_WINDOW,PRIOR_MEAL_INPUT,PRIOR_REPLY_SOURCE,
-                            SERIES_ACK_SCOPE,STANDALONE_SOCIAL,USE_SAVED_HOME_GOAL,pending_meal_followup,
+                            SERIES_ACK_SCOPE,STANDALONE_SOCIAL,USE_SAVED_HOME_GOAL,FORGET_ROUTINE,pending_meal_followup,
                         )
                         reply_contract=trace.get('primary_reply_work_contract',{})
                         selected_work=reply_contract.get('work_repertoire')
@@ -182,6 +182,7 @@ class AssistantCoordinator:
                         state.turn['standalone_social_selected']=selected_source==STANDALONE_SOCIAL
                         state.turn['no_current_review_selected']=selected_source==NO_CURRENT_REVIEW
                         state.turn['saved_goal_execution_selected']=selected_work==USE_SAVED_HOME_GOAL
+                        state.turn['routine_forget_selected']=selected_work==FORGET_ROUTINE
                         state.turn['scoped_learning_selected']=selected_work==CHANGE_SCOPED_LEARNING
                         state.turn['development_case_selected']=selected_work==DEVELOPMENT_CASE
                         state.turn['development_status_selected']=selected_source==DEVELOPMENT_STATUS
@@ -622,6 +623,8 @@ class AssistantCoordinator:
                 proposal['reviewed_kind']='planning_report'
         if args.get('goal_handle'):
             proposal['goal_name']=state.get(args['goal_handle'],'goal')['name']
+        if name=='home_goal_or_routine' and args.get('operation')=='forget_preview':
+            proposal['routine_sequence']=state.get(args.get('routine_handle',''),'routine').get('description')
         if args.get('event_handle'):
             event=state.get(args['event_handle'],'event')['event']
             proposal['event_target']={k:event[k] for k in ('title','start','end','members','source_id')}
@@ -1222,6 +1225,12 @@ class AssistantCoordinator:
                         'context_tokens':exc.context_tokens,'input_budget_bytes':state.turn['native_budget_bytes'],'frame_accepted':False})
                     continue
                 except ToolError as exc:
+                    if (exc.code=='routine_target_unclear' and state.turn.get('routine_forget_selected')
+                            and not state.turn.get('required_user_input')):
+                        state.turn['required_user_input']={'code':exc.code,'missing':exc.missing,
+                            'message':exc.message,'outcome_ids':[1]}
+                        exposed={final_name:self.tools.exposed('finish',state)}
+                        continue
                     if (exc.code != 'duplicate_read' or not state.turn.get('primary_focus_enabled')
                             or state.turn.get('duplicate_batch_retry')):
                         raise

@@ -1,3 +1,7 @@
+## 0.45.176
+
+- Suggest household routines after three distinct days and confirm removal of one clearly identified pattern.
+
 ## 0.45.175
 
 - Learn shared room lighting preferences after repeated observations and reset the count on correction.

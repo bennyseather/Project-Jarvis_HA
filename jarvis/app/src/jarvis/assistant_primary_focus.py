@@ -32,6 +32,7 @@ CHANGE_STEWARDSHIP='change_stewardship'
 CHANGE_ASSISTANT_SETTING='change_assistant_setting'
 CHANGE_SCOPED_LEARNING='change_scoped_learning'
 USE_SAVED_HOME_GOAL='use_saved_home_goal'
+FORGET_ROUTINE='forget_learned_routine'
 REMOVE_CALENDAR_OCCURRENCE='remove_calendar_occurrence'
 DEVELOPMENT_CASE='development_case'
 DIRECTED={
@@ -50,6 +51,7 @@ DIRECTED={
     CHANGE_ASSISTANT_SETTING:('change','change_assistant_settings_change','assistant_settings_change'),
     CHANGE_SCOPED_LEARNING:('change','change_assistant_settings_change','assistant_settings_change'),
     USE_SAVED_HOME_GOAL:('change','change_saved_home_goal_or_routine_work','saved_home_goal_or_routine_work'),
+    FORGET_ROUTINE:('change','change_saved_home_goal_or_routine_work','saved_home_goal_or_routine_work'),
     REMOVE_CALENDAR_OCCURRENCE:('read_facts_and_change',REMOVE_ONE_OCCURRENCE,'remove_one_calendar_occurrence_draft'),
     DEVELOPMENT_CASE:('change',f'change_{DEVELOPMENT_WORK}',DEVELOPMENT_WORK),
 }
@@ -75,6 +77,7 @@ WORK_WIRE={
     CHANGE_ASSISTANT_SETTING:'change_a_saved_assistant_setting_or_personality',
     CHANGE_SCOPED_LEARNING:'enable_or_disable_learning_for_one_named_category',
     USE_SAVED_HOME_GOAL:'run_an_existing_saved_household_goal',
+    FORGET_ROUTINE:'preview_forgetting_one_learned_home_routine',
     DEVELOPMENT_CASE:'report_a_problem_with_jarvis_or_investigate_and_correct_jarvis_behaviour',
     REMOVE_CALENDAR_OCCURRENCE:'draft_removal_of_one_existing_calendar_appointment'}
 AUTO_SOURCE='choose_in_main_or_no_source'
@@ -151,6 +154,7 @@ SOURCE_WIRE={
 }
 DIRECT_SCOPES={
     WORK_WIRE[USE_SAVED_HOME_GOAL]:(USE_SAVED_HOME_GOAL,AUTO_SOURCE),
+    WORK_WIRE[FORGET_ROUTINE]:(FORGET_ROUTINE,AUTO_SOURCE),
     WORK_WIRE[DEVELOPMENT_CASE]:(DEVELOPMENT_CASE,AUTO_SOURCE),
     WORK_WIRE[FLEX]:(FLEX,AUTO_SOURCE),
     WORK_WIRE[REPORT_APPOINTMENT_READY]:(REPORT_APPOINTMENT_READY,AUTO_SOURCE),
@@ -379,7 +383,7 @@ def schema(context):
     previous_operation=bool(previous.get('receipt_handles'))
     retained_work=(MANAGE_RETAINED_DETAIL,REPLACE_RETAINED_DETAIL,FORGET_RETAINED_DETAIL,FORGET_CURRENT_SUMMARY)
     focused_operations=(REMINDER_BEFORE_EVENT,REMINDER_AT_CLOCK,CREATE_CALENDAR_DRAFT,
-        REMOVE_CALENDAR_OCCURRENCE,CHANGE_SCOPED_LEARNING,USE_SAVED_HOME_GOAL)
+        REMOVE_CALENDAR_OCCURRENCE,CHANGE_SCOPED_LEARNING,USE_SAVED_HOME_GOAL,FORGET_ROUTINE)
     unavailable={READ,UPDATE_CONVERSATIONAL_SPEAKER,REVISE_CALENDAR_DRAFT,CONFIRM_REVIEWED_PROPOSAL,
         CHANGE_STEWARDSHIP,DEVELOPMENT_CASE,FLEX,REPORT_APPOINTMENT_READY,*focused_operations,*retained_work}
     governed_work=[work for work in ALLOWED if work not in unavailable]
@@ -673,6 +677,7 @@ def choose(provider,context,seconds,context_tokens):
         opening+
         'For a physical device or sensor condition now, choose '+SOURCE_WIRE[LIVE_HOME_SOURCE]+'. '
         'For a request to use an existing named household goal, choose '+WORK_WIRE[USE_SAVED_HOME_GOAL]+'. '
+        'To forget a learned household sequence, choose '+WORK_WIRE[FORGET_ROUTINE]+'. '
         'A request just to read a local policy, handbook or instructions uses '+SOURCE_WIRE[DOCUMENT_SOURCE]+
         '. For a calendar search, a list of appointments, or preparation for a dated event choose '+
         DATED_APPOINTMENT_READ_SCOPE+'. Follow the dates and people in the current conversation. '

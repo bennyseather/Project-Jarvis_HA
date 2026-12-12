@@ -647,6 +647,13 @@ class ActionTools:
         elif kind=='goal_action':
             done=await self.container.contextual_goals._compound.confirm(payload['token'],payload['action_payload'])
             out=self.receipt(state,'goal_action',done,status='sent' if done.get('completion_pending') else 'confirmed' if done.get('status')=='success' else 'uncertain')
+        elif kind=='routine_forget':
+            from jarvis.assistant_sources import plain
+            service=getattr(self.container,'contextual_routines',None)
+            current=service.store.get(payload['routine_id']) if service else None
+            if not current or digest(plain(current))!=payload['revision'] or not service.forget_selected(current):
+                raise ToolError('routine_changed','The routine is no longer available as reviewed. Inspect it again.')
+            out=self.receipt(state,'routine_forgotten',{'forgotten':True,'sequence':current.description})
         elif kind=='routine_draft':
             service=self.container.contextual_routines
             current=service.store.get(payload['routine_id'])
@@ -928,6 +935,18 @@ class ActionTools:
         goals=getattr(self.container,'contextual_goals',None)
         routines=getattr(self.container,'contextual_routines',None)
         if a['operation']=='inspect':
+            if state.turn.get('routine_forget_selected'):
+                self.write_access()
+                if not routines or not routines.policy.enabled:
+                    raise ToolError('routine_learning_unavailable','Routine learning is unavailable.',status='unavailable')
+                from jarvis.assistant_sources import plain
+                return result({'routines':[{'sequence':r.description,'status':r.status,
+                    'routine_handle':state.handle('routine',{'id':r.routine_id,'revision':digest(plain(r)),
+                        'description':r.description})} for r in routines.store.list()]})
+            if state.turn.get('routine_summary'):
+                if not routines or not routines.policy.enabled:
+                    raise ToolError('routine_learning_unavailable','Routine learning is unavailable.',status='unavailable')
+                return result(routines.routine_summary())
             rows=[]
             for goal in goals.goals() if goals else []:
                 rows.append({'name':goal.name,'goal_handle':state.handle('goal',{'id':goal.goal_id,'name':goal.name,'command':goal.command})})
@@ -943,6 +962,17 @@ class ActionTools:
             if not goals or not name or not command or any(c in name+command for c in ('|','\n','\r')) or secret(name+command):
                 raise ToolError('goal_details_required','Choose a plain goal name and a supported action command',missing=['name','command'])
             return self.pending(state,'goal_teach',{'name':name,'command':command},'Save goal '+name+' as: '+command+'. This does not execute it.')
+        if a['operation']=='forget_preview':
+            from jarvis.assistant_sources import plain
+            ref=state.get(a.get('routine_handle',''),'routine')
+            current=routines.store.get(ref['id']) if routines and routines.policy.enabled else None
+            if not state.turn.get('routine_forget_selected') or not current or digest(plain(current))!=ref['revision']:
+                raise ToolError('routine_changed','Inspect and select one current routine first.')
+            if not routines.unique_description(current):
+                raise ToolError('routine_target_unclear','The patterns have identical descriptions. Ask for a distinct device name.',
+                                missing=['routine_target'],needs_user=True)
+            return self.pending(state,'routine_forget',{'routine_id':ref['id'],'revision':ref['revision']},
+                'Forget only this learned pattern: '+current.description+'. Devices and automations stay unchanged.')
         if a['operation']=='disabled_blueprint_preview':
             ref=state.get(a.get('routine_handle',''),'routine')
             from jarvis.assistant_sources import plain

@@ -140,6 +140,14 @@ class SQLiteRoutineLearningStore:
                 "DELETE FROM contextual_routines WHERE routine_id=?", (routine_id,)
             ).rowcount > 0
 
+    def delete_if_unchanged(self, item):
+        payload = json.dumps(asdict(item), sort_keys=True, separators=(",", ":"))
+        with self._connection:
+            return self._connection.execute(
+                "DELETE FROM contextual_routines WHERE routine_id=? AND payload=?",
+                (item.routine_id, payload),
+            ).rowcount == 1
+
     def audit(self, event, routine_id, payload, now):
         with self._connection:
             self._connection.execute(
@@ -278,9 +286,27 @@ class ContextualRoutineController:
         item = self._match(text) or self._last(conversation_id)
         if item is None:
             return {"status": "not_found", "message": "I found no matching routine insight."}
-        self.store.delete(item.routine_id)
-        self.store.audit("deleted", item.routine_id, {"signature": item.signature}, self._clock())
+        if not self.forget_selected(item):
+            return {"status": "conflict", "message": "The routine changed. Please review it again."}
         return {"status": "success", "message": f"Forgotten routine insight: {item.description}."}
+
+    def unique_description(self, item):
+        """A review must visibly identify just one record, even with duplicate device names."""
+        from unicodedata import normalize
+        def key(row):
+            return " ".join(normalize("NFKC", row.description).casefold().split())
+        wanted = key(item)
+        return bool(wanted) and [r.routine_id for r in self.store.list() if key(r) == wanted] == [item.routine_id]
+
+    def forget_selected(self, item):
+        if not self.policy.enabled or not self.unique_description(item) or not self.store.delete_if_unchanged(item):
+            return False
+        for references in (self._last_routine_id, self._pending):
+            for key, value in list(references.items()):
+                if value == item.routine_id:
+                    references.pop(key, None)
+        self.store.audit("deleted", item.routine_id, {}, self._clock())
+        return True
 
     def propose_automation(self, conversation_id):
         item = self._last(conversation_id)
@@ -325,11 +351,27 @@ class ContextualRoutineController:
             "routines": [asdict(item) for item in items[:20]],
         }
 
+    def _declining(self, item, now):
+        cutoff = now - timedelta(days=self.policy.stale_after_days)
+        return item.status in {"suggested", "approved"} and datetime.fromisoformat(item.last_seen) < cutoff
+
+    def routine_summary(self):
+        """Read current suggestions without modifying the ledger or exporting event history."""
+        now = self._clock()
+        patterns = []
+        for item in self.store.list():
+            days = len(item.evidence_days)
+            if item.status not in {'suggested','approved'} or self._declining(item, now):
+                continue
+            if days >= self.policy.evidence_threshold:
+                patterns.append({'sequence':item.description,'distinct_days':days,'status':item.status})
+        return {'routines':patterns[:8],'total':len(patterns),'minimum_days':self.policy.evidence_threshold,
+                'learned_routines_execute_automatically':False}
+
     def refresh_statuses(self, now=None):
         now = now or self._clock()
-        cutoff = now - timedelta(days=self.policy.stale_after_days)
         for item in self.store.list():
-            if item.status in {"suggested", "approved"} and datetime.fromisoformat(item.last_seen) < cutoff:
+            if self._declining(item, now):
                 self.store.save(replace(item, status="declining", confidence=max(0.25, item.confidence - 0.2)))
 
     def _match(self, text):
