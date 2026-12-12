@@ -290,13 +290,15 @@ class ContextualRoutineController:
             return {"status": "conflict", "message": "The routine changed. Please review it again."}
         return {"status": "success", "message": f"Forgotten routine insight: {item.description}."}
 
+    @staticmethod
+    def display_key(item):
+        from unicodedata import normalize
+        return " ".join(normalize("NFKC", item.description).casefold().split())
+
     def unique_description(self, item):
         """A review must visibly identify just one record, even with duplicate device names."""
-        from unicodedata import normalize
-        def key(row):
-            return " ".join(normalize("NFKC", row.description).casefold().split())
-        wanted = key(item)
-        return bool(wanted) and [r.routine_id for r in self.store.list() if key(r) == wanted] == [item.routine_id]
+        wanted = self.display_key(item)
+        return bool(wanted) and [r.routine_id for r in self.store.list() if self.display_key(r) == wanted] == [item.routine_id]
 
     def forget_selected(self, item):
         if not self.policy.enabled or not self.unique_description(item) or not self.store.delete_if_unchanged(item):
@@ -355,17 +357,33 @@ class ContextualRoutineController:
         cutoff = now - timedelta(days=self.policy.stale_after_days)
         return item.status in {"suggested", "approved"} and datetime.fromisoformat(item.last_seen) < cutoff
 
-    def routine_summary(self):
-        """Read current suggestions without modifying the ledger or exporting event history."""
+    def routine_summary(self, seen=()):
+        """Rank visible suggestions by distinct days, then recency. Recheck eligibility on every page."""
+        from hashlib import sha256
         now = self._clock()
-        patterns = []
+        eligible = []
         for item in self.store.list():
-            days = len(item.evidence_days)
+            days = len(set(item.evidence_days))
             if item.status not in {'suggested','approved'} or self._declining(item, now):
                 continue
             if days >= self.policy.evidence_threshold:
-                patterns.append({'sequence':item.description,'distinct_days':days,'status':item.status})
-        return {'routines':patterns[:8],'total':len(patterns),'minimum_days':self.policy.evidence_threshold,
+                eligible.append((days,datetime.fromisoformat(item.last_seen),item))
+        eligible.sort(key=lambda row:(-row[0],-row[1].timestamp(),row[2].routine_id))
+        remaining = {}
+        for days,_,item in eligible:
+            key = sha256(self.display_key(item).encode()).hexdigest()
+            if key not in seen and key not in remaining:
+                remaining[key] = (item,days)
+        page = list(remaining)[:3]
+        patterns = []
+        for key in page:
+            item,days = remaining[key]
+            patterns.append({'sequence':item.description,'distinct_days':days,'status':item.status,
+                'period':item.day_type+' '+item.time_period,'area':item.area,
+                'first':self._name(item.trigger_entity)+' ('+item.trigger_state+')',
+                'second':self._name(item.action_entity)+' ('+item.action_state+')'})
+        return {'routines':patterns,'total':len(remaining),'minimum_days':self.policy.evidence_threshold,
+                'more':len(remaining)>len(page),'page_keys':page,
                 'learned_routines_execute_automatically':False}
 
     def refresh_statuses(self, now=None):

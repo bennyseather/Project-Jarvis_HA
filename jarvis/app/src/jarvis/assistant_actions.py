@@ -946,7 +946,10 @@ class ActionTools:
             if state.turn.get('routine_summary'):
                 if not routines or not routines.policy.enabled:
                     raise ToolError('routine_learning_unavailable','Routine learning is unavailable.',status='unavailable')
-                return result(routines.routine_summary())
+                seen=state.turn.get('routine_seen',())
+                summary=routines.routine_summary(seen)
+                state.turn['routine_page']=tuple(seen)+tuple(summary.pop('page_keys'))
+                return result(summary)
             rows=[]
             for goal in goals.goals() if goals else []:
                 rows.append({'name':goal.name,'goal_handle':state.handle('goal',{'id':goal.goal_id,'name':goal.name,'command':goal.command})})

@@ -7,6 +7,39 @@ from jarvis import assistant_single_day as agenda
 
 
 class SingleDayTests(unittest.TestCase):
+    def test_rank_and_recheck_routines_when_requesting_more(self):
+        from datetime import datetime, timedelta
+        from unittest.mock import Mock
+        from jarvis.learning.contextual_routines import ContextualRoutineController, RoutineLearningPolicy
+        now=datetime(2026,12,11,18).astimezone()
+        store=Mock()
+        controller=ContextualRoutineController(store,RoutineLearningPolicy(),clock=lambda:now)
+        def row(i,days,age=0):
+            return SimpleNamespace(routine_id=str(i),description=f'pattern {i}',status='suggested',
+                evidence_days=tuple(range(days)),last_seen=(now-timedelta(days=age)).isoformat(),
+                day_type='weekday',time_period='evening',area='Hall',trigger_entity='light.main',
+                trigger_state='on',action_entity=f'light.lamp_{i}',action_state='off')
+        store.list.return_value=[row(1,3),row(2,6,2),row(3,6,1),row(4,7),row(4,3),row(5,9,46),row(6,2)]
+        first=controller.routine_summary()
+        self.assertEqual([r['sequence'] for r in first['routines']],['pattern 4','pattern 3','pattern 2'])
+        self.assertTrue(first['more'])
+        store.list.return_value=[row(2,10),row(3,7),row(1,4),row(7,5)]
+        second=controller.routine_summary(first['page_keys'])
+        self.assertEqual([r['sequence'] for r in second['routines']],['pattern 7','pattern 1'])
+        self.assertFalse(second['more'])
+        self.assertEqual(controller.routine_summary(first['page_keys']+second['page_keys'])['routines'],[])
+
+    def test_routine_sentence_rejects_reversed_order_and_preserves_literal_values(self):
+        reply=dict(intro='Suggestions only.',link='then',sentence='On PERIODs in AREA, I saw SEQUENCE (COUNT days).')
+        rows=[dict(first='COUNT switch',second='Lamp',area='Hall',period='weekday evening',distinct_days=6)]
+        self.assertIn('COUNT switch, then Lamp (6 days)',agenda.routine_page_reply(reply,rows))
+        with self.assertRaises(ValueError):
+            agenda.routine_page_reply(dict(reply,link='after'),rows)
+        for text in ('SECOND before FIRST in AREA PERIOD COUNT','FIRST then SECOND in AREA',
+                     'In AREA, FIRST followed SECOND on PERIODs across COUNT days.'):
+            with self.assertRaises(ValueError):
+                agenda.routine_page_reply(dict(reply,sentence=text),rows)
+
     def test_learned_routine_review_cannot_remove_changed_evidence(self):
         from datetime import datetime, timedelta
         from jarvis.learning.contextual_routines import (

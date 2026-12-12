@@ -1,3 +1,7 @@
+## 0.45.177
+
+- Present the three best-supported routines and offer further observations without repeating earlier suggestions.
+
 ## 0.45.176
 
 - Suggest household routines after three distinct days and confirm removal of one clearly identified pattern.
