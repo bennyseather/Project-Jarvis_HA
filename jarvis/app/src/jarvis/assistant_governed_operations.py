@@ -522,6 +522,14 @@ def admission_focus(operation,proposal):
                 'household likes the proposed brightness in that room. Repeated mentions are evidence. '
                 'Require the stated percentage, area and household scope. Reject a personal or guest preference, '
                 'a conflicted or corrected value, an example, an instruction to set the lights, or a refusal to retain it.')
+    if operation=='action_cancel' and proposal.get('reviewed_kind')=='routine_draft':
+        return ('The user just saw one pending automation draft request. Explicit rejection or a request '
+                'to cancel it asks to discard that pending request. Nothing is run, removed or changed in the home. '
+                'Reject questions, different targets and hypothetical or conditional instructions.')
+    if operation=='action_confirm' and proposal.get('reviewed_kind')=='routine_draft':
+        return ('The user just reviewed a disabled automation draft. An unconditional yes approves saving '
+                'only that exact draft for review. Reject requests to enable it, other changes, questions, '
+                'quoted or conditional approval, and cancellation.')
     if operation=='action_confirm' and proposal.get('reviewed_kind')=='planning_report':
         return ('A dated preparation report has been displayed. Accept an explicit current approval to save '
                 'that exact report. Reject revisions, questions, quotations, different targets and conditional approvals.')

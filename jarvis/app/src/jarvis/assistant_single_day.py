@@ -457,7 +457,7 @@ class AgendaCoordinator(AssistantCoordinator):
         if previous_prep:
             draft['previous_prep'] = previous_prep
         reviewed = self.tools.confirmable_pending(state) if state.pending and current_calendar_access.get().write else []
-        if len(reviewed)==1 and state.pending[reviewed[0]]['kind'] in ('planning_report','routine_forget'):
+        if len(reviewed)==1 and state.pending[reviewed[0]]['kind'] in ('planning_report','routine_forget','routine_draft'):
             draft['reviewed_report']=reviewed[0]
             draft['review_kind']=state.pending[reviewed[0]]['kind']
         draft_token = agenda_draft.set(draft if eligible or resume or prior or previous_prep or draft.get('reviewed_report') or draft.get('packing_offer') or draft.get('routine_refs') else None)
@@ -496,6 +496,9 @@ class AgendaCoordinator(AssistantCoordinator):
         if draft.get('confirm_report') and any(row.get('primary_outcome_declaration',{}).get('report_confirmation')
                                                for row in state.last_trace):
             state.turn['confirm_report']=draft['confirm_report']
+        if draft.get('cancel_routine') and any(row.get('primary_outcome_declaration',{}).get('routine_cancellation')
+                                              for row in state.last_trace):
+            state.turn['cancel_routine']=draft['cancel_routine']
         if draft.get('fresh_appointment_request') and state.turn['single_day_agenda']:
             state.turn['fresh_appointment_request'] = draft['fresh_appointment_request']
             state.turn['calendar_member_resumed'] = True
@@ -616,17 +619,22 @@ class AgendaCoordinator(AssistantCoordinator):
                         and p['payload']['event_handle']==plan.get('selected_handle') and 'reply_with_sources' in exposed):
                     if plan.get('evidence') in state.turn.get('evidence_handles',[]):
                         options['report_review']=(key,plan['evidence'],p['summary'],plan['title'],plan['member'],state.turn['request_plan']['reply_language'])
-        pending=state.turn.get('confirm_report')
+        cancelling=state.turn.get('cancel_routine')
+        pending=cancelling or state.turn.get('confirm_report')
         if pending and current_calendar_access.get().write:
-            if 'action_confirm' in exposed and pending in self.tools.confirmable_pending(state):
+            if cancelling and 'action_cancel' in exposed and pending in self.tools.confirmable_pending(state):
+                options['cancel_routine']={'pending_or_job_handle':pending}
+            elif not cancelling and 'action_confirm' in exposed and pending in self.tools.confirmable_pending(state):
                 options['confirm_report']={'pending_handle':pending,'user_confirmation_quote':text}
             handles=state.turn.get('receipt_handles',[])
             if len(handles)==1 and 'reply_with_sources' in exposed:
                 receipt=state.receipts.get(handles[0],{})
                 if receipt.get('effect')=='dated_report_saved' and receipt.get('status')=='confirmed':
                     options['report_receipt']=(receipt['result'],state.turn['request_plan']['reply_language'])
-                if receipt.get('effect')=='routine_forgotten' and receipt.get('status')=='confirmed':
-                    options['routine_receipt']=(receipt['result'],state.turn['request_plan']['reply_language'])
+                if receipt.get('status')=='confirmed' and (
+                        receipt.get('effect') in ('routine_forgotten','disabled_routine_draft')
+                        or cancelling and receipt.get('effect')=='pending_cancelled'):
+                    options['routine_receipt']=(receipt['effect'],state.turn['request_plan']['reply_language'])
         lookup = state.turn.get('selected_memory_search')
         handles = state.turn.get('receipt_handles', [])
         if len(handles) == 1 and len(state.turn.get('primary_outcomes', [])) == 1 and 'reply_with_sources' in exposed:
@@ -786,19 +794,26 @@ class AgendaProvider(LocalFirstReasoningProvider):
             except (ToolError,ValueError,TimeoutError):pass
             return ordinary(context,schema,remaining(deadline),context_tokens)
         if draft and draft.get('reviewed_report') and not context.get('declaration_validation_feedback'):
-            shape=object_schema({'tool':choice('action_confirm','ordinary'),'language':choice('en-GB','nb-NO','nn-NO')})
-            topic='routine removal' if draft.get('review_kind')=='routine_forget' else 'dated preparation update'
-            frames=[{'role':'system','content':f'One {topic} was shown for review. Choose action_confirm only for an explicit unconditional approval of this exact update. Choose ordinary for revisions, questions, cancellations, ambiguity or additional tasks.'},
+            is_draft=draft['review_kind']=='routine_draft'
+            tools=('action_confirm','action_cancel','ordinary') if is_draft else ('action_confirm','ordinary')
+            shape=object_schema({'tool':choice(*tools),'language':choice('en-GB','nb-NO','nn-NO')})
+            topic={'routine_forget':'routine removal','routine_draft':'disabled automation draft (save only, never enable)',
+                   'planning_report':'dated preparation update'}[draft['review_kind']]
+            rule=('Choose action_cancel when the user says no or asks to cancel this proposal. Choose ordinary for revisions, questions, ambiguity or additional tasks.'
+                  if is_draft else 'Choose ordinary for revisions, questions, cancellations, ambiguity or additional tasks.')
+            frames=[{'role':'system','content':f'One {topic} was shown for review. Choose action_confirm only for an explicit unconditional approval of this exact update. '+rule},
                     {'role':'user','content':context['current_user_request']}]
             try:
                 plan,_,_=invoke(self,frames,shape,seconds=min(4,remaining(deadline)),tokens=45,context_tokens=context_tokens)
                 validate(plan,shape)
-                if plan['tool']=='action_confirm':
+                if plan['tool'] in ('action_confirm','action_cancel'):
+                    cancel=plan['tool']=='action_cancel'
                     goals,trace=scoped_agenda(plan['language'],context['current_user_request'],{'kind':'none'})
                     goals['goals'][0].update(work_need='governed_operation',evidence_need='operation_results')
-                    trace.update(single_day_agenda=False,report_confirmation=True,primary_required_input_families=[[]],
-                                 primary_governed_choices=['confirm_reviewed_proposal'])
-                    draft['confirm_report']=draft['reviewed_report']
+                    trace.update(single_day_agenda=False,primary_required_input_families=[[]],
+                                 primary_governed_choices=['cancel_pending_proposal' if cancel else 'confirm_reviewed_proposal'])
+                    trace['routine_cancellation' if cancel else 'report_confirmation']=True
+                    draft['cancel_routine' if cancel else 'confirm_report']=draft['reviewed_report']
                     return goals,trace
             except (ToolError,ValueError,TimeoutError):
                 pass
@@ -1389,6 +1404,7 @@ class AgendaProvider(LocalFirstReasoningProvider):
         kwargs.pop('speaker_question',None)
         kwargs.pop('preparation',None)
         kwargs.pop('confirm_report',None)
+        kwargs.pop('cancel_routine',None)
         kwargs.pop('report_receipt',None)
         kwargs.pop('routine_receipt',None)
         kwargs.pop('routine_targets',None)
@@ -1443,6 +1459,7 @@ class AgendaProvider(LocalFirstReasoningProvider):
             question=(language,out['question'])
         prep = kwargs.pop('preparation',None)
         confirmation = kwargs.pop('confirm_report',None)
+        cancellation = kwargs.pop('cancel_routine',None)
         receipt = kwargs.pop('report_receipt',None)
         routine_receipt = kwargs.pop('routine_receipt',None)
         routine_review = kwargs.pop('routine_review',None)
@@ -1542,16 +1559,19 @@ class AgendaProvider(LocalFirstReasoningProvider):
                 return self._tool_call('reply_with_sources',from_wire(args))
             except (ToolError,ValueError,TimeoutError):
                 pass
+        if cancellation and messages[-1].get('role')=='user' and 'action_cancel' in offered:
+            validate(cancellation,offered['action_cancel'])
+            return self._tool_call('action_cancel',cancellation,outcome_ids=[1])
         if confirmation and messages[-1].get('role')=='user' and 'action_confirm' in offered:
             validate(confirmation,offered['action_confirm'])
             return self._tool_call('action_confirm',confirmation,outcome_ids=[1])
         saved_report = receipt and messages[-1].get('tool_name')=='action_confirm'
         saved_memory = shared_save_language and messages[-1].get('tool_name')=='remember_household_detail'
-        forgotten = routine_receipt and messages[-1].get('tool_name')=='action_confirm'
-        if (saved_report or saved_memory or forgotten) and 'reply_with_sources' in offered:
-            if forgotten:
+        routine_done = routine_receipt and messages[-1].get('tool_name') in ('action_confirm','action_cancel')
+        if (saved_report or saved_memory or routine_done) and 'reply_with_sources' in offered:
+            if routine_done:
                 result,language=routine_receipt
-                saved_object='learned routine'
+                saved_object='learned routine' if result=='routine_forgotten' else 'disabled automation draft'
             elif saved_memory:
                 language=shared_save_language
                 result='saved'
@@ -1563,7 +1583,11 @@ class AgendaProvider(LocalFirstReasoningProvider):
             shape=object_schema({'answer':{'type':'string','minLength':1,'maxLength':220}})
             rules = ('Tell the user in a complete short sentence that you have saved the fact in shared household memory. Use an explicit past-tense save verb. Do not imply that you changed the physical location or notified anyone.' if saved_memory else
                      'Acknowledge this successful save in one short sentence. Name only the saved object (the preparation report). The user already reviewed its contents. Omit names, dates, calendar details and all other actions.')
-            if forgotten:
+            if routine_done and result=='pending_cancelled':
+                rules='Acknowledge in one sentence that you cancelled the draft request. Nothing was saved or enabled.'
+            elif routine_done and result=='disabled_routine_draft':
+                rules='Say in one short sentence that you saved the disabled automation draft for review. Nothing was enabled or run.'
+            elif routine_done:
                 rules='Acknowledge in one short sentence that the reviewed routine was forgotten. No devices or automations changed.'
             if feedback:
                 status='approved' if feedback['status']=='approved' else 'tentative'

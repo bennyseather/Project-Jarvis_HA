@@ -485,7 +485,7 @@ class AssistantTools:
                     names+=('update_meal_plan',)
                 reviewed=self.confirmable_pending(state)
                 if reviewed:
-                    names+=('action_confirm',)
+                    names+=('action_cancel',) if state.turn.get('cancel_routine') in reviewed else ('action_confirm',)
                     if set(reviewed).intersection(self.revisable_calendar_drafts(state)):names+=('calendar_preview_revise',)
                 # Residency follows the primary's explicit document extent and
                 # dependencies, never words/person/date from the user request.

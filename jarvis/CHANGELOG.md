@@ -1,3 +1,7 @@
+## 0.45.179
+
+- Confirm or cancel a reviewed routine draft and keep its observed days and hours in the disabled automation.
+
 ## 0.45.178
 
 - Explain the selected routine and preview a disabled automation for review using the same checked evidence.

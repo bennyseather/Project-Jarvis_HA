@@ -603,6 +603,12 @@ class AssistantCoordinator:
                 proposal['checked_event_relative_clock']=action.reminder_before_event_basis(args,state)
         if args.get('entity_handles'):
             proposal['entity_targets']=[state.get(h,'entity') for h in args['entity_handles']]
+        if name=='action_cancel':
+            target=args.get('pending_or_job_handle')
+            pending=state.pending.get(target)
+            if (pending and pending['kind']=='routine_draft'
+                    and (state.last_answer or {}).get('reviewed_pending_handles')==[target]):
+                proposal.update(reviewed_kind='routine_draft',reviewed_change=pending['summary'])
         if args.get('pending_handle'):
             pending=state.pending.get(args['pending_handle'])
             if not pending or pending['expires']<=self.owner.clock() or pending['binding']!=state.binding:
@@ -619,8 +625,8 @@ class AssistantCoordinator:
                     'basis':'current_review','seconds':round(time.monotonic()-started,4)})
                 return
             proposal['reviewed_change']=pending['summary']
-            if name=='action_confirm' and pending['kind']=='planning_report':
-                proposal['reviewed_kind']='planning_report'
+            if name=='action_confirm' and pending['kind'] in ('planning_report','routine_draft'):
+                proposal['reviewed_kind']=pending['kind']
         if args.get('goal_handle'):
             proposal['goal_name']=state.get(args['goal_handle'],'goal')['name']
         if name=='home_goal_or_routine' and args.get('operation') in ('forget_preview','disabled_blueprint_preview'):

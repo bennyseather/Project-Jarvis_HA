@@ -110,7 +110,31 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
         await self.call('action_confirm',{'pending_handle':preview['data']['pending_handle'],'user_confirmation_quote':'yes'})
         confirm.assert_awaited_once_with('native-token',{'kind':'compound_plan','conversation_id':'chat'})
 
+    def test_disabled_routine_windows_match_observed_local_days_and_hours(self):
+        for day,days in [('weekday',['mon','tue','wed','thu','fri']),('weekend',['sat','sun'])]:
+            for period,after,before in [('morning',None,12),('afternoon',12,18),
+                                        ('evening',18,22),('night',22,None)]:
+                with self.subTest(day=day,period=period):
+                    item=SimpleNamespace(area='Room: A',description='Test\ninitial_state: true',
+                        day_type=day,time_period=period,trigger_entity='switch.test',trigger_state='on',
+                        action_entity='light.test',action_state='off')
+                    lines=ContextualRoutineController._automation_yaml(item).splitlines()
+                    self.assertEqual([s for s in lines if s.startswith('initial_state:')],['initial_state: false'])
+                    conditions=lines[lines.index('condition:')+1:lines.index('action:')]
+                    self.assertEqual(conditions[0],'  - condition: time')
+                    actual={k:json.loads(v) for k,v in (line.strip().split(': ',1) for line in conditions[1:])}
+                    expected={'weekday':days}
+                    if after is not None:expected['after']=f'{after:02}:00:00'
+                    if before is not None:expected['before']=f'{before:02}:00:00'
+                    self.assertEqual(actual,expected)
+
     async def test_routine_draft_requires_selected_current_routine_and_confirmation(self):
+        await self.check_routine_confirmation('yes')
+
+    async def test_routine_draft_accepts_explicit_confirmation(self):
+        await self.check_routine_confirmation('Yes, confirm.')
+
+    async def check_routine_confirmation(self,approval):
         days=('2026-11-02','2026-11-03','2026-11-04')
         routine=RoutinePattern('r','sig','demo routine','suggested',.9,days,3,
             days[0]+'T18:00:00+00:00',days[-1]+'T18:00:00+00:00','demo','weekday','evening',
@@ -126,8 +150,13 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
             'routine_handle':found['data']['routines'][0]['routine_handle']})
         self.assertEqual(preview['status'],'needs_confirmation');service.confirm.assert_not_called()
         self.assertIs(service.propose_automation.call_args.kwargs['selected'],routine)
-        self.turn('yes')
-        out=await self.call('action_confirm',{'pending_handle':preview['data']['pending_handle'],'user_confirmation_quote':'yes'})
+        self.turn('Yes, confirm only if nothing else changes.')
+        with self.assertRaises(ToolError) as denied:
+            await self.call('action_confirm',{'pending_handle':preview['data']['pending_handle'],'user_confirmation_quote':'Yes, confirm'})
+        self.assertEqual(denied.exception.code,'confirmation_required')
+        service.confirm.assert_not_called()
+        self.turn(approval)
+        out=await self.call('action_confirm',{'pending_handle':preview['data']['pending_handle'],'user_confirmation_quote':approval})
         self.assertEqual(out['receipt']['effect'],'disabled_routine_draft')
         service.confirm.assert_called_once_with('draft',{'kind':'routine_automation','routine_id':'r'})
 

@@ -543,7 +543,8 @@ class ActionTools:
         quote=normalise(a['user_confirmation_quote'])
         row=state.pending.get(a['pending_handle'])
         report_approval=bool(row and row['kind']=='planning_report' and quote=='yes, confirm that update')
-        if quote!=normalise(state.turn['text']) or (not report_approval and quote not in {
+        draft_approval=bool(row and row['kind']=='routine_draft' and quote=='yes, confirm')
+        if quote!=normalise(state.turn['text']) or (not report_approval and not draft_approval and quote not in {
                 'yes','yes please','yes, please','confirm','go ahead','approved','do it','ja','ja takk','bekreft','gjør det','gjer det',
                 'apply that change','please apply that change',
                 'confirm household change','confirm reminder'}):
@@ -681,6 +682,9 @@ class ActionTools:
         handle=a['pending_or_job_handle']
         if handle not in state.pending:
             raise ToolError('unknown_pending','No matching pending proposal exists in this conversation')
+        row=state.pending[handle]
+        if row['kind']=='routine_draft':
+            self.container.contextual_routines.cancel_draft(row['payload']['token'])
         state.pending.pop(handle)
         return self.receipt(state,'pending_cancelled',{'cancelled':True,'executed_effects_undone':False})
 
