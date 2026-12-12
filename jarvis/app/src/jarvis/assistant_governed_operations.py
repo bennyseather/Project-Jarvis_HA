@@ -58,7 +58,8 @@ DIRECT={
 PARAMETERIZED={
     'memory_change':{'remember':'save_new_detail','correct':'replace_selected_detail','forget':'forget_selected_detail'},
     'assistant_settings':{'preview_change':'assistant_settings_change','pin_summary':'assistant_settings_change',
-        'forget_summary':FORGET_CURRENT_SUMMARY},
+        'forget_summary':FORGET_CURRENT_SUMMARY,'snooze_suggestion':'assistant_settings_change',
+        'suppress_suggestion':'assistant_settings_change'},
     'calendar_change_preview':{'create':'create_calendar_draft','update':'revise_saved_calendar_occurrence_draft',
         'delete':'remove_one_calendar_occurrence_draft'},
     'assistant_context':{'introduce':'speaker_context','clear_identity':'speaker_context'}
@@ -437,6 +438,10 @@ def retire_setting_proposal(state,arguments):
 
 def settings_argument_choices(parameters,owner,state):
     """Expose only the settings and values the existing change adapter accepts."""
+    if selection:=state.turn.get('suggestion_call'):
+        parameters['properties']={key:{'type':'string','enum':[value]} for key,value in selection.items()}
+        parameters['required']=list(selection)
+        return
     scoped=state.turn.get('scoped_learning_selected')
     governed=state.turn.get('primary_governed_choices')
     research=getattr(owner.container,'research_controller',None)
@@ -448,7 +453,7 @@ def settings_argument_choices(parameters,owner,state):
     if not scoped:
         summary_operations=deepcopy(parameters)
         operations=summary_operations['properties']['operation']['enum']
-        separate={'inspect','preview_change'}
+        separate={'inspect','preview_change','snooze_suggestion','suppress_suggestion'}
         if governed is not None:separate.add('forget_summary')
         summary_operations['properties']['operation']['enum']=[value for value in operations
             if value not in separate]
@@ -513,6 +518,14 @@ def is_retained_replacement(operation,proposal):
 
 def admission_focus(operation,proposal):
     """Give Qwen the criteria for the operation it already selected."""
+    if operation=='assistant_settings' and proposal.get('setting')=='pending_suggestions':
+        return ('Only unqualified feedback on the displayed suggestion is supported. Return proposal_mismatch if the '
+                'current user request itself names a location or device, a clock time, date or delay amount. '
+                'Ignore names and times in the proposal when checking for explicit words. Reject conditions, quotes and questions. '+
+                ('The only supported deferral is snooze_minutes. Reject any different duration or date. '
+                 'Require a request to postpone this suggestion temporarily. Not now means the default duration.'
+                 if proposal.get('operation')=='snooze_suggestion' else
+                 'Require an explicit request to permanently stop this exact suggestion. Never accept temporary deferral.'))
     if operation=='remember_household_detail' and proposal.get('lighting_observation'):
         if proposal['lighting_observation'].get('correction'):
             return ('Allow only an explicit correction of the usual household lighting level in this room. '

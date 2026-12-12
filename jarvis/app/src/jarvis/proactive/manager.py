@@ -107,10 +107,37 @@ class ProactiveAssistanceManager:
             "suggestion_id": record.suggestion_id,
         }
 
+    def household_pending(self, allowed):
+        """Return only permitted, unexpired device suggestions, excluding personal reflections."""
+        if not self.policy.enabled:
+            return ()
+        now = self._clock()
+        return tuple(r for r in self.pending() if not r.sensitive and r.expires_at > now
+                     and not self._store.is_suppressed(r.subject)
+                     and r.subject.partition(":")[0] in {"low-battery", "routine"}
+                     and r.subject.partition(":")[2].split(":",1)[0] in allowed)
+
+    def feedback(self, record, operation, allowed):
+        """Recheck the exact suggestion without falling back to another pending item."""
+        if record not in self.household_pending(allowed):
+            return False
+        if operation == "snooze_suggestion":
+            self._snooze(record)
+            updated = self._store.get(record.suggestion_id)
+            return bool(updated and updated.status is ProactiveSuggestionStatus.SNOOZED
+                        and updated.snoozed_until > self._clock())
+        if operation == "suppress_suggestion":
+            self._suppress(record)
+            return self._store.is_suppressed(record.subject) and self._store.get(record.suggestion_id) is None
+        return False
+
     def snooze_current(self, conversation_id: str) -> dict[str, object]:
         record = self._current(conversation_id)
         if record is None:
             return self._missing()
+        return self._snooze(record)
+
+    def _snooze(self, record):
         now = self._clock()
         self._store.upsert(replace(
             record,
@@ -124,10 +151,15 @@ class ProactiveAssistanceManager:
         record = self._current(conversation_id)
         if record is None:
             return self._missing()
+        return self._suppress(record)
+
+    def _suppress(self, record):
         now = self._clock()
         self._store.suppress(record.subject, now)
         self._store.delete(record.suggestion_id)
-        self._current_by_conversation.pop(conversation_id, None)
+        for key, selected in tuple(self._current_by_conversation.items()):
+            if selected == record.suggestion_id:
+                self._current_by_conversation.pop(key, None)
         return {
             "status": "success",
             "message": "Understood. I will not suggest that again.",

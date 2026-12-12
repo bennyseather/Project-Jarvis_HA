@@ -41,6 +41,54 @@ class OperationTests(unittest.IsolatedAsyncioTestCase):
         with calendar_scope({'actor':'account','read':read,'write':write}):
             return await self.tools.execute(name,args,self.state)
 
+    async def test_suggestion_feedback_cannot_switch_to_another_pending_item(self):
+        from dataclasses import replace
+        from datetime import timedelta
+        from jarvis.proactive.manager import ProactiveAssistanceManager
+        from jarvis.proactive.detector import ProactiveOpportunityDetector
+        from jarvis.proactive.policy import ProactiveAssistancePolicy
+        from jarvis.proactive.store import SQLiteProactiveStore
+        store=SQLiteProactiveStore(':memory:')
+        self.addCleanup(store.close)
+        now=datetime(2026,12,12,12,tzinfo=timezone.utc)
+        manager=ProactiveAssistanceManager(store,ProactiveAssistancePolicy(),ProactiveOpportunityDetector(),clock=lambda:now)
+        self.f.c.proactive_manager=manager
+        allowed=('sensor.study_battery','sensor.hall_battery')
+        self.f.c.proactive_allowed_entities=allowed
+        manager.refresh(states=[{'entity_id':entity,'state':'12'} for entity in (*allowed,'sensor.other_battery')])
+        first,second=manager.household_pending(allowed)
+        inspect={'operation':'inspect','setting':'pending_suggestions'}
+        self.turn('What needs my attention?')
+        self.state.turn['suggestion_call']=inspect
+        read=await self.call('assistant_settings',inspect)
+        self.assertEqual(read['data']['suggestion'],first.message)
+        self.assertEqual(read['data']['pending_device_suggestions'],2)
+        ref=self.state.turn['suggestion_ref']
+        last=dict(suggestion_ref=ref,clock=self.f.a.clock(),profile_revision=self.f.a.profile._data['revision'])
+        change=dict(inspect,operation='suppress_suggestion',target_handle=ref)
+        async def feedback(**access):
+            self.turn('Never suggest this again.')
+            self.state.turn['suggestion_call']=change
+            return await self.call('assistant_settings',change,**access)
+        with self.assertRaises(ToolError):await feedback()
+        self.state.last_answer=last
+        with self.assertRaises(ToolError):await feedback(write=False)
+        with self.assertRaises(ToolError):await feedback(read=False,write=False)
+        for replacement in (dict(sensitive=True),dict(expires_at=now),dict(message='Updated reading')):
+            store.upsert(replace(first,**replacement))
+            with self.assertRaises(ToolError):await feedback()
+        store.upsert(first)
+        self.f.c.proactive_allowed_entities=()
+        with self.assertRaises(ToolError):await feedback()
+        self.f.c.proactive_allowed_entities=allowed
+        self.assertFalse(store.suppressions())
+        store.upsert(replace(second,created_at=now-timedelta(minutes=10)))
+        self.assertEqual(manager.household_pending(allowed)[0].subject,second.subject)
+        self.assertEqual((await feedback())['receipt']['effect'],'suggestion_suppressed')
+        self.assertTrue(store.is_suppressed(first.subject))
+        self.assertFalse(store.is_suppressed(second.subject))
+        self.assertFalse(self.gate.calls)
+
     def home_args(self):
         return {'domain':'light','service':'turn_off','entity_handles':[self.state.handle('entity','light.demo')],'service_data':{}}
 

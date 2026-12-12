@@ -1,3 +1,7 @@
+## 0.45.180
+
+- Explain pending device suggestions, snooze or suppress the reviewed suggestion and acknowledge cancelled routine proposals.
+
 ## 0.45.179
 
 - Confirm or cancel a reviewed routine draft and keep its observed days and hours in the disabled automation.

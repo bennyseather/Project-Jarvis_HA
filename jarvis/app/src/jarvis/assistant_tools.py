@@ -154,6 +154,7 @@ class AssistantTools:
             ['plan_handle','leg','minutes','source_quote'])
         self.contracts['update_meal_plan']={'effect':'read'}
         settings=self.definitions['assistant_settings']['function']
+        settings['parameters']['properties']['operation']['enum']+=['snooze_suggestion','suppress_suggestion']
         settings['description']+=' Scoped adaptive learning controls: setting=adaptive_learning with category temperature/lighting/colour_temperature/cover/speaker/volume/routine, value on/off. Inspect does not change home settings.'
         settings['parameters']['properties']['category']={'type':'string','enum':['temperature','lighting','colour_temperature','cover','speaker','volume','routine']}
         self.definitions['memory_search']['function']['description']='Search attributed retained details, including expired/unresolved reports with temporal labels. include_historical also shows superseded records. A remembered possibility is not a current booking or confirmed fact. Deleted records are absent.'

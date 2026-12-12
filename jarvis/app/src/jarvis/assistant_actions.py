@@ -817,9 +817,54 @@ class ActionTools:
             next_handle=state.handle('web_page',{'source_handle':a['source_handle'],'page':row})
         return deepcopy(state.get(next_handle,'web_page')['page']) if next_handle else result({**page,'text':'','cursor':''},sources=[source],status='ok_empty')
 
+    @staticmethod
+    def suggestion_reference(record,minutes):
+        return digest([record.suggestion_id,record.created_at.isoformat(),record.message,record.reason,
+                       record.status.value,str(record.snoozed_until),minutes])
+
+    def reviewed_suggestion(self, state, target):
+        self.sources.require_household()
+        manager=getattr(self.container,'proactive_manager',None)
+        last=state.last_answer or {}
+        if (manager and target and target==last.get('suggestion_ref') and last.get('clock',0)+1200>self.owner.clock()
+                and last.get('profile_revision')==self.owner.profile._data['revision']):
+            for record in manager.household_pending(self.sources.allowed):
+                if self.suggestion_reference(record,manager.policy.snooze_minutes)==target:
+                    return record,{'shown_suggestion':record.message,'snooze_minutes':manager.policy.snooze_minutes}
+        raise ToolError('suggestion_changed','That suggestion is no longer current. Ask for a fresh overview.',
+                        needs_user=True,missing=['suggestion'])
+
+    def suggestion(self, a, state):
+        manager=getattr(self.container,'proactive_manager',None)
+        if not manager or not manager.policy.enabled or a!=state.turn.get('suggestion_call'):
+            raise ToolError('suggestion_unavailable','Choose a current household suggestion first.')
+        operation=a['operation']
+        if operation!='inspect':
+            self.write_access()
+        pending=manager.household_pending(self.sources.allowed)
+        target=a.get('target_handle')
+        if target:
+            record,_=self.reviewed_suggestion(state,target)
+        elif operation=='inspect':
+            if not pending:return result({'pending_device_suggestions':0})
+            record=pending[0]
+        else:
+            raise ToolError('suggestion_required','Review a suggestion before responding to it.')
+        if operation=='inspect':
+            state.turn['suggestion_ref']=self.suggestion_reference(record,manager.policy.snooze_minutes)
+            return result({'suggestion':record.message,'reason':record.reason,'pending_device_suggestions':len(pending),
+                           'snooze_minutes':manager.policy.snooze_minutes})
+        if not manager.feedback(record,operation,self.sources.allowed):
+            raise ToolError('suggestion_changed','The feedback could not be verified.')
+        if operation=='snooze_suggestion':
+            return self.receipt(state,'suggestion_snoozed',{'minutes':manager.policy.snooze_minutes})
+        return self.receipt(state,'suggestion_suppressed',{'suppressed':True})
+
     def assistant_settings(self, a, state):
         self.sources.require_household()
         setting=a['setting'];operation=a['operation']
+        if setting=='pending_suggestions':
+            return self.suggestion(a,state)
         manager=getattr(self.container,'personality_manager',None)
         if operation=='forget_summary' and setting in ('conversation','summary','summaries'):
             self.write_access()

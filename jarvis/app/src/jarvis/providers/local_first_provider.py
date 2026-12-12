@@ -16,6 +16,7 @@ from jarvis.sentence_stream import sentence_sink
 ASSISTANT_EFFECTS=['none','memory_saved','memory_forgotten','calendar_change','home_action','goal_saved',
     'reminder_saved','household_change','development_case_opened','tests_run','code_deployed','speaker_introduced',
     'speaker_cleared','home_action_dispatched','disabled_routine_draft','routine_forgotten','goal_action','stewardship','dated_report_saved',
+    'suggestion_snoozed','suggestion_suppressed',
     'assistant_policy_changed','personality_changed','conversation_summary_forgotten','conversation_summary_changed','pending_cancelled','answer_problem_recorded','documentation_read','documentation_complete','other']
 
 
@@ -1742,6 +1743,8 @@ class LocalFirstReasoningProvider:
         meanings={'memory_saved':'saved/retained new knowledge or a preference',
             'memory_forgotten':'deleted one or more retained details, such as saved facts or preferences',
             'routine_forgotten':'forgot or removed a learned household routine, pattern or sequence of device events',
+            'suggestion_snoozed':'temporarily postponed or snoozed a household suggestion',
+            'suggestion_suppressed':'permanently suppressed a particular household suggestion',
             'conversation_summary_forgotten':'cleared the summary or retained context of the current conversation',
             'calendar_change':'added/changed/deleted a calendar appointment','reminder_saved':'scheduled a reminder',
             'home_action':'completed a home-device action','home_action_dispatched':'sent a device command; completion may be pending',
@@ -1749,6 +1752,7 @@ class LocalFirstReasoningProvider:
             'tests_run':'ran tests or asserted their outcome','code_deployed':'completed a software deployment',
             'speaker_introduced':'set the conversation speaker','speaker_cleared':'cleared the conversation speaker',
             'disabled_routine_draft':'saved a disabled routine draft','dated_report_saved':'saved a dated readiness report',
+            'pending_cancelled':'cancelled a pending proposal or draft request before execution, including an automation draft request',
             'stewardship':'activated, changed or cancelled a household mode such as vacation, away, home or sleep',
             'goal_action':'confirmed successful execution of a saved household goal; a partial or failed result is not full completion',
             'assistant_policy_changed':'changed a learning, research or assistant policy setting, including learning in one category',

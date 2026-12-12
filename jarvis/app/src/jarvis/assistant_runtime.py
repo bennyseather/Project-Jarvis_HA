@@ -568,6 +568,12 @@ class AssistantCoordinator:
         if definition:validate(args,definition['function']['parameters'])
         if name=='home_action':self.tools.home_action_preflight(args,state)
         proposal=redact_data(dict(args))
+        if name=='assistant_settings' and args.get('operation') in ('snooze_suggestion','suppress_suggestion'):
+            from jarvis.assistant_actions import ActionTools
+            action=ActionTools(self.owner,self.tools.sources)
+            action.write_access()
+            _,facts=action.reviewed_suggestion(state,args.get('target_handle'))
+            proposal.update(redact_data(facts))
         if state.turn.get('primary_focus_enabled') and name=='correct_detail':
             from jarvis.assistant_actions import ActionTools
             try:
@@ -1653,6 +1659,10 @@ class AssistantCoordinator:
         if confirmed_calendar:
             self.validate_selected_calendar_dates(args['answer'],[],confirmed_calendar,state,precise=True)
         measured_operations=proposed_measurements+confirmed_calendar
+        if (state.turn.get('suggestion_call') or {}).get('operation')=='snooze_suggestion':
+            measured_operations.extend({'minutes':row['result']['minutes']} for handle in args['receipt_handles']
+                if handle in state.turn.get('receipt_handles',[]) and (row:=state.get(handle,'receipt')).get('status')=='confirmed'
+                and row.get('effect')=='suggestion_snoozed' and type(row.get('result',{}).get('minutes')) is int)
         proposed_reminders=[row for row in proposed_measurements if row.get('proposal_kind')=='reminder' and row.get('proposed_fields')]
         proposed_calendar=[row for row in proposed_measurements if row.get('proposal_kind')=='calendar' and row.get('proposed_fields')]
         if proposed_calendar:
