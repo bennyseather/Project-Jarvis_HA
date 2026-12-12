@@ -2,14 +2,14 @@
 import unittest
 import json
 from copy import deepcopy
-from datetime import timedelta
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock,Mock
 import asyncio
 from jarvis.assistant_protocol import Session,digest,ToolError
 from jarvis.assistant_tools import AssistantTools
 from jarvis.calendar_context import calendar_scope
-from jarvis.learning.contextual_routines import RoutinePattern
+from jarvis.learning.contextual_routines import ContextualRoutineController, RoutineLearningPolicy, RoutinePattern
 import test_assistant_issues as fixtures
 
 
@@ -111,17 +111,21 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
         confirm.assert_awaited_once_with('native-token',{'kind':'compound_plan','conversation_id':'chat'})
 
     async def test_routine_draft_requires_selected_current_routine_and_confirmation(self):
-        routine=RoutinePattern('r','sig','demo routine','suggested',.9,('2026-11-01',),3,'first','last','demo','weekday','evening',
+        days=('2026-11-02','2026-11-03','2026-11-04')
+        routine=RoutinePattern('r','sig','demo routine','suggested',.9,days,3,
+            days[0]+'T18:00:00+00:00',days[-1]+'T18:00:00+00:00','demo','weekday','evening',
             'binary_sensor.demo','on','light.demo','on')
-        service=SimpleNamespace(store=SimpleNamespace(list=lambda:[routine],get=lambda key:routine if key=='r' else None),
-            _last_routine_id={},propose_automation=Mock(return_value={'status':'requires_confirmation','token':'draft',
-                'summary':'Create disabled draft','action_payload':{'kind':'routine_automation','routine_id':'r'}}),
-            confirm=Mock(return_value={'status':'success','message':'Disabled draft created'}))
+        store=SimpleNamespace(list=lambda:[routine],get=lambda key:routine if key=='r' else None)
+        service=ContextualRoutineController(store,RoutineLearningPolicy(),clock=lambda:datetime.fromisoformat(routine.last_seen))
+        service.propose_automation=Mock(return_value={'status':'requires_confirmation','token':'draft',
+            'summary':'Create disabled draft','action_payload':{'kind':'routine_automation','routine_id':'r'}})
+        service.confirm=Mock(return_value={'status':'success','message':'Disabled draft created'})
         self.f.c.contextual_routines=service
         found=await self.call('home_goal_or_routine',{'operation':'inspect'})
         preview=await self.call('home_goal_or_routine',{'operation':'disabled_blueprint_preview',
             'routine_handle':found['data']['routines'][0]['routine_handle']})
         self.assertEqual(preview['status'],'needs_confirmation');service.confirm.assert_not_called()
+        self.assertIs(service.propose_automation.call_args.kwargs['selected'],routine)
         self.turn('yes')
         out=await self.call('action_confirm',{'pending_handle':preview['data']['pending_handle'],'user_confirmation_quote':'yes'})
         self.assertEqual(out['receipt']['effect'],'disabled_routine_draft')

@@ -1,3 +1,7 @@
+## 0.45.178
+
+- Explain the selected routine and preview a disabled automation for review using the same checked evidence.
+
 ## 0.45.177
 
 - Present the three best-supported routines and offer further observations without repeating earlier suggestions.

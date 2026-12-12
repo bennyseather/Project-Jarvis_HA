@@ -323,9 +323,14 @@ class AssistantTools:
         return (choices=={number:'manage_retained_detail'} or
                 (choices=={number:'replace_selected_detail'} and not state.pending)) and not required(state,number)
 
+    @staticmethod
+    def focused_routine_or_goal(state):
+        return state is not None and any(state.turn.get(key) for key in (
+            'saved_goal_execution_selected','routine_forget_selected','routine_preview_selected'))
+
     def capability_names(self,state=None):
         if standalone_reply(state):return []
-        if state is not None and (state.turn.get('saved_goal_execution_selected') or state.turn.get('routine_forget_selected')):return ['home_goal_or_routine']
+        if self.focused_routine_or_goal(state):return ['home_goal_or_routine']
         if state is not None and state.turn.get('scoped_learning_selected'):return ['assistant_settings']
         if state is not None and state.turn.get('development_case_selected'):return ['issue_or_development']
         if state is not None and state.turn.get('development_status_selected'):return ['assistant_read']
@@ -404,7 +409,7 @@ class AssistantTools:
             return [self.exposed(name,state) for name in ('finish','capabilities_list','remember_household_detail')]
         if standalone_reply(state):
             return [self.exposed('finish',state)]
-        if state is not None and (state.turn.get('saved_goal_execution_selected') or state.turn.get('routine_forget_selected')):
+        if self.focused_routine_or_goal(state):
             return [self.exposed(name,state) for name in ('finish','home_goal_or_routine')]
         if state is not None and state.turn.get('scoped_learning_selected'):
             return [self.exposed(name,state) for name in ('finish','assistant_settings')]
@@ -841,7 +846,7 @@ class AssistantTools:
                 'Read the selected current case. Use its state and recorded test evidence. '
                 'An opened or inspected case alone does not establish that tests ran.')
         if name=='home_goal_or_routine' and state is not None and state.turn.get('primary_focus_enabled'):
-            if state.turn.get('saved_goal_execution_selected') or state.turn.get('routine_forget_selected'):
+            if self.focused_routine_or_goal(state):
                 from jarvis.assistant_governed_operations import saved_goal_argument_choices
                 saved_goal_argument_choices(parameters,state)
                 definition['function']['description']=('Inspect available saved goals first. Choose action_proposal with '
@@ -849,6 +854,8 @@ class AssistantTools:
                 if state.turn.get('routine_forget_selected'):
                     definition['function']['description']=('Inspect learned routines first. Choose forget_preview with the '
                         'exact returned routine_handle for a unique match. Ask for clarification if ambiguous.')
+                elif state.turn.get('routine_preview_selected'):
+                    definition['function']['description']='Inspect the selected routine and preview a disabled automation draft for explicit review.'
             elif 'saved_home_goal_or_routine_work' not in (state.turn.get('primary_governed_choices') or {}).values():
                 parameters['properties']={'operation':{'type':'string','enum':['inspect']}}
                 definition['function']['description']=('Read saved goals and learned routines, including whether the '

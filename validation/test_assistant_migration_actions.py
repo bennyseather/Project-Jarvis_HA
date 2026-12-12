@@ -44,6 +44,68 @@ class OperationTests(unittest.IsolatedAsyncioTestCase):
     def home_args(self):
         return {'domain':'light','service':'turn_off','entity_handles':[self.state.handle('entity','light.demo')],'service_data':{}}
 
+    def test_only_the_delivered_routine_page_binds_ordinals(self):
+        from jarvis.assistant_protocol import digest
+        from jarvis.assistant_single_day import bind_routine_followup
+        page = 'Kitchen first. Hall second.'
+        turn = dict(routine_summary=True, routine_refs=('kitchen','hall'), routine_page=('kitchen','hall'))
+        marker = dict(handle='inspection', fingerprint=digest(page), offered_more=True)
+        for answer, delivery in [(page, {}), ('Hall first. Kitchen second.', marker),
+                                 ('Hall only.', marker), (page, dict(marker, handle='other'))]:
+            last = dict(answer=answer, evidence_handles=['inspection'])
+            bind_routine_followup(dict(turn, routine_delivery=delivery), last)
+            self.assertNotIn('routine_refs', last)
+            self.assertNotIn('routine_page', last)
+        last = dict(answer=page, evidence_handles=['inspection'])
+        bind_routine_followup(dict(turn, routine_delivery=marker), last)
+        self.assertEqual(last['routine_refs'], turn['routine_refs'])
+        self.assertEqual(last['routine_page'], turn['routine_page'])
+
+    async def test_routine_followup_rechecks_the_selected_record_before_preview(self):
+        from dataclasses import replace
+        from jarvis.learning.contextual_routines import (
+            ContextualRoutineController,RoutineLearningPolicy,SQLiteRoutineLearningStore)
+        policy=RoutineLearningPolicy()
+        store=SQLiteRoutineLearningStore(':memory:',policy)
+        self.addCleanup(store.close)
+        now=datetime(2026,12,10,19,tzinfo=timezone.utc)
+        routines=ContextualRoutineController(store,policy,clock=lambda:now)
+        self.f.c.contextual_routines=routines
+        for name,count in [('study',7),('lounge',6),('office',5)]:
+            for day in range(1,count+1):
+                routines._observe_pair('switch.tv','on','light.'+name,'on',name,'weekday','evening',now.replace(day=day))
+        async def inspect_selected(ref=None):
+            self.turn('Why this routine?')
+            self.state.turn.update(routine_summary=True,routine_target=ref)
+            result=await self.call('home_goal_or_routine',{'operation':'inspect'})
+            return result['data']['routines']
+        rows=await inspect_selected()
+        selected=rows[1]['routine_handle']
+        target=store.get(self.state.get(selected,'routine')['id'])
+        self.assertEqual(target.area,'lounge')
+        # Reordering the overview cannot change what a previous ordinal denotes.
+        store.delete(self.state.get(rows[0]['routine_handle'],'routine')['id'])
+        self.assertEqual(await inspect_selected(selected),[rows[1]])
+        self.state.turn['routine_preview_selected']=True
+        proposal={'operation':'disabled_blueprint_preview','routine_handle':selected}
+        with self.assertRaises(ToolError):
+            await self.call('home_goal_or_routine',proposal,write=False)
+        with self.assertRaises(ToolError):
+            await self.call('home_goal_or_routine',dict(proposal,routine_handle=rows[2]['routine_handle']))
+        self.turn('Make that an automation.')
+        self.state.turn.update(routine_preview_selected=True,routine_target=selected)
+        store.save(replace(target,occurrences=target.occurrences+1))
+        with self.assertRaises(ToolError) as error:
+            await self.call('home_goal_or_routine',proposal)
+        self.assertEqual(error.exception.code,'routine_changed')
+        with self.assertRaises(ToolError):
+            await inspect_selected(selected)
+        store.delete(target.routine_id)
+        with self.assertRaises(ToolError):
+            await inspect_selected(selected)
+        self.assertEqual(routines.propose_automation('chat',selected=target)['status'],'conflict')
+        self.assertFalse(self.state.pending or routines._pending or self.gate.calls)
+
     def calendar_preview_fixture(self):
         from jarvis.household_planner import HouseholdPlanner,CALENDAR
         from test_household_planner import Client

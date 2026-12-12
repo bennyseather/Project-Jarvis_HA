@@ -623,8 +623,10 @@ class AssistantCoordinator:
                 proposal['reviewed_kind']='planning_report'
         if args.get('goal_handle'):
             proposal['goal_name']=state.get(args['goal_handle'],'goal')['name']
-        if name=='home_goal_or_routine' and args.get('operation')=='forget_preview':
+        if name=='home_goal_or_routine' and args.get('operation') in ('forget_preview','disabled_blueprint_preview'):
             proposal['routine_sequence']=state.get(args.get('routine_handle',''),'routine').get('description')
+            if args.get('operation')=='disabled_blueprint_preview':
+                proposal['matches_explained_routine']=args.get('routine_handle')==(state.last_answer or {}).get('explained_routine')
         if args.get('event_handle'):
             event=state.get(args['event_handle'],'event')['event']
             proposal['event_target']={k:event[k] for k in ('title','start','end','members','source_id')}

@@ -310,9 +310,11 @@ class ContextualRoutineController:
         self.store.audit("deleted", item.routine_id, {}, self._clock())
         return True
 
-    def propose_automation(self, conversation_id):
-        item = self._last(conversation_id)
-        if item is None:
+    def propose_automation(self, conversation_id, *, selected=None):
+        item = self._last(conversation_id) if selected is None else self.store.get(selected.routine_id)
+        if selected is not None and item != selected:
+            return {"status": "conflict", "message": "The selected routine changed. Please review it again."}
+        if selected is None and item is None:
             suggested = self.store.list("suggested")
             item = suggested[0] if suggested else None
         if item is None or item.status not in {"suggested", "approved"}:
@@ -357,17 +359,21 @@ class ContextualRoutineController:
         cutoff = now - timedelta(days=self.policy.stale_after_days)
         return item.status in {"suggested", "approved"} and datetime.fromisoformat(item.last_seen) < cutoff
 
-    def routine_summary(self, seen=()):
+    def eligible(self, item, now=None):
+        return (self.policy.enabled and item.status in {'suggested','approved'}
+                and not self._declining(item, now or self._clock())
+                and len(set(item.evidence_days)) >= self.policy.evidence_threshold)
+
+    def routine_summary(self, seen=(), *, target=None, reference=None):
         """Rank visible suggestions by distinct days, then recency. Recheck eligibility on every page."""
         from hashlib import sha256
         now = self._clock()
         eligible = []
         for item in self.store.list():
-            days = len(set(item.evidence_days))
-            if item.status not in {'suggested','approved'} or self._declining(item, now):
+            if target is not None and item.routine_id != target:
                 continue
-            if days >= self.policy.evidence_threshold:
-                eligible.append((days,datetime.fromisoformat(item.last_seen),item))
+            if self.eligible(item,now):
+                eligible.append((len(set(item.evidence_days)),datetime.fromisoformat(item.last_seen),item))
         eligible.sort(key=lambda row:(-row[0],-row[1].timestamp(),row[2].routine_id))
         remaining = {}
         for days,_,item in eligible:
@@ -382,6 +388,8 @@ class ContextualRoutineController:
                 'period':item.day_type+' '+item.time_period,'area':item.area,
                 'first':self._name(item.trigger_entity)+' ('+item.trigger_state+')',
                 'second':self._name(item.action_entity)+' ('+item.action_state+')'})
+            if reference:
+                patterns[-1]['routine_handle']=reference(item)
         return {'routines':patterns,'total':len(remaining),'minimum_days':self.policy.evidence_threshold,
                 'more':len(remaining)>len(page),'page_keys':page,
                 'learned_routines_execute_automatically':False}

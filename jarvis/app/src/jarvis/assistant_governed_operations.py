@@ -175,6 +175,8 @@ def inspected_goal_handles(state,number,kind='goal'):
 def saved_goal_argument_choices(parameters,state):
     """A model-selected saved goal can inspect, then use a current reference."""
     kind,operation=('routine','forget_preview') if state.turn.get('routine_forget_selected') else ('goal','action_proposal')
+    if state.turn.get('routine_preview_selected'):
+        kind,operation='routine','disabled_blueprint_preview'
     key=kind+'_handle'
     handles=inspected_goal_handles(state,state.turn['primary_outcomes'][0]['outcome_id'],kind)
     parameters['properties']={'operation':{'type':'string','enum':['inspect']}}
@@ -337,7 +339,7 @@ def require_matching_family(tool,arguments,outcome_ids,state,work):
             (', '.join(declared) or 'no governed operation')+
             '. Bind one compatible outcome, use its exact typed tool, and obtain any target it requires.')
     number=outcome_ids[0]
-    if (tool=='home_goal_or_routine' and arguments.get('operation')=='forget_preview'
+    if (tool=='home_goal_or_routine' and arguments.get('operation') in ('forget_preview','disabled_blueprint_preview')
             and arguments.get('routine_handle') not in inspected_goal_handles(state,number,'routine')):
         raise ToolError('routine_read_required','Inspect routines and choose a current reference.')
     if (tool=='home_goal_or_routine' and arguments.get('operation')=='action_proposal'
@@ -523,6 +525,10 @@ def admission_focus(operation,proposal):
     if operation=='action_confirm' and proposal.get('reviewed_kind')=='planning_report':
         return ('A dated preparation report has been displayed. Accept an explicit current approval to save '
                 'that exact report. Reject revisions, questions, quotations, different targets and conditional approvals.')
+    if operation=='home_goal_or_routine' and proposal.get('operation')=='disabled_blueprint_preview':
+        return ('This asks to preview a disabled automation draft for the selected routine. Require an explicit '
+                'request to automate that pattern. A reference like that may refer to the single explained routine. '
+                'Deny questions, different targets, conditional requests or immediate activation.')
     if operation=='home_goal_or_routine' and proposal.get('operation')=='forget_preview':
         return ('Require an explicit request to forget the exact learned sequence identified by routine_sequence. '
                 'Reject ambiguity, questions, conditional requests, disabling devices or changing automations.')

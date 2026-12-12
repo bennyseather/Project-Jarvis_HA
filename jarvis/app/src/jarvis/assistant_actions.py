@@ -658,7 +658,8 @@ class ActionTools:
             service=self.container.contextual_routines
             current=service.store.get(payload['routine_id'])
             from jarvis.assistant_sources import plain
-            if not current or digest(plain(current))!=payload['revision']:
+            if (not current or digest(plain(current))!=payload['revision']
+                    or not service.eligible(current) or not service.unique_description(current)):
                 raise ToolError('routine_changed','This routine changed; inspect it again')
             done=service.confirm(payload['token'],payload['action_payload'])
             out=self.receipt(state,'disabled_routine_draft',done,status='confirmed' if done.get('status')=='success' else 'uncertain')
@@ -946,8 +947,19 @@ class ActionTools:
             if state.turn.get('routine_summary'):
                 if not routines or not routines.policy.enabled:
                     raise ToolError('routine_learning_unavailable','Routine learning is unavailable.',status='unavailable')
+                from jarvis.assistant_sources import plain
                 seen=state.turn.get('routine_seen',())
-                summary=routines.routine_summary(seen)
+                selected=state.turn.get('routine_target')
+                ref=state.get(selected,'routine') if selected else None
+                def reference(item):
+                    return state.handle('routine',{'id':item.routine_id,'revision':digest(plain(item)),
+                        'description':item.description})
+                summary=routines.routine_summary(seen,target=ref['id'] if ref else None,reference=reference)
+                refs=tuple(row['routine_handle'] for row in summary['routines'])
+                if selected and refs!=(selected,):
+                    raise ToolError('routine_target_unclear','This pattern changed or expired. Ask for a new overview.',
+                                    missing=['routine_target'],needs_user=True)
+                state.turn['routine_refs']=refs
                 state.turn['routine_page']=tuple(seen)+tuple(summary.pop('page_keys'))
                 return result(summary)
             rows=[]
@@ -980,10 +992,11 @@ class ActionTools:
             ref=state.get(a.get('routine_handle',''),'routine')
             from jarvis.assistant_sources import plain
             current=routines.store.get(ref['id']) if routines else None
-            if not current or digest(plain(current))!=ref['revision']:
+            if (not current or digest(plain(current))!=ref['revision'] or not routines.eligible(current)
+                    or not routines.unique_description(current)
+                    or state.turn.get('routine_preview_selected') and a['routine_handle']!=state.turn.get('routine_target')):
                 raise ToolError('routine_changed','Inspect and select one eligible observed routine first')
-            routines._last_routine_id[state.turn['key']]=ref['id']
-            preview=routines.propose_automation(state.turn['key'])
+            preview=routines.propose_automation(state.turn['key'],selected=current)
             if preview.get('status')!='requires_confirmation':return result(preview,status='conflict')
             return self.pending(state,'routine_draft',{'token':preview['token'],'action_payload':preview['action_payload'],
                     'routine_id':ref['id'],'revision':ref['revision'],'preview':preview},preview['summary'])
