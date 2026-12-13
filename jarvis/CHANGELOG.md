@@ -1,3 +1,7 @@
+## 0.45.182
+
+- Report light and unavailable device totals when household checks have more results than fit in a spoken list.
+
 ## 0.45.181
 
 - Retire resolved battery suggestions, check current household conditions and the past hour of recorded changes, and offer routine-based lighting advice.

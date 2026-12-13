@@ -382,10 +382,18 @@ def home_writer_request(state):
     else:
         if facts.pop('partial') or not facts.get('checked_devices'):
             rule+=' Say the check is incomplete.'
-        if facts['unknown_count']:
-            rule+=' Name unavailable devices as unverified.'
         if facts['scope']=='bedtime_check':
-            rule+=' This is a bedtime check. Only describe what is still open or on, no commands.'
+            rule+=' This is a bedtime check. Report open or active issues and any gaps. No commands.'
+        if facts['exception_count']>len(facts['exceptions']):
+            rule+=' Give the total issue count and identify the named exceptions as examples.'
+        if facts['lights_on_count']>len(facts['lights_on']):
+            del facts['lights_on']
+            rule+=' State the total number of lights on using digits.'
+        if facts['unknown_count']>len(facts['unknown_devices']):
+            del facts['unknown_devices']
+            rule+=' State the number of unverified devices using digits. These states are unknown.'
+        elif facts['unknown_count']:
+            rule+=' Name unavailable devices as unverified.'
     if facts.get('optional_suggestion'):
         rule+=(' State both current device states as facts. Then suggest the usual next step of turning on the '
                'named lamp at the preferred percentage. Give advice only, no questions or promises.')
