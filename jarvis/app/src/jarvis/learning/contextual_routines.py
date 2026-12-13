@@ -186,6 +186,8 @@ class ContextualRoutineController:
         self._friendly_names = {}
         self._pending = {}
         self._last_routine_id = {}
+        # Only genuine transitions observed since startup can trigger advice.
+        self._recent_transitions = {}
 
     def set_home_references(self, area_members, friendly_names=None):
         for area, entities in (area_members or {}).items():
@@ -202,11 +204,18 @@ class ContextualRoutineController:
             return
         if any(term in lowered for term in self._BLOCKED_TERMS) or "guest" in lowered or "visitor" in lowered:
             return
-        local = occurred_at.astimezone()
-        day_type = "weekend" if local.weekday() >= 5 else "weekday"
-        period = "morning" if local.hour < 12 else "afternoon" if local.hour < 18 else "evening" if local.hour < 22 else "night"
+        day_type, period = self.period_at(occurred_at)
         area = self._entity_areas.get(entity_id, "home")
         window = timedelta(minutes=self.policy.sequence_window_minutes)
+        if domain in {"light","switch","media_player"}:
+            self._recent_transitions = {key:value for key,value in self._recent_transitions.items()
+                                        if value[0] >= occurred_at-window}
+            if old_state and old_state not in {"unknown","unavailable"} and state not in {"unknown","unavailable"}:
+                self._recent_transitions[entity_id] = (occurred_at,state)
+                if len(self._recent_transitions)>self.policy.maximum_events:
+                    del self._recent_transitions[min(self._recent_transitions, key=lambda k:self._recent_transitions[k][0])]
+            else:
+                self._recent_transitions.pop(entity_id,None)
         prior = self.store.recent_events(occurred_at - window)
         self.store.append_event(occurred_at, entity_id, state, area, day_type, period)
         for prior_at, prior_entity, prior_state, prior_area, prior_day, prior_period in prior[-12:]:
@@ -361,6 +370,19 @@ class ContextualRoutineController:
     def _declining(self, item, now):
         cutoff = now - timedelta(days=self.policy.stale_after_days)
         return item.status in {"suggested", "approved"} and datetime.fromisoformat(item.last_seen) < cutoff
+
+    @staticmethod
+    def period_at(when):
+        local = when.astimezone()
+        day_type = "weekend" if local.weekday() >= 5 else "weekday"
+        period = "morning" if local.hour < 12 else "afternoon" if local.hour < 18 else "evening" if local.hour < 22 else "night"
+        return day_type, period
+
+    def recent_transition(self, entity_id, now):
+        transition = self._recent_transitions.get(entity_id)
+        window = timedelta(minutes=self.policy.sequence_window_minutes)
+        if transition and now-window <= transition[0] <= now:
+            return transition
 
     def eligible(self, item, now=None):
         return (self.policy.enabled and item.status in {'suggested','approved'}

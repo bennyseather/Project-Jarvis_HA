@@ -22,6 +22,8 @@ class ProactiveAssistanceManager:
         self._gateway = action_gateway
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._current_by_conversation: dict[str, str] = {}
+        self._verified_low = set()
+        self._last_scan = None
 
     def set_action_gateway(self, gateway) -> None:
         self._gateway = gateway
@@ -31,6 +33,7 @@ class ProactiveAssistanceManager:
         self._expire(now)
         if not self.policy.enabled:
             return ()
+        states = tuple(states)
         candidates = self._detector.detect(
             states=states,
             timeline_events=timeline_events,
@@ -44,6 +47,18 @@ class ProactiveAssistanceManager:
                 ProactiveSuggestionStatus.SNOOZED,
             }
         }
+        from jarvis.proactive.detector import ProactiveOpportunityDetector
+        readings = ProactiveOpportunityDetector.battery_readings(states)
+        self._verified_low = {c.subject for c in candidates if c.subject.startswith("low-battery:")}
+        self._last_scan = now
+        # Keep snooze and delivery history through an unknown reading, but
+        # retire the old episode as soon as a healthy value is observed.
+        for entity, (level, _) in readings.items():
+            subject = f"low-battery:{entity}"
+            if level > self.policy.low_battery_threshold and subject not in self._verified_low:
+                old = pending_subjects.get(subject)
+                if old is not None:
+                    self._store.delete(old.suggestion_id)
         for candidate in candidates:
             if not self.policy.permits_candidate(
                 candidate, suppressed=self._store.is_suppressed(candidate.subject)
@@ -71,12 +86,18 @@ class ProactiveAssistanceManager:
         return tuple(sorted(
             (
                 record for record in self._store.list_records()
-                if record.status is ProactiveSuggestionStatus.PENDING
+                if record.expires_at > now
+                and (not record.subject.startswith("low-battery:") or (
+                    record.subject in self._verified_low
+                    and self._last_scan is not None
+                    and now - self._last_scan <= timedelta(seconds=2*self.policy.scan_interval_seconds)
+                    and (record.snoozed_until is None or self._last_scan >= record.snoozed_until)))
+                and (record.status is ProactiveSuggestionStatus.PENDING
                 or (
                     record.status is ProactiveSuggestionStatus.SNOOZED
                     and record.snoozed_until is not None
                     and record.snoozed_until <= now
-                )
+                ))
             ),
             key=lambda item: (-item.confidence, item.created_at, item.suggestion_id),
         ))[:self.policy.maximum_pending]

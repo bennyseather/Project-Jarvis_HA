@@ -107,6 +107,19 @@ class SQLiteStewardshipStore:
     def clear_alerts(self):
         with self._connection: self._connection.execute("DELETE FROM stewardship_alerts")
 
+    def release_alerts(self, fingerprints):
+        with self._connection:
+            self._connection.executemany("DELETE FROM stewardship_alerts WHERE fingerprint=?",
+                                         ((key,) for key in fingerprints))
+
+    def rearm_resolved(self, mode_id, resolved_entities):
+        """A new episode may alert again only after an observed recovery."""
+        if not resolved_entities:
+            return
+        keys = [key for key, in self._connection.execute("SELECT fingerprint FROM stewardship_alerts")
+                if key.startswith(mode_id + ":") and key.split(":", 2)[1] in resolved_entities]
+        self.release_alerts(keys)
+
     def close(self): self._connection.close()
 
 
@@ -161,6 +174,50 @@ class StewardshipController:
         self.store.audit("activated", {"mode": mode.name, "mode_id": mode.mode_id}, self._clock())
         result = await self.reconcile()
         return {"status": result["status"], "message": f"{mode.name.title()} stewardship mode is active. {result['message']}"}
+
+    def current_mode(self, now):
+        if not self.policy.enabled:
+            return None
+        mode = self.store.active()
+        if mode and (not mode.expires_at or datetime.fromisoformat(mode.expires_at) > now):
+            return mode
+        return None
+
+    def lighting_opportunity(self, snapshot, routines, preferences):
+        """Match a just-observed trigger with a learned sequence. Never execute it."""
+        if not self.policy.enabled or not routines or not preferences or not routines.policy.enabled:
+            return None
+        now = snapshot.captured_at
+        mode = self.current_mode(now)
+        if mode and (mode.name != "home" or mode.lights_off or mode.presence_simulation):
+            return None
+        day, period = routines.period_at(now)
+        entities = snapshot.entity_map()
+        for pattern in sorted(routines.store.list(), key=lambda p:-len(set(p.evidence_days))):
+            source = entities.get(pattern.trigger_entity)
+            light = entities.get(pattern.action_entity)
+            observed = routines.recent_transition(pattern.trigger_entity, now)
+            if (not source or not light or not observed or source.domain not in {"switch","media_player","light"}
+                    or source.state not in {"on","playing"} or source.state != observed[1]
+                    or source.state != pattern.trigger_state or light.domain != "light" or light.state != "off"
+                    or pattern.action_state != "on" or routines.recent_transition(light.entity_id, now)
+                    or not light.area_name or light.area_name.casefold() != pattern.area.casefold()
+                    or (day, period) != (pattern.day_type, pattern.time_period)
+                    or (day, period) != routines.period_at(observed[0])
+                    or not routines.eligible(pattern, now)
+                    or (mode and {light.entity_id,source.entity_id}.intersection(mode.excluded_entities))
+                    or self._manual.get(light.entity_id,now)>now):
+                continue
+            area = light.area_name.casefold()
+            if source.friendly_name[:80].casefold() == light.friendly_name[:80].casefold():
+                continue
+            preference = preferences.household_lighting(area, area + " " + period)
+            if preference and 0 < preference["percent"] <= 100:
+                return {"observed_now":{source.friendly_name[:80]:source.state,light.friendly_name[:80]:"off"},
+                        "usually_switched_on_next":light.friendly_name[:80],
+                        "observed_days":len(set(pattern.evidence_days)), "area":area,
+                        "preferred_brightness_percent":preference["percent"]}
+        return None
 
     def status(self):
         mode = self.store.active()
@@ -232,6 +289,15 @@ class StewardshipController:
             for entity_id in result.get("succeeded", ()):
                 self._expected[entity_id] = expected
         exceptions = self._exceptions(mode, snapshot)
+        if mode.monitor_exceptions:
+            outstanding = {key for key, _ in exceptions}
+            self.store.rearm_resolved(mode.mode_id, {
+                e.entity_id for e in snapshot.entities
+                if e.entity_id not in outstanding and e.entity_id not in mode.excluded_entities
+                and ((e.domain == "binary_sensor" and e.state == "off")
+                     or (e.domain == "lock" and e.state == "locked")
+                     or (e.domain in {"light","climate"} and e.state not in {"unavailable","unknown","None",""}))
+            })
         notified = await self._notify_exceptions(mode, exceptions)
         self.store.audit("reconciled", {"mode": mode.name, "succeeded": succeeded, "failed": failed, "skipped": skipped, "exceptions": len(exceptions), "notified": notified}, self._clock())
         status = "success" if not failed else "unavailable"
@@ -353,15 +419,17 @@ class StewardshipController:
         return tuple(exceptions)
 
     async def _notify_exceptions(self, mode, exceptions):
+        call_service = getattr(self._client, "call_service", None)
+        if not callable(call_service): return 0
         fresh = tuple(item for item in exceptions if self.store.claim_alert(f"{mode.mode_id}:{item[0]}:{item[1]}", self._clock()))
         if not fresh: return 0
         self.store.audit("exceptions_detected", {"mode": mode.name, "exceptions": [message for _entity, message in fresh]}, self._clock())
-        call_service = getattr(self._client, "call_service", None)
-        if callable(call_service):
-            try:
-                await call_service("persistent_notification", "create", {"title": "Jarvis stewardship alert", "message": "\n".join(message for _entity, message in fresh), "notification_id": f"jarvis_stewardship_{mode.mode_id}"})
-            except Exception:
-                self.store.audit("exception_notification_failed", {"mode": mode.name}, self._clock())
+        try:
+            await call_service("persistent_notification", "create", {"title": "Jarvis stewardship alert", "message": "\n".join(message for _entity, message in exceptions), "notification_id": f"jarvis_stewardship_{mode.mode_id}"})
+        except Exception:
+            self.store.release_alerts(f"{mode.mode_id}:{entity}:{message}" for entity,message in fresh)
+            self.store.audit("exception_notification_failed", {"mode": mode.name}, self._clock())
+            return 0
         return len(fresh)
 
     @staticmethod

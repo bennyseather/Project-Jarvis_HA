@@ -1040,6 +1040,25 @@ class SourceTools:
                 'scope':'Permitted entity catalogue matching these filters; not a device-state or availability read.'})
 
     async def home_read(self, a, state):
+        if state.turn.get('home_check'):
+            self.require_household()
+            scope=state.turn['home_check']
+            service=getattr(self.container,'situational_intelligence',None)
+            if (a!={'entity_handles':[]} or scope not in {'home_overview','recent_changes','bedtime_check','routine_advice'}
+                    or not service or not service.policy.enabled):
+                raise ToolError('home_check_unavailable','No permitted whole-home check is available.',status='unavailable')
+            rows=await asyncio.wait_for(self.container.home_assistant.get_states(),10)
+            now=self.owner.now().astimezone(ZONE)
+            stewardship=getattr(self.container,'stewardship',None)
+            mode=stewardship.current_mode(now) if stewardship else None
+            data,snapshot=service.household_check(rows,self.allowed,now,scope,mode)
+            if scope in {'home_overview','routine_advice'} and stewardship:
+                advice=stewardship.lighting_opportunity(snapshot,
+                    getattr(self.container,'contextual_routines',None),
+                    getattr(self.container,'adaptive_preferences',None))
+                if advice:
+                    data['optional_suggestion']=advice
+            return result(data,sources=[self.source('home_assistant',digest(data))])
         entities = [state.get(h,'entity') for h in a['entity_handles']]
         if not entities or not set(entities)<=self.allowed:
             raise ToolError('home_forbidden','Choose permitted discovered entities',status='forbidden')

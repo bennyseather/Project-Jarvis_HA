@@ -1,3 +1,7 @@
+## 0.45.181
+
+- Retire resolved battery suggestions, check current household conditions and the past hour of recorded changes, and offer routine-based lighting advice.
+
 ## 0.45.180
 
 - Explain pending device suggestions, snooze or suppress the reviewed suggestion and acknowledge cancelled routine proposals.

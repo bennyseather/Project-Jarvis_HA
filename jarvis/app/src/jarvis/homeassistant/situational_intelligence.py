@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from jarvis.models.event_timeline import TimelineQuery
 from jarvis.models.home_assistant_gateway import HomeAssistantActionProposal
@@ -122,6 +122,67 @@ class WholeHomeSituationalIntelligence:
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._scopes: dict[str, _ConversationScope] = {}
         self._failed_actions: dict[str, tuple[str, ...]] = {}
+
+    def household_check(self, states, allowed, now, scope, mode=None):
+        """Bounded facts for a Qwen-selected, read-only household check."""
+        if not self.policy.enabled:
+            raise PermissionError("Home checks disabled")
+        relevant = {"light", "switch", "binary_sensor", "lock", "cover", "climate", "media_player", "fan"}
+        rows = [row for row in states if isinstance(row, dict) and row.get("entity_id") in allowed
+                and row["entity_id"].partition(".")[0] in relevant]
+        snapshot = self._assembler.assemble(rows, captured_at=now)
+        entities = snapshot.entity_map()
+        partial = len(entities) < len(rows) or any(
+            key.partition(".")[0] in relevant and key not in entities for key in allowed)
+        limit = min(5, self.policy.maximum_details)
+        facts = {"scope": scope, "partial": partial, "checked_devices": len(entities)}
+        if mode:
+            facts["active_mode"] = mode.name
+        if scope == "recent_changes":
+            # A mode change isn't evidence that anyone physically departed.
+            end = now.astimezone(timezone.utc)
+            start = end - timedelta(hours=1)
+            changes = []
+            if self._timeline is not None:
+                events = self._timeline.retrieve(TimelineQuery(
+                    maximum_results=self.policy.maximum_timeline_results))
+                dated = ((e.occurred_at.astimezone(timezone.utc), e) for e in events
+                         if e.occurred_at.utcoffset() is not None)
+                for when, event in sorted(dated, key=lambda pair: pair[0], reverse=True):
+                    item = entities.get(event.entity_id)
+                    if (not item or event.event_type != "state_changed" or not start <= when <= end
+                            or event.state not in {"on","off","open","closed","locked","unlocked","unavailable"}):
+                        continue
+                    observed = event.state
+                    if item.domain == "binary_sensor" and item.device_class in {"door","window","garage_door","opening"}:
+                        observed = {"on":"open","off":"closed"}.get(observed, observed)
+                    changes.append([item.friendly_name[:80], observed])
+            facts.update(recent_events=changes[:limit], departure_time_known=False,
+                         coverage="limited recorded events from the past hour only")
+            return facts, snapshot
+
+        issues, lights, unavailable = [], [], []
+        for item in entities.values():
+            name = item.friendly_name[:80]
+            if item.state in {"unavailable", "unknown", "None", ""}:
+                if item.domain in {"light","cover","lock","binary_sensor","climate"}:
+                    unavailable.append(name)
+                continue
+            if item.domain == "light" and item.state == "on":
+                lights.append(name)
+            elif item.domain == "lock" and item.state == "unlocked":
+                issues.append((1, name, "unlocked"))
+            elif item.domain == "binary_sensor" and item.state == "on":
+                if item.device_class in {"smoke","gas","moisture","water","carbon_monoxide"}:
+                    issues.append((0, name, item.device_class + " sensor active"))
+                elif item.device_class in {"door","window","garage_door","opening"}:
+                    issues.append((1, name, "open"))
+            elif item.domain == "cover" and item.device_class in {"door","garage","window"} and item.state == "open":
+                issues.append((1, name, "open"))
+        facts.update(exceptions=[[name, status] for _, name, status in sorted(issues)[:limit]],
+                     exception_count=len(issues), lights_on=lights[:limit], lights_on_count=len(lights),
+                     unknown_devices=unavailable[:limit], unknown_count=len(unavailable))
+        return facts, snapshot
 
     async def handle(
         self,

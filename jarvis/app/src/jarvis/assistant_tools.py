@@ -331,6 +331,7 @@ class AssistantTools:
 
     def capability_names(self,state=None):
         if standalone_reply(state):return []
+        if state is not None and state.turn.get('home_check'):return ['home_read']
         if self.focused_routine_or_goal(state):return ['home_goal_or_routine']
         if state is not None and state.turn.get('scoped_learning_selected'):return ['assistant_settings']
         if state is not None and state.turn.get('development_case_selected'):return ['issue_or_development']
@@ -406,6 +407,8 @@ class AssistantTools:
                 for name in self.capability_names(state)]
 
     def initial(self,state=None):
+        if state is not None and state.turn.get('home_check'):
+            return [self.exposed(name,state) for name in ('finish','home_read')]
         if state is not None and state.turn.get('lighting_observation'):
             return [self.exposed(name,state) for name in ('finish','capabilities_list','remember_household_detail')]
         if standalone_reply(state):

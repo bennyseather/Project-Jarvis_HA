@@ -30,22 +30,32 @@ class ProactiveOpportunityDetector:
             key=lambda item: (-item.confidence, item.kind.value, item.subject),
         ))
 
-    def _battery_candidates(self, states):
-        found = []
+    @classmethod
+    def battery_readings(cls, states):
+        """Only a valid percentage can confirm either a low or a recovery."""
+        readings = {}
         for state in states:
-            entity_id, raw, attributes = self._state_parts(state)
+            entity_id, raw, attributes = cls._state_parts(state)
             if not entity_id.startswith("sensor."):
                 continue
             device_class = str(attributes.get("device_class", "")).casefold()
             if device_class != "battery" and "battery" not in entity_id.casefold():
                 continue
+            if isinstance(raw, bool) or str(attributes.get("unit_of_measurement") or "%").strip() != "%":
+                continue
             try:
                 level = float(raw)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 continue
+            if 0 <= level <= 100:
+                readings[entity_id] = (level, str(attributes.get("friendly_name") or entity_id))
+        return readings
+
+    def _battery_candidates(self, states):
+        found = []
+        for entity_id, (level, name) in self.battery_readings(states).items():
             if level > self._low_battery:
                 continue
-            name = str(attributes.get("friendly_name") or entity_id)
             found.append(ProactiveCandidate(
                 ProactiveSuggestionKind.ATTENTION,
                 f"low-battery:{entity_id}",

@@ -15,6 +15,55 @@ from jarvis.assistant_runtime import AssistantCoordinator
 from jarvis.calendar_context import calendar_scope
 
 
+def home_fixture(container, cleanup, now, client):
+    from datetime import timedelta
+    from jarvis.homeassistant.home_topology import HomeTopologyAssembler
+    from jarvis.homeassistant.situational_intelligence import WholeHomeSituationalIntelligence, SituationalIntelligencePolicy
+    from jarvis.homeassistant.stewardship import SQLiteStewardshipStore, StewardshipController, StewardshipPolicy
+    from jarvis.learning.contextual_routines import SQLiteRoutineLearningStore, ContextualRoutineController, RoutineLearningPolicy
+    from jarvis.learning.adaptive_preferences import AdaptiveLearningPolicy, AdaptivePreferenceController, SQLiteAdaptivePreferenceStore
+    from jarvis.models.event_timeline import TimelineEvent
+    states=[dict(entity_id=key,state=value,attributes=dict(friendly_name=name,device_class=kind))
+            for key,value,name,kind in [
+                ('binary_sensor.study','on','Study window','window'),
+                ('light.hall','on','Hall light',None),
+                ('switch.reader','on','Reading switch',None),
+                ('light.bookcase','off','Bookcase lamp',None),
+                ('binary_sensor.excluded','on','Private door','door')]]
+    allowed=tuple(row['entity_id'] for row in states[:-1])
+    container.proactive_allowed_entities=allowed
+    client.get_states=AsyncMock(return_value=states)
+    client.call_service=AsyncMock(side_effect=AssertionError('Device call blocked'))
+    client.call_service_response=client.call_service
+    container.home_assistant=client
+    topology=HomeTopologyAssembler([{'area_id':'study','name':'Study'}],[],
+        [{'entity_id':key,'area_id':'study'} for key in ('switch.reader','light.bookcase')],[],allowed,())
+    events=[TimelineEvent(1,'state_changed','binary_sensor.study',now()-timedelta(minutes=3),'on'),
+            TimelineEvent(2,'state_changed','switch.reader',now()-timedelta(minutes=1),'on'),
+            TimelineEvent(3,'state_changed','binary_sensor.excluded',now(),'on')]
+    timeline=container.timeline_store=SimpleNamespace(retrieve=lambda query:events[:query.maximum_results])
+    container.situational_intelligence=WholeHomeSituationalIntelligence(client,topology,timeline,None,
+        SituationalIntelligencePolicy(),clock=now)
+    store=SQLiteStewardshipStore(':memory:')
+    cleanup(store.close)
+    container.stewardship=StewardshipController(client,topology,None,store,StewardshipPolicy(),clock=now)
+    policy=RoutineLearningPolicy()
+    learned=SQLiteRoutineLearningStore(':memory:',policy)
+    cleanup(learned.close)
+    routines=container.contextual_routines=ContextualRoutineController(learned,policy,clock=now)
+    routines.set_home_references({'Study':['switch.reader','light.bookcase']})
+    prefs=SQLiteAdaptivePreferenceStore(':memory:')
+    cleanup(prefs.close)
+    adaptive=container.adaptive_preferences=AdaptivePreferenceController(prefs,AdaptiveLearningPolicy(),clock=now)
+    adaptive.set_area_references(['Study'])
+    for week in (3,2,1):
+        for minute,device in enumerate(('switch.reader','light.bookcase')):
+            routines.observe_event('state_changed',device,now()-timedelta(weeks=week,minutes=2-minute),'on','off')
+        adaptive.household_lighting('study','We prefer the study lights at 25 percent in the evening.',25,str(week))
+    routines.observe_event('state_changed','switch.reader',now()-timedelta(minutes=1),'on','off')
+    return states,events
+
+
 class Gateway:
     def __init__(self):self.calls=[];self.fail=False;self.sent=False
     def request(self,p):return {'status':'immediate_action'}
@@ -40,6 +89,130 @@ class OperationTests(unittest.IsolatedAsyncioTestCase):
     async def call(self,name,args,read=True,write=True):
         with calendar_scope({'actor':'account','read':read,'write':write}):
             return await self.tools.execute(name,args,self.state)
+
+    def test_battery_recheck(self):
+        from datetime import timedelta
+        from jarvis.proactive.manager import ProactiveAssistanceManager
+        from jarvis.proactive.detector import ProactiveOpportunityDetector
+        from jarvis.proactive.policy import ProactiveAssistancePolicy
+        from jarvis.proactive.store import SQLiteProactiveStore
+        store=SQLiteProactiveStore(':memory:')
+        self.addCleanup(store.close)
+        now=datetime.now(timezone.utc)
+        m=ProactiveAssistanceManager(store,ProactiveAssistancePolicy(),ProactiveOpportunityDetector(),clock=lambda:now)
+        def scan(level):
+            return m.refresh(states=[{'entity_id':'sensor.test_battery','state':level}])
+        record,=scan(12)
+        m.mark_delivered(record.suggestion_id,'notification')
+        m.attention('chat')
+        m.snooze_current('chat')
+        now+=timedelta(minutes=121)
+        self.assertFalse(m.pending())
+        for invalid in ('unknown','unavailable','nan',-1,101,None):
+            self.assertFalse(scan(invalid))
+        self.assertTrue(store.get(record.suggestion_id))
+        current,=scan(11)
+        self.assertIn('11 percent',current.message)
+        self.assertEqual(current.delivered_channels,('notification',))
+        m.attention('chat')
+        m.snooze_current('chat')
+        self.assertFalse(scan(87))
+        now+=timedelta(minutes=121)
+        self.assertFalse(scan(87))
+        self.assertIsNone(store.get(record.suggestion_id))
+        new,=scan(20)
+        self.assertFalse(new.delivered_channels)
+        m.attention('chat')
+        m.suppress_current('chat')
+        self.assertFalse(scan(89))
+        self.assertFalse(scan(15))
+
+    async def test_stewardship_rearms_only_after_verified_recovery(self):
+        c=self.f.c
+        now=datetime(2026,12,7,19).astimezone()
+        states,_=home_fixture(c,self.addCleanup,lambda:now,self.f.client)
+        service=c.stewardship
+        service.store.save(service._parse('activate home mode'))
+        notify=self.f.client.call_service=AsyncMock(side_effect=[OSError(),None,None])
+        await service.reconcile()
+        self.assertEqual(json.loads(service.store.recent(1)[0][2])['notified'],0)
+        await service.reconcile()
+        await service.reconcile()
+        self.assertEqual(notify.await_count,2)
+        for value in ('unknown','on','off','on','on'):
+            states[0]['state']=value
+            await service.reconcile()
+        self.assertEqual(notify.await_count,3)
+        self.assertTrue(all(call.args[:2]==('persistent_notification','create') for call in notify.await_args_list))
+        self.assertNotIn('Private door',str(notify.await_args_list))
+
+    async def test_recent_changes_have_an_elapsed_hour_limit(self):
+        from datetime import timedelta
+        from dataclasses import replace
+        from zoneinfo import ZoneInfo
+        # Crossing the Oslo autumn clock change must not add an extra hour.
+        now=datetime(2026,10,25,1,30,tzinfo=timezone.utc)
+        local=now.astimezone(ZoneInfo('Europe/Oslo'))
+        c=self.f.c
+        states,events=home_fixture(c,self.addCleanup,lambda:now,self.f.client)
+        def read():
+            facts,_=c.situational_intelligence.household_check(states,c.proactive_allowed_entities,local,'recent_changes')
+            self.assertIn('past hour',facts['coverage'])
+            self.assertFalse(facts['departure_time_known'])
+            return facts['recent_events']
+        event=events[0]
+        events[:]=[replace(event,occurred_at=now-timedelta(days=7))]
+        self.assertEqual(read(),[])
+        events.extend([replace(event,occurred_at=now-timedelta(seconds=3601)),
+                       replace(event,occurred_at=now+timedelta(seconds=1)),
+                       replace(event,occurred_at=now.replace(tzinfo=None))])
+        self.assertEqual(read(),[])
+        events.append(replace(event,occurred_at=now-timedelta(hours=1)))
+        self.assertEqual(read(),[['Study window','open']])
+
+    async def test_home_checks_are_read_only(self):
+        from datetime import timedelta
+        now=datetime(2026,12,7,19).astimezone()
+        c=self.f.c
+        states,events=home_fixture(c,self.addCleanup,lambda:now,self.f.client)
+        self.f.a.now=lambda:now
+        async def check(scope):
+            self.turn(scope)
+            self.state.turn.update(home_check=scope,requested_at=now.isoformat())
+            out=await self.call('home_read',{'entity_handles':[]},write=False)
+            self.assertNotIn('Private door',str(out))
+            self.assertIsNone(out.get('receipt'))
+            return out['data']
+        data=await check('home_overview')
+        self.assertEqual(data['exceptions'],[['Study window','open']])
+        self.assertEqual(data['lights_on'],['Hall light'])
+        self.assertEqual(data['optional_suggestion']['preferred_brightness_percent'],25)
+        self.assertEqual(len((await check('recent_changes'))['recent_events']),2)
+        self.assertNotIn('optional_suggestion',await check('bedtime_check'))
+        with self.assertRaises(ToolError):
+            await self.call('home_read',{'entity_handles':[]},read=False,write=False)
+        c.proactive_allowed_entities=tuple(key for key in c.proactive_allowed_entities if key!='switch.reader')
+        self.assertNotIn('optional_suggestion',await check('routine_advice'))
+        c.proactive_allowed_entities+=('switch.reader',)
+        c.contextual_routines.observe_event('state_changed','switch.reader',now,'on','unknown')
+        self.assertNotIn('optional_suggestion',await check('routine_advice'))
+        c.contextual_routines.observe_event('state_changed','switch.reader',now,'on','off')
+        states[0]['state']='unavailable'
+        self.assertEqual((await check('home_overview'))['unknown_devices'],['Study window'])
+        states[3]['state']='on'
+        self.assertNotIn('optional_suggestion',await check('routine_advice'))
+        states[3]['state']='off'
+        mode=c.stewardship._parse('activate away mode')
+        c.stewardship.store.save(mode)
+        self.assertNotIn('optional_suggestion',await check('routine_advice'))
+        c.stewardship.store.clear()
+        self.assertIn('optional_suggestion',await check('routine_advice'))
+        c.contextual_routines.observe_event('state_changed','light.bookcase',now,'off','on')
+        self.assertNotIn('optional_suggestion',await check('routine_advice'))
+        now+=timedelta(minutes=12)
+        self.assertNotIn('optional_suggestion',await check('routine_advice'))
+        self.f.client.call_service.assert_not_called()
+        self.assertEqual(self.gate.calls,[])
 
     async def test_suggestion_feedback_cannot_switch_to_another_pending_item(self):
         from dataclasses import replace
