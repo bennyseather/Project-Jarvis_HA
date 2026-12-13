@@ -123,6 +123,18 @@ class WholeHomeSituationalIntelligence:
         self._scopes: dict[str, _ConversationScope] = {}
         self._failed_actions: dict[str, tuple[str, ...]] = {}
 
+    @staticmethod
+    def light_selection(snapshot, location=None):
+        """Named areas and floors are exact scopes. Never infer a floor from a device name."""
+        lamps = [e for e in snapshot.entities if e.domain == "light" and e.state == "on"]
+        scopes = {}
+        for item in snapshot.entities:
+            for level, label in (("room", item.area_name), ("floor", item.floor_name)):
+                if label:
+                    group=scopes.setdefault(level + ": " + label, [])
+                    if item.domain=="light" and item.state=="on":group.append(item)
+        return (lamps if not location else scopes.get(location, [])), sorted(scopes)
+
     def household_check(self, states, allowed, now, scope, mode=None):
         """Bounded facts for a Qwen-selected, read-only household check."""
         if not self.policy.enabled:
@@ -161,8 +173,18 @@ class WholeHomeSituationalIntelligence:
                          coverage="limited recorded events from the past hour only")
             return facts, snapshot
 
+        details=self.household_details(snapshot)
+        for key,count in (('exceptions','exception_count'),('lights_on','lights_on_count'),('unknown_devices','unknown_count')):
+            facts[key]=details[key][:limit]
+            facts[count]=len(details[key])
+        return facts,snapshot
+
+    @staticmethod
+    def household_details(snapshot,location=None):
         issues, lights, unavailable = [], [], []
-        for item in entities.values():
+        for item in snapshot.entities:
+            if location and location not in ("room: "+(item.area_name or ""),"floor: "+(item.floor_name or "")):
+                continue
             name = item.friendly_name[:80]
             if item.state in {"unavailable", "unknown", "None", ""}:
                 if item.domain in {"light","cover","lock","binary_sensor","climate"}:
@@ -179,10 +201,8 @@ class WholeHomeSituationalIntelligence:
                     issues.append((1, name, "open"))
             elif item.domain == "cover" and item.device_class in {"door","garage","window"} and item.state == "open":
                 issues.append((1, name, "open"))
-        facts.update(exceptions=[[name, status] for _, name, status in sorted(issues)[:limit]],
-                     exception_count=len(issues), lights_on=lights[:limit], lights_on_count=len(lights),
-                     unknown_devices=unavailable[:limit], unknown_count=len(unavailable))
-        return facts, snapshot
+        return dict(exceptions=[[name,status] for _,name,status in sorted(issues)],
+                    lights_on=lights,unknown_devices=unavailable)
 
     async def handle(
         self,

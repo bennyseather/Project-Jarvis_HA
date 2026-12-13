@@ -612,6 +612,9 @@ class AssistantCoordinator:
         if name=='action_cancel':
             target=args.get('pending_or_job_handle')
             pending=state.pending.get(target)
+            if (pending and pending['kind']=='home' and pending['payload'].get('light_review')
+                    and (state.last_answer or {}).get('reviewed_pending_handles')==[target]):
+                proposal.update(reviewed_kind='light_review',reviewed_change=pending['summary'])
             if (pending and pending['kind']=='routine_draft'
                     and (state.last_answer or {}).get('reviewed_pending_handles')==[target]):
                 proposal.update(reviewed_kind='routine_draft',reviewed_change=pending['summary'])

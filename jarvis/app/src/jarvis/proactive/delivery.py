@@ -15,11 +15,18 @@ class HomeAssistantProactiveDelivery:
 
     async def deliver(self, client) -> None:
         now = self._clock()
-        for suggestion in self._manager.pending():
+        pending=self._manager.pending()
+        current={s.suggestion_id for s in pending if s.subject.startswith("lighting:")}
+        for old in self._manager.lighting_notices()-current:
+            await client.call_service("persistent_notification","dismiss",{"notification_id":f"jarvis_{old}"})
+            self._manager.track_lighting(old,False)
+        for suggestion in pending:
             if (
                 self._policy.notification_enabled
                 and self._policy.delivery_due(suggestion, "notification", now)
             ):
+                if suggestion.subject.startswith("lighting:"):
+                    self._manager.track_lighting(suggestion.suggestion_id,True)
                 await client.call_service(
                     "persistent_notification",
                     "create",
@@ -34,6 +41,7 @@ class HomeAssistantProactiveDelivery:
                 )
             if (
                 self._policy.voice_enabled
+                and not suggestion.subject.startswith("lighting:")
                 and self._voice_route
                 and self._policy.delivery_due(suggestion, "voice", now)
             ):

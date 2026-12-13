@@ -1044,7 +1044,7 @@ class SourceTools:
             self.require_household()
             scope=state.turn['home_check']
             service=getattr(self.container,'situational_intelligence',None)
-            if (a!={'entity_handles':[]} or scope not in {'home_overview','recent_changes','bedtime_check','routine_advice'}
+            if (a!={'entity_handles':[]} or scope not in {'home_overview','recent_changes','bedtime_check','routine_advice','lights_on','unknown_devices','exceptions'}
                     or not service or not service.policy.enabled):
                 raise ToolError('home_check_unavailable','No permitted whole-home check is available.',status='unavailable')
             rows=await asyncio.wait_for(self.container.home_assistant.get_states(),10)
@@ -1052,6 +1052,25 @@ class SourceTools:
             stewardship=getattr(self.container,'stewardship',None)
             mode=stewardship.current_mode(now) if stewardship else None
             data,snapshot=service.household_check(rows,self.allowed,now,scope,mode)
+            if scope!='recent_changes':
+                follow=state.turn.get('house_context') or {}
+                location=follow.get('location') if scope in {'lights_on','unknown_devices','exceptions'} else None
+                lamps,places=service.light_selection(snapshot,location)
+                # Only internal, short-lived references. Resolve again on the next turn.
+                state.turn['observed_house']={'places':places[:48],'partial':data['partial'],
+                    'lamps':[(e.entity_id,e.friendly_name[:80],e.area_name,e.floor_name) for e in lamps],
+                    'location':location,'scope':scope}
+                if scope in {'lights_on','unknown_devices','exceptions'}:
+                    items=service.household_details(snapshot,location)[scope]
+                    total=len(items)
+                    start=follow.get('offset',0)
+                    signature=digest([scope,location,items])
+                    if follow.get('signature')!=signature:start=0
+                    page=items[start:start+5]
+                    data={'scope':scope,'items':page,'total':total,'remaining':total-start-len(page),
+                          'partial':data['partial'],'location':location}
+                    if start+len(page)<len(items):
+                        state.turn['observed_house'].update(offset=start+len(page),signature=signature)
             if scope in {'home_overview','routine_advice'} and stewardship:
                 advice=stewardship.lighting_opportunity(snapshot,
                     getattr(self.container,'contextual_routines',None),

@@ -183,7 +183,12 @@ class StewardshipController:
             return mode
         return None
 
-    def lighting_opportunity(self, snapshot, routines, preferences):
+    def lighting_notice(self,home,states,allowed,routines,preferences):
+        facts,snapshot=home.household_check(states,allowed,self._clock(),"home_overview")
+        if not facts['partial'] and not facts['exception_count']:
+            return self.lighting_opportunity(snapshot,routines,preferences,proactive=True)
+
+    def lighting_opportunity(self, snapshot, routines, preferences, *, proactive=False):
         """Match a just-observed trigger with a learned sequence. Never execute it."""
         if not self.policy.enabled or not routines or not preferences or not routines.policy.enabled:
             return None
@@ -213,6 +218,21 @@ class StewardshipController:
                 continue
             preference = preferences.household_lighting(area, area + " " + period)
             if preference and 0 < preference["percent"] <= 100:
+                if proactive:
+                    from jarvis.models.proactive import ProactiveCandidate, ProactiveSuggestionKind
+                    # No personal history or executable payload in the shared M22 queue.
+                    days=len(set(pattern.evidence_days))
+                    percent=preference["percent"]
+                    label=re.sub(r"[^\w .'-]", "", light.friendly_name[:80]).strip()
+                    if not label:
+                        continue
+                    candidate=ProactiveCandidate(
+                        ProactiveSuggestionKind.ROUTINE, "lighting:"+light.entity_id,
+                        f"{label} is off. Usual next step: {label} at {percent}%.",
+                        f"The usual trigger is active. The sequence was observed on {days} separate days "
+                        f"and the shared lighting preference is {percent}%.",
+                        0.9,(source.entity_id,light.entity_id))
+                    return candidate, observed[0]+timedelta(minutes=routines.policy.sequence_window_minutes)
                 return {"observed_now":{source.friendly_name[:80]:source.state,light.friendly_name[:80]:"off"},
                         "usually_switched_on_next":light.friendly_name[:80],
                         "observed_days":len(set(pattern.evidence_days)), "area":area,

@@ -1483,10 +1483,22 @@ class JarvisApplication:
         events = self.container.timeline_store.retrieve(
             TimelineQuery(maximum_results=50)
         )
+        extra = {}
+        if states is not None:
+            extra["lighting"] = None
+            home = getattr(self.container, "situational_intelligence", None)
+            if home and home.policy.enabled and getattr(self.container, "stewardship", None):
+                try:
+                    extra["lighting"]=self.container.stewardship.lighting_notice(
+                        home,permitted,self.container.proactive_allowed_entities,
+                        self.container.contextual_routines,self.container.adaptive_preferences)
+                except Exception as error:
+                    self.container.logger.warning(f"Skipped lighting suggestion: {type(error).__name__}")
         self.container.proactive_manager.refresh(
             states=permitted,
             timeline_events=events,
             reflections=self.container.reflective_learning_manager.records(),
+            **extra,
         )
 
     async def _run_proactive_loop(self) -> None:

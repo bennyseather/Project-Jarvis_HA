@@ -510,6 +510,17 @@ class ActionTools:
         data=a['service_data']
         proposal=HomeAssistantActionProposal(a['domain'],a['service'],entities,data,
                     a['domain']+'.'+a['service']+' for '+', '.join(entities))
+        if state.turn.get('light_review'):
+            house=state.turn['house_context']
+            check={'targets':house['targets'],'location':house['location']}
+            await self.validate_light_review(proposal,check)
+            answer=gateway.request(proposal)
+            if answer['status'] not in ('immediate_action','requires_confirmation'):
+                return result(answer,status='forbidden')
+            names=[row[1] for row in check['targets']]
+            summary='Turn off: '+', '.join(names)
+            return self.pending(state,'home',{'token':answer.get('token'),'proposal':proposal,
+                'light_review':check,'preview':{'lights_to_turn_off':names,'changed':False}},summary)
         answer=gateway.request(proposal)
         if answer['status']=='immediate_action':
             self.mark_lock_dispatch_attempt(state,proposal)
@@ -518,6 +529,21 @@ class ActionTools:
         if answer['status']=='requires_confirmation':
             return self.pending(state,'home',{'token':answer['token'],'proposal':proposal,'preview':answer},answer['summary'])
         return result(answer,status='forbidden')
+
+    async def validate_light_review(self,proposal,check):
+        self.sources.require_household()
+        service=getattr(self.container,'situational_intelligence',None)
+        if (not current_calendar_access.get().write or not service or not service.policy.enabled
+                or (proposal.domain,proposal.service)!=('light','turn_off') or proposal.service_data
+                or tuple(row[0] for row in check['targets'])!=proposal.entity_ids
+                or not set(proposal.entity_ids)<=self.sources.allowed):
+            raise ToolError('target_forbidden','Review a permitted light selection first.',status='forbidden')
+        rows=await asyncio.wait_for(self.container.home_assistant.get_states(),10)
+        facts,snapshot=service.household_check(rows,self.sources.allowed,self.owner.now(),'home_overview')
+        lights,_=service.light_selection(snapshot,check['location'])
+        current=[(e.entity_id,e.friendly_name[:80],e.area_name,e.floor_name) for e in lights]
+        if (facts['partial'] or current!=check['targets'] or any(e.attributes.get('entity_id') for e in lights)):
+            raise ToolError('selection_changed','Check the lights again. The reviewed selection no longer matches.')
 
     def home_receipt(self,state,proposal,done):
         if proposal.domain=='lock':
@@ -569,6 +595,12 @@ class ActionTools:
         row = self.confirmation_preflight(a, state)
         handle = a['pending_handle']
         payload=row['payload'];kind=row['kind']
+        if kind=='home' and payload.get('light_review'):
+            last=state.last_answer or {}
+            if (not last.get('host_review_displayed') or last.get('reviewed_pending_handles')!=[handle]
+                    or row['summary']!='Turn off: '+', '.join(item[1] for item in payload['light_review']['targets'])):
+                raise ToolError('review_required','Review the exact light names again first.')
+            await self.validate_light_review(payload['proposal'],payload['light_review'])
         # Do not retry a potentially committed operation after an interrupted
         # reply. Store the sending state before any side effect.
         journal_key='assistant_operation:'+digest([state.binding[:3],handle])
@@ -622,7 +654,11 @@ class ActionTools:
         elif kind=='home':
             self.mark_lock_dispatch_attempt(state,payload['proposal'])
             try:
-                done=await self.container.home_assistant_action_gateway.confirm(payload['token'],payload['proposal'])
+                gateway=self.container.home_assistant_action_gateway
+                if payload.get('light_review') and payload['token'] is None:
+                    done=await gateway.execute_immediate(payload['proposal'])
+                else:
+                    done=await gateway.confirm(payload['token'],payload['proposal'])
             except TimeoutError:
                 if not state.turn.get('primary_focus_enabled'):
                     raise

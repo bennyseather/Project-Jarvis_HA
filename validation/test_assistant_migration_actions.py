@@ -170,6 +170,127 @@ class OperationTests(unittest.IsolatedAsyncioTestCase):
         events.append(replace(event,occurred_at=now-timedelta(hours=1)))
         self.assertEqual(read(),[['Study window','open']])
 
+    async def test_light_review_rechecks_exact_scope(self):
+        from jarvis.assistant_actions import ActionTools
+        now=datetime(2026,12,7,19).astimezone()
+        c=self.f.c
+        rows,_=home_fixture(c,self.addCleanup,lambda:now,self.f.client)
+        self.f.a.now=lambda:now
+        topology=c.situational_intelligence._assembler
+        topology._registry['light.hall']={'area_id':'hall'}
+        topology._area_names['hall']='Hall'
+        topology._area_floors['hall']='lower'
+        topology._floor_names['lower']='Downstairs'
+        rows[3]['state']='on'
+        self.turn('Which lights are on downstairs?')
+        self.state.turn.update(home_check='lights_on',house_context={'location':'floor: Downstairs'})
+        data=(await self.call('home_read',{'entity_handles':[]}))['data']
+        self.assertEqual(data['items'],['Hall light'])
+        house=self.state.turn['observed_house']
+        house['targets']=house['lamps']
+        args={'domain':'light','service':'turn_off','service_data':{},
+              'entity_handles':[self.state.handle('entity','light.hall')]}
+        self.turn('Turn those off')
+        self.state.turn.update(house_context=house,light_review=args)
+        action=ActionTools(self.f.a,self.tools.sources)
+        with calendar_scope({'actor':'account','read':True,'write':True}):
+            await action.home_action(args,self.state)
+            self.assertFalse(self.gate.calls)
+            pending,=self.state.pending.values()
+            payload=pending['payload']
+            await action.validate_light_review(payload['proposal'],payload['light_review'])
+            rows[1]['state']='off'
+            with self.assertRaises(ToolError):
+                await action.validate_light_review(payload['proposal'],payload['light_review'])
+            rows[1]['state']='on'
+            c.proactive_allowed_entities=()
+            with self.assertRaises(ToolError):
+                await action.validate_light_review(payload['proposal'],payload['light_review'])
+        self.assertFalse(self.gate.calls)
+
+    async def test_contextual_alert_lifecycle(self):
+        from datetime import timedelta
+        from jarvis.proactive.delivery import HomeAssistantProactiveDelivery
+        from jarvis.proactive.manager import ProactiveAssistanceManager
+        from jarvis.proactive.detector import ProactiveOpportunityDetector
+        from jarvis.proactive.policy import ProactiveAssistancePolicy
+        from jarvis.proactive.store import SQLiteProactiveStore
+        c=self.f.c
+        now=datetime(2026,12,7,19).astimezone()
+        clock=lambda:now
+        rows,_=home_fixture(c,self.addCleanup,clock,self.f.client)
+        store=SQLiteProactiveStore(':memory:')
+        self.addCleanup(store.close)
+        policy=c.proactive_policy=ProactiveAssistancePolicy(voice_enabled=True)
+        manager=c.proactive_manager=ProactiveAssistanceManager(store,policy,ProactiveOpportunityDetector(),clock=clock)
+        delivery=HomeAssistantProactiveDelivery(manager,policy,clock)
+        delivery.set_voice_route({'tts_entity_id':'fake','media_player_entity_id':'fake'})
+        client=AsyncMock()
+        def scan():
+            notice=c.stewardship.lighting_notice(c.situational_intelligence,rows,c.proactive_allowed_entities,
+                c.contextual_routines,c.adaptive_preferences)
+            manager.refresh(states=rows,lighting=notice)
+            return manager.household_pending(c.proactive_allowed_entities)
+        self.assertFalse(scan())  # open window takes priority
+        rows[0]['state']='off'
+        record,=scan()
+        self.assertIsNone(record.action)
+        self.assertIn('25%',record.message)
+        from dataclasses import replace
+        quiet=replace(policy,quiet_start=now.time().replace(hour=18),quiet_end=now.time().replace(hour=21))
+        muted=ProactiveAssistanceManager(store,quiet,ProactiveOpportunityDetector(),clock=clock)
+        notice=c.stewardship.lighting_notice(c.situational_intelligence,rows,c.proactive_allowed_entities,
+            c.contextual_routines,c.adaptive_preferences)
+        self.assertTrue(notice)
+        self.assertFalse(muted.refresh(states=rows,lighting=notice))
+        await HomeAssistantProactiveDelivery(muted,quiet,clock).deliver(client)
+        client.call_service.assert_not_awaited()
+        self.assertFalse(manager.household_pending({'light.bookcase'}))
+        await delivery.deliver(client)
+        scan()
+        await delivery.deliver(client)
+        self.assertEqual(client.call_service.await_count,1)
+        self.assertEqual(client.call_service.await_args.args[:2],('persistent_notification','create'))
+        rows[3]['state']='on'
+        manager=ProactiveAssistanceManager(store,policy,ProactiveOpportunityDetector(),clock=clock)
+        delivery=HomeAssistantProactiveDelivery(manager,policy,clock)
+        self.assertFalse(scan())
+        await delivery.deliver(client)
+        self.assertEqual(client.call_service.await_args.args[:2],('persistent_notification','dismiss'))
+        rows[3]['state']='off'
+        record,=scan()
+        await delivery.deliver(client)
+        self.assertEqual(client.call_service.await_count,2)
+        self.assertTrue(manager.feedback(record,'snooze_suggestion',c.proactive_allowed_entities))
+        self.assertFalse(scan())
+        now+=timedelta(hours=3)
+        self.assertFalse(scan())
+
+    async def test_scoped_details_and_exception_pages(self):
+        now=datetime(2026,12,7,19).astimezone()
+        c=self.f.c
+        rows,_=home_fixture(c,self.addCleanup,lambda:now,self.f.client)
+        self.f.a.now=lambda:now
+        topology=c.situational_intelligence._assembler
+        extra=['binary_sensor.window'+str(n) for n in range(6)]
+        c.proactive_allowed_entities+=tuple(extra)
+        topology._reads=frozenset(c.proactive_allowed_entities)
+        topology._area_names['other']='Other'
+        for entity in extra:
+            topology._registry[entity]={'area_id':'other'}
+            rows.append(dict(entity_id=entity,state='on',attributes={'device_class':'window','friendly_name':entity.split('.')[1]}))
+        async def details(scope,follow):
+            self.turn('More details')
+            self.state.turn.update(home_check=scope,house_context=follow)
+            return (await self.call('home_read',{'entity_handles':[]}))['data']
+        page=await details('exceptions',{'location':'room: Other'})
+        self.assertEqual((len(page['items']),page['remaining']),(5,1))
+        last=await details('exceptions',self.state.turn['observed_house'])
+        self.assertEqual(last['items'],[['window5','open']])
+        rows[0]['state']=rows[-1]['state']='unavailable'
+        data=await details('unknown_devices',{'location':'room: Other'})
+        self.assertEqual(data['items'],['window5'])
+
     async def test_home_checks_are_read_only(self):
         from datetime import timedelta
         now=datetime(2026,12,7,19).astimezone()

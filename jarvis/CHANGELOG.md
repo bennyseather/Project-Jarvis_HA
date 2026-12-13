@@ -1,3 +1,7 @@
+## 0.45.183
+
+- Recheck household details by room or floor, review lights before switching them off, and suggest learned lighting preferences with quiet hours and repeat controls.
+
 ## 0.45.182
 
 - Report light and unavailable device totals when household checks have more results than fit in a spoken list.

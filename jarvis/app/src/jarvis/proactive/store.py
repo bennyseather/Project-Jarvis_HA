@@ -44,8 +44,18 @@ class SQLiteProactiveStore:
                     created_at TEXT NOT NULL
                 )"""
             )
+            self._connection.execute("CREATE TABLE IF NOT EXISTS proactive_lighting_notices (id TEXT PRIMARY KEY)")
             if version < 4:
                 self._connection.execute("UPDATE schema_version SET version=4")
+
+    def lighting_notices(self):
+        return {row[0] for row in self._connection.execute("SELECT id FROM proactive_lighting_notices")}
+
+    def track_lighting(self, identifier, active):
+        sql=("INSERT OR IGNORE INTO proactive_lighting_notices VALUES (?)" if active else
+             "DELETE FROM proactive_lighting_notices WHERE id=?")
+        with self._connection:
+            self._connection.execute(sql,(identifier,))
 
     def upsert(self, suggestion: ProactiveSuggestion) -> None:
         payload = json.dumps(

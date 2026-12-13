@@ -23,12 +23,19 @@ class ProactiveAssistanceManager:
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._current_by_conversation: dict[str, str] = {}
         self._verified_low = set()
+        self._lighting = None
         self._last_scan = None
 
     def set_action_gateway(self, gateway) -> None:
         self._gateway = gateway
 
-    def refresh(self, *, states=(), timeline_events=(), reflections=()):
+    def lighting_notices(self):
+        return self._store.lighting_notices()
+
+    def track_lighting(self, identifier, active):
+        self._store.track_lighting(identifier,active)
+
+    def refresh(self, *, states=(), timeline_events=(), reflections=(), lighting=...):
         now = self._clock()
         self._expire(now)
         if not self.policy.enabled:
@@ -39,6 +46,12 @@ class ProactiveAssistanceManager:
             timeline_events=timeline_events,
             reflections=reflections,
         )
+        if lighting is not ...:
+            self._lighting = None
+            if lighting and now < lighting[1] and not self.policy.is_quiet(now):
+                candidate,until = lighting
+                self._lighting = (candidate.subject,min(until,now+timedelta(seconds=self.policy.scan_interval_seconds)))
+                candidates=(*candidates,candidate)
         pending_subjects = {
             record.subject: record
             for record in self._store.list_records()
@@ -77,6 +90,12 @@ class ProactiveAssistanceManager:
             ):
                 continue
             suggestion = self._suggestion(candidate, existing, now)
+            if candidate.subject.startswith("lighting:"):
+                # Keep feedback across separate triggers. Visibility is independently
+                # limited to the verified trigger and a single scan interval.
+                until=max(lighting[1],now+timedelta(minutes=self.policy.cooldown_minutes),
+                          suggestion.snoozed_until or now)
+                suggestion=replace(suggestion,expires_at=until)
             self._store.upsert(suggestion)
         self._bound_pending()
         return self.pending()
@@ -87,6 +106,9 @@ class ProactiveAssistanceManager:
             (
                 record for record in self._store.list_records()
                 if record.expires_at > now
+                and (not record.subject.startswith("lighting:") or (
+                    self._lighting and self._lighting[0]==record.subject and now<self._lighting[1]
+                    and not self.policy.is_quiet(now)))
                 and (not record.subject.startswith("low-battery:") or (
                     record.subject in self._verified_low
                     and self._last_scan is not None
@@ -135,7 +157,8 @@ class ProactiveAssistanceManager:
         now = self._clock()
         return tuple(r for r in self.pending() if not r.sensitive and r.expires_at > now
                      and not self._store.is_suppressed(r.subject)
-                     and r.subject.partition(":")[0] in {"low-battery", "routine"}
+                     and r.subject.partition(":")[0] in {"low-battery", "routine", "lighting"}
+                     and (not r.subject.startswith("lighting:") or set(r.source_ids)<=set(allowed))
                      and r.subject.partition(":")[2].split(":",1)[0] in allowed)
 
     def feedback(self, record, operation, allowed):
