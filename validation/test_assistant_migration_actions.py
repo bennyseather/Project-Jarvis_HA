@@ -208,6 +208,79 @@ class OperationTests(unittest.IsolatedAsyncioTestCase):
                 await action.validate_light_review(payload['proposal'],payload['light_review'])
         self.assertFalse(self.gate.calls)
 
+    def test_primary_warm_only(self):
+        from jarvis.providers.local_first_provider import LocalReasoningPolicy
+        from jarvis.assistant_single_day import provider_class
+        policy=LocalReasoningPolicy(model='qwen3.5:9b-q4_K_M',voice_model='qwen3:8b',
+            assistant_profile='qwen9b_primary_v10',context_tokens=16384,fallback_to_openai=False)
+        provider=provider_class(policy)(policy,Mock())
+        provider._post=Mock(return_value={'done':True})
+        self.assertTrue(provider.warm()['ready'])
+        provider._post.assert_called_once()
+        payload=provider._post.call_args.args[1]
+        self.assertEqual((payload['model'],payload['options']['num_ctx']),(policy.model,16384))
+        self.assertEqual(policy.voice_model,'qwen3:8b')
+
+    def test_scoped_lighting_evidence(self):
+        c=self.f.c
+        home_fixture(c,self.addCleanup,lambda:datetime(2026,12,7,19).astimezone(),self.f.client)
+        lighting=self.tools.sources._personal_lighting
+        def save(member,level,period='evening'):
+            store_record(self.f.a.store,f'{member} prefers study lighting at {level}% in the {period}.',
+                subjects=[member],topic='study lighting',tags=['study','lighting'])
+        save('benny',35)
+        save('other',65)
+        save('benny',90,'morning')
+        self.assertIsNone(lighting('study','unknown','evening'))
+        self.assertIn('35%',lighting('study','benny','evening')['quotation'])
+        self.assertIn('65%',lighting('study','other','evening')['quotation'])
+        save('benny',55)
+        self.assertIsNone(lighting('study','benny','evening'))
+
+    def test_motion_during_repeated_oslo_hour(self):
+        from zoneinfo import ZoneInfo
+        from jarvis.homeassistant.stewardship import StewardshipController
+        now=datetime(2026,10,25,2,2,tzinfo=ZoneInfo('Europe/Oslo'),fold=1)
+        entities={'binary_sensor.study':SimpleNamespace(entity_id='binary_sensor.study',domain='binary_sensor',device_class='motion',
+                                                        state='on',area_name='Study')}
+        def motion(offset):
+            return StewardshipController._recent_motion([dict(entity_id='binary_sensor.study',state='on',
+                last_changed='2026-10-25T02:00:00'+offset)],entities,now)
+        self.assertFalse(motion('+02:00'))
+        self.assertEqual(motion('+01:00')['study'][0],datetime(2026,10,25,1,tzinfo=timezone.utc))
+
+    def test_motion_needs_recent_permitted_room_activity(self):
+        from datetime import timedelta
+        c=self.f.c
+        now=datetime(2026,12,7,19).astimezone()
+        rows,_=home_fixture(c,self.addCleanup,lambda:now,self.f.client)
+        c.contextual_routines._recent_transitions.clear()
+        sensor=rows[0]
+        sensor['attributes'].update(device_class='motion',friendly_name='Study motion')
+        topology=c.situational_intelligence._assembler
+        def check(allowed=c.proactive_allowed_entities):
+            return c.stewardship.lighting_notice(c.situational_intelligence,rows,allowed,
+                c.contextual_routines,c.adaptive_preferences)
+        sensor['last_changed']=now.isoformat()
+        self.assertIsNone(check())
+        topology._registry[sensor['entity_id']]={'area_id':'study'}
+        notice,expiry=check()
+        self.assertEqual(expiry,now+timedelta(minutes=5))
+        self.assertIn('25%',notice.message)
+        self.assertIn(sensor['entity_id'],notice.source_ids)
+        self.assertIsNone(check(c.proactive_allowed_entities[1:]))
+        for stamp in ['bad',now.replace(tzinfo=None).isoformat(),
+                      (now+timedelta(seconds=1)).isoformat(),(now-timedelta(minutes=5)).isoformat()]:
+            sensor['last_changed']=stamp
+            self.assertIsNone(check())
+        sensor['last_changed']=now.isoformat()
+        rows[2]['state']='off'
+        self.assertIsNone(check())
+        rows[2]['state']='on'
+        rows[3]['state']='on'
+        self.assertIsNone(check())
+        self.f.client.call_service.assert_not_called()
+
     async def test_contextual_alert_lifecycle(self):
         from datetime import timedelta
         from jarvis.proactive.delivery import HomeAssistantProactiveDelivery

@@ -262,6 +262,26 @@ class SourceTools:
         return result(data, sources=[self.source('household_profile', self.profile._data['revision']),
                                      self.source('household_memory',self.owner.store.revision)])
 
+    def _personal_lighting(self, area, subject, text):
+        """Supply only one unambiguous current quotation for Qwen to assess."""
+        adaptive = self.container.adaptive_preferences
+        period = adaptive.lighting_period(text)
+        if not period:
+            return None
+        matches = []
+        for item in self.owner.store.relevant(area, [subject], maximum=5000):
+            quote = item.get('quote') or ''
+            if (item.get('kind') != 'preference' or item.get('subjects') != [subject]
+                    or not item.get('currently_applicable') or item.get('temporal_state') != 'current'
+                    or any(item.get(k) for k in ('when_quote','valid_from','valid_until','date_unresolved'))
+                    or len(quote)>320 or adaptive.mentioned_areas(quote) != [area]
+                    or adaptive.lighting_period(quote) not in (period,'general')
+                    or len(adaptive.brightness_values(quote)) != 1):
+                continue
+            matches.append(quote)
+        if len(matches)==1:
+            return {'subject':subject,'area':area,'quotation':matches[0]}
+
     def memory_search(self, a, state):
         state.turn.pop('shared_correction_target',None)
         self.require_household()
@@ -269,6 +289,12 @@ class SourceTools:
         query = a['query']
         area = state.turn.get('approved_lighting_area')
         if area and a == state.turn.get('selected_memory_search'):
+            if a.get('member_ids'):
+                if len(a['member_ids'])!=1 or query!=area:
+                    raise ToolError('ambiguous_preference','Choose one member and one area')
+                personal=self._personal_lighting(area,a['member_ids'][0],state.turn['text'])
+                return result({'approved_lighting':personal},status='ok' if personal else 'ok_empty',
+                              sources=[self.source('household_memory',self.owner.store.revision)])
             setting = self.container.adaptive_preferences.household_lighting(area,state.turn['text'])
             return result({'approved_lighting':setting},status='ok' if setting else 'ok_empty',
                           sources=[self.source('adaptive_preferences',digest(setting))])
@@ -1074,7 +1100,7 @@ class SourceTools:
             if scope in {'home_overview','routine_advice'} and stewardship:
                 advice=stewardship.lighting_opportunity(snapshot,
                     getattr(self.container,'contextual_routines',None),
-                    getattr(self.container,'adaptive_preferences',None))
+                    getattr(self.container,'adaptive_preferences',None),states=rows if not data.get('partial') and not data.get('exception_count') else ())
                 if advice:
                     data['optional_suggestion']=advice
             return result(data,sources=[self.source('home_assistant',digest(data))])

@@ -186,9 +186,36 @@ class StewardshipController:
     def lighting_notice(self,home,states,allowed,routines,preferences):
         facts,snapshot=home.household_check(states,allowed,self._clock(),"home_overview")
         if not facts['partial'] and not facts['exception_count']:
-            return self.lighting_opportunity(snapshot,routines,preferences,proactive=True)
+            return self.lighting_opportunity(snapshot,routines,preferences,proactive=True,states=states)
 
-    def lighting_opportunity(self, snapshot, routines, preferences, *, proactive=False):
+    @staticmethod
+    def _recent_motion(states, entities, now):
+        """A permitted motion edge is evidence of room activity, never identity."""
+        latest = {}
+        if not now.tzinfo:
+            return latest
+        # Elapsed time must stay monotonic across the repeated autumn hour.
+        instant = now.astimezone(timezone.utc)
+        for row in states:
+            sensor=entities.get(row.get('entity_id'))
+            if (not sensor or sensor.domain!='binary_sensor' or sensor.device_class!='motion'
+                    or not sensor.area_name or sensor.state!='on' or row.get('state')!='on'):
+                continue
+            try:
+                at=datetime.fromisoformat(row['last_changed'])
+            except (KeyError,ValueError,TypeError):
+                continue
+            if not at.tzinfo:
+                continue
+            at = at.astimezone(timezone.utc)
+            if not instant-timedelta(minutes=5)<at<=instant:
+                continue
+            area=sensor.area_name.casefold()
+            if area not in latest or at>latest[area][0]:
+                latest[area]=(at,sensor.entity_id)
+        return latest
+
+    def lighting_opportunity(self, snapshot, routines, preferences, *, proactive=False, states=()):
         """Match a just-observed trigger with a learned sequence. Never execute it."""
         if not self.policy.enabled or not routines or not preferences or not routines.policy.enabled:
             return None
@@ -198,22 +225,39 @@ class StewardshipController:
             return None
         day, period = routines.period_at(now)
         entities = snapshot.entity_map()
+        activity = self._recent_motion(states,entities,now)
         for pattern in sorted(routines.store.list(), key=lambda p:-len(set(p.evidence_days))):
             source = entities.get(pattern.trigger_entity)
             light = entities.get(pattern.action_entity)
             observed = routines.recent_transition(pattern.trigger_entity, now)
-            if (not source or not light or not observed or source.domain not in {"switch","media_player","light"}
-                    or source.state not in {"on","playing"} or source.state != observed[1]
+            if (not source or not light or source.domain not in {"switch","media_player","light"}
+                    or source.state not in {"on","playing"}
                     or source.state != pattern.trigger_state or light.domain != "light" or light.state != "off"
                     or pattern.action_state != "on" or routines.recent_transition(light.entity_id, now)
                     or not light.area_name or light.area_name.casefold() != pattern.area.casefold()
                     or (day, period) != (pattern.day_type, pattern.time_period)
-                    or (day, period) != routines.period_at(observed[0])
                     or not routines.eligible(pattern, now)
                     or (mode and {light.entity_id,source.entity_id}.intersection(mode.excluded_entities))
                     or self._manual.get(light.entity_id,now)>now):
                 continue
             area = light.area_name.casefold()
+            sources=(source.entity_id,light.entity_id)
+            if observed:
+                if source.state!=observed[1] or (day,period)!=routines.period_at(observed[0]):
+                    continue
+                expiry=observed[0].astimezone(timezone.utc)+timedelta(minutes=routines.policy.sequence_window_minutes)
+                if expiry<=now.astimezone(timezone.utc):
+                    continue
+            else:
+                # A still-active trigger alone may be hours old. Require new activity
+                # in the same room as both devices and the same learned time slot.
+                if area not in activity or (source.area_name or '').casefold()!=area:
+                    continue
+                at,sensor=activity[area]
+                if (day,period)!=routines.period_at(at) or (mode and sensor in mode.excluded_entities):
+                    continue
+                sources+= (sensor,)
+                expiry=at+timedelta(minutes=5)
             if source.friendly_name[:80].casefold() == light.friendly_name[:80].casefold():
                 continue
             preference = preferences.household_lighting(area, area + " " + period)
@@ -228,12 +272,14 @@ class StewardshipController:
                         continue
                     candidate=ProactiveCandidate(
                         ProactiveSuggestionKind.ROUTINE, "lighting:"+light.entity_id,
-                        f"{label} is off. Usual next step: {label} at {percent}%.",
+                        (f"{label} is off. Usual next step: {label} at {percent}%." if observed else
+                         f"Recent motion near {label}. Would you like it on at {percent}%?"),
                         f"The usual trigger is active. The sequence was observed on {days} separate days "
                         f"and the shared lighting preference is {percent}%.",
-                        0.9,(source.entity_id,light.entity_id))
-                    return candidate, observed[0]+timedelta(minutes=routines.policy.sequence_window_minutes)
+                        0.9,sources)
+                    return candidate, expiry
                 return {"observed_now":{source.friendly_name[:80]:source.state,light.friendly_name[:80]:"off"},
+                        **({} if observed else {"recent_motion_in_room":True}),
                         "usually_switched_on_next":light.friendly_name[:80],
                         "observed_days":len(set(pattern.evidence_days)), "area":area,
                         "preferred_brightness_percent":preference["percent"]}

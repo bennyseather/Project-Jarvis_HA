@@ -1416,7 +1416,12 @@ class LocalFirstReasoningProvider:
         try:
             with self._state_lock:
                 generation = self._failure_generation
-            for model in dict.fromkeys((self.policy.model, self.policy.voice_model)):
+            # The primary 9B assistant owns its 16K context. Loading a second
+            # text model here can evict it before the first Assist request.
+            models = (self.policy.model, self.policy.voice_model)
+            if self.policy.assistant_profile == "qwen9b_primary_v10":
+                models = (self.policy.model,)
+            for model in dict.fromkeys(models):
                 payload = self._post(
                     "/api/chat",
                     {
@@ -1434,7 +1439,7 @@ class LocalFirstReasoningProvider:
             with self._state_lock:
                 if generation == self._failure_generation:
                     self._local_unavailable_until = 0.0
-            return {"ready": True, "provider": "ollama", "model": self.policy.voice_model}
+            return {"ready": True, "provider": "ollama", "model": models[-1]}
         except Exception as exc:
             self.logger.warning(f"Local reasoning warm-up deferred: {exc}")
             return {"ready": False, "provider": "ollama", "model": self.policy.model}

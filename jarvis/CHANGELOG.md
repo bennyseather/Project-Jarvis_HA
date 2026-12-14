@@ -1,3 +1,7 @@
+## 0.45.186
+
+- Warm only the primary assistant, separate personal lighting advice from shared preferences and offer routine suggestions after recent room motion.
+
 ## 0.45.185
 
 - Use exact verified light names on each page and retain context for follow-up advice.
