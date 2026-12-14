@@ -208,6 +208,102 @@ class OperationTests(unittest.IsolatedAsyncioTestCase):
                 await action.validate_light_review(payload['proposal'],payload['light_review'])
         self.assertFalse(self.gate.calls)
 
+    async def scene_fixture(self):
+        from jarvis.assistant_actions import ActionTools
+        now=datetime(2026,12,7,19).astimezone()
+        self.f.a.now=lambda:now
+        c=self.f.c
+        rows,_=home_fixture(c,self.addCleanup,lambda:now,self.f.client)
+        topology=c.situational_intelligence._assembler
+        topology._registry['light.hall']={'area_id':'study'}
+        topology._actions=frozenset({'light.bookcase','light.hall'})
+        for i in (1,3):
+            rows[i]['attributes'].update(supported_color_modes=['brightness'])
+        self.turn('Propose movie lighting in the study')
+        self.state.introduced='benny'
+        action=ActionTools(self.f.a,self.tools.sources)
+        targets=await action.lighting_room('study')
+        self.assertEqual([v[0] for v in targets],['light.bookcase','light.hall'])
+        check={'area':'study','goal':'movie','key':action.reaction_key(self.state,'study','movie'),
+               'level':20,'targets':targets}
+        args={'domain':'light','service':'turn_on','service_data':{'brightness_pct':20},
+              'entity_handles':[self.state.handle('entity',v[0]) for v in targets]}
+        self.state.turn.update(house_context={'scene':check},light_review=args)
+        await action.home_action(args,self.state)
+        self.assertFalse(self.gate.calls)
+        key,=self.state.pending
+        summary=self.state.pending[key]['summary']
+        self.assertTrue(all(x in summary for x in ('20%','Hall light','Bookcase lamp')))
+        self.state.last_answer={'host_review_displayed':True,'reviewed_pending_handles':[key]}
+        self.turn('Yes, please.')
+        return action,rows,{'pending_handle':key,'user_confirmation_quote':'Yes, please.'},check
+
+    async def test_room_approval_rejects_changed_lamp_or_user(self):
+        with calendar_scope(dict(actor='account',read=True,write=True)):
+            action,rows,args,check=await self.scene_fixture()
+            rows[3]['state']='on'
+            with self.assertRaises(ToolError):
+                await action.action_confirm(args,self.state)
+            rows[3]['state']='off'
+            self.state.last_answer['host_review_displayed']=False
+            with self.assertRaises(ToolError):
+                await action.action_confirm(args,self.state)
+            self.state.last_answer['host_review_displayed']=True
+            self.state.binding=('other','chat','phone',True,True,None)
+            with self.assertRaises(ToolError):
+                await action.action_confirm(args,self.state)
+            self.assertFalse(self.gate.calls)
+
+    async def test_room_gateway_success_alone_is_uncertain(self):
+        with calendar_scope(dict(actor='account',read=True,write=True)):
+            action,rows,args,check=await self.scene_fixture()
+            out=await action.action_confirm(args,self.state)
+            self.assertEqual(out['receipt']['status'],'uncertain')
+            self.assertFalse(out['data']['verified'])
+            self.assertFalse(action.lighting_reactions(check['key']))
+            with self.assertRaises(ToolError):
+                await action.action_confirm(args,self.state)
+            self.assertEqual(len(self.gate.calls),1)
+
+    async def test_lighting_conflicting_or_unknown_speaker_has_no_personal_data(self):
+        from jarvis.household_speaker import current_speaker,SpeakerReference
+        from jarvis.assistant_single_day import AgendaCoordinator
+        with calendar_scope(dict(actor='account',read=True,write=True)):
+            action,rows,args,check=await self.scene_fixture()
+            action.record_lighting_choice(self.state,check,True)
+            coordinator=SimpleNamespace(owner=self.f.a,tools=self.tools)
+            with patch.object(self.tools.sources,'_personal_lighting',return_value={'quotation':'test only'}) as lookup:
+                for voice,introduction in [('benny','other'),(None,None),(None,'unknown-person')]:
+                    token=current_speaker.set(SpeakerReference(voice,'voice_match'))
+                    try:
+                        self.state.introduced=introduction
+                        room=await AgendaCoordinator.lighting_choices(coordinator,self.state,'study')
+                        self.assertIsNone(room['facts']['personal'])
+                        self.assertFalse(any(room['facts']['past_choices'].values()))
+                        lookup.assert_not_called()
+                    finally:
+                        current_speaker.reset(token)
+
+    async def test_room_readback_and_feedback_scope(self):
+        with calendar_scope(dict(actor='account',read=True,write=True)):
+            action,rows,args,check=await self.scene_fixture()
+            async def apply(proposal):
+                self.gate.calls.append(proposal)
+                for i in (1,3):
+                    rows[i]['state']='on'
+                    rows[i]['attributes']['brightness']=51
+                return {'status':'success','succeeded':proposal.entity_ids,'failed':()}
+            self.gate.execute_immediate=apply
+            out=await action.action_confirm(args,self.state)
+            self.assertEqual(out['receipt']['status'],'confirmed')
+            self.assertTrue(out['data']['verified'])
+            self.assertEqual(action.lighting_reactions(check['key'])['last_verified_percent'],20)
+            for area,goal in [('study','lighting'),('hall','movie')]:
+                self.assertFalse(action.lighting_reactions(action.reaction_key(self.state,area,goal)))
+            self.state.introduced='other'
+            self.assertFalse(action.lighting_reactions(action.reaction_key(self.state,'study','movie')))
+            self.assertEqual(len(self.gate.calls),1)
+
     def test_primary_warm_only(self):
         from jarvis.providers.local_first_provider import LocalReasoningPolicy
         from jarvis.assistant_single_day import provider_class

@@ -490,11 +490,98 @@ class ActionTools:
             return result(preview,status='forbidden' if preview.get('status')=='forbidden' else 'conflict')
         return self.pending(state,'household',{'owner':owner,'preview':preview},preview['message'])
 
+    async def lighting_room(self, area):
+        """Resolve the current exact set of individually dimmable, controllable lights."""
+        self.write_access()
+        home=getattr(self.container,'situational_intelligence',None)
+        guard=getattr(self.container,'stewardship',None)
+        if not home or not home.policy.enabled or not guard or not current_calendar_access.get().actor:
+            return None
+        rows=await asyncio.wait_for(self.container.home_assistant.get_states(),2)
+        now=self.owner.now()
+        mode=guard.current_mode(now)
+        if mode and (mode.name!='home' or mode.lights_off or mode.presence_simulation):
+            return None
+        facts,snapshot=home.household_check(rows,self.sources.allowed,now,'home_overview',mode)
+        if facts['partial']:
+            return None
+        lamps=[]
+        for e in sorted(snapshot.entities,key=lambda item:item.entity_id):
+            if (e.domain!='light' or not e.action_allowed or (e.area_name or '').casefold()!=area
+                    or e.attributes.get('entity_id') or not set(e.attributes.get('supported_color_modes') or ()) &
+                    {'brightness','color_temp','hs','xy','rgb','rgbw','rgbww','white'}):
+                continue
+            if (e.state not in ('on','off') or e.entity_id not in self.sources.allowed
+                    or (mode and e.entity_id in mode.excluded_entities) or guard._manual.get(e.entity_id,now)>now
+                    or not re.fullmatch(r"[\w .()'-]{1,64}",e.friendly_name)):
+                return None
+            lamps.append((e.entity_id,e.friendly_name,e.state,e.attributes.get('brightness'),e.area_id))
+        if (not 1<=len(lamps)<=6 or len({v[1].casefold() for v in lamps})!=len(lamps)
+                or len({v[4] for v in lamps})!=1):
+            return None
+        return lamps
+
+    def lighting_member(self,state):
+        identity={value for value in (current_speaker.get().member_id,state.introduced) if value}
+        if len(identity)==1 and identity <= {p['id'] for p in self.owner.profile._data['members']}:
+            return next(iter(identity))
+
+    def reaction_key(self,state,area,goal):
+        policy=self.container.adaptive_preferences
+        if (not self.owner.policy.data.get('automatic_learning') or not policy.policy.enabled
+                or 'lighting' in policy._disabled_categories or not current_calendar_access.get().actor):
+            return None
+        speaker=self.lighting_member(state)
+        if not speaker:
+            return None
+        return digest([current_calendar_access.get().actor,speaker,area,goal,
+                       self.owner.store.generation])
+
+    def lighting_reactions(self,key,decision=None):
+        """Bounded local feedback. Never authorisation or shared preference evidence."""
+        if not key:
+            return {}
+        db=self.owner.store.db
+        row=db.execute("SELECT value FROM assistant_state WHERE key='room_light_feedback'").fetchone()
+        ledger=json.loads(row[0]) if row else {}
+        recent=ledger.pop(key,[])
+        if decision:
+            recent=(recent+[decision])[-6:]
+            ledger[key]=recent
+            with db:
+                db.execute("INSERT OR REPLACE INTO assistant_state VALUES ('room_light_feedback',?)",
+                           (json.dumps(dict(list(ledger.items())[-64:])),))
+        if not recent:
+            return {}
+        accepted=[x['level'] for x in recent if x['accepted']]
+        level=accepted[-1] if accepted else None
+        if not recent[-1]['accepted'] and level==recent[-1]['level']:
+            level=None
+        return {'latest':recent[-1],'last_verified_percent':level,'confirmed_count':accepted.count(level),
+                'avoid_percent':None if recent[-1]['accepted'] else recent[-1]['level']}
+
+    def record_lighting_choice(self,state,check,accepted):
+        if (check.get('goal') and current_calendar_access.get().write
+                and check['key'] and check['key']==self.reaction_key(state,check['area'],check['goal'])):
+            self.lighting_reactions(check['key'],{'level':check['level'],'accepted':accepted,
+                                                   'revised':check.get('revised',False)})
+
+    @staticmethod
+    def light_summary(check):
+        names=', '.join(item[1] for item in check['targets'])
+        if check.get('goal'):
+            return f"{check['area']} — {names} → {check['level']}%"
+        return 'Turn off: '+names
+
     def home_action_preflight(self, a, state):
         """Validate call arguments without admission, dispatch or effect tracking."""
         if not current_calendar_access.get().actor:
             raise ToolError('actor_required','A signed-in HA account is required',status='forbidden')
         entities=tuple(state.get(h,'entity') for h in a['entity_handles'])
+        if (state.turn.get('light_review') and state.turn['light_review']!=a
+                or not state.turn.get('light_review') and any(
+                    p['payload'].get('light_review',{}).get('goal') for p in state.pending.values())):
+            raise ToolError('review_required','Review the exact adjustment before dispatch.',status='forbidden')
         if not entities or not set(entities)<=self.sources.allowed:
             raise ToolError('target_forbidden','Choose authorised discovered entities',status='forbidden')
         if set(a['service_data'])&{'target','entity_id','device_id','area_id','floor_id','label_id'}:
@@ -512,15 +599,16 @@ class ActionTools:
                     a['domain']+'.'+a['service']+' for '+', '.join(entities))
         if state.turn.get('light_review'):
             house=state.turn['house_context']
-            check={'targets':house['targets'],'location':house['location']}
+            check=house.get('scene') or {'targets':house['targets'],'location':house['location']}
             await self.validate_light_review(proposal,check)
             answer=gateway.request(proposal)
             if answer['status'] not in ('immediate_action','requires_confirmation'):
                 return result(answer,status='forbidden')
             names=[row[1] for row in check['targets']]
-            summary='Turn off: '+', '.join(names)
+            summary=self.light_summary(check)
+            preview=({'lights':names,'brightness_pct':check['level']} if check.get('goal') else {'lights_to_turn_off':names})
             return self.pending(state,'home',{'token':answer.get('token'),'proposal':proposal,
-                'light_review':check,'preview':{'lights_to_turn_off':names,'changed':False}},summary)
+                'light_review':check,'preview':{**preview,'changed':False}},summary)
         answer=gateway.request(proposal)
         if answer['status']=='immediate_action':
             self.mark_lock_dispatch_attempt(state,proposal)
@@ -532,6 +620,14 @@ class ActionTools:
 
     async def validate_light_review(self,proposal,check):
         self.sources.require_household()
+        if check.get('goal'):
+            if (type(check['level'])!=int or not 1<=check['level']<=100
+                    or (proposal.domain,proposal.service)!=('light','turn_on')
+                    or proposal.service_data!={'brightness_pct':check['level']}
+                    or tuple(x[0] for x in check['targets'])!=proposal.entity_ids
+                    or await self.lighting_room(check['area'])!=check['targets']):
+                raise ToolError('selection_changed','The room has changed. Review a fresh suggestion first.')
+            return
         service=getattr(self.container,'situational_intelligence',None)
         if (not current_calendar_access.get().write or not service or not service.policy.enabled
                 or (proposal.domain,proposal.service)!=('light','turn_off') or proposal.service_data
@@ -598,8 +694,11 @@ class ActionTools:
         if kind=='home' and payload.get('light_review'):
             last=state.last_answer or {}
             if (not last.get('host_review_displayed') or last.get('reviewed_pending_handles')!=[handle]
-                    or row['summary']!='Turn off: '+', '.join(item[1] for item in payload['light_review']['targets'])):
+                    or row['summary']!=self.light_summary(payload['light_review'])):
                 raise ToolError('review_required','Review the exact light names again first.')
+            check=payload['light_review']
+            if check.get('goal') and check['key']!=self.reaction_key(state,check['area'],check['goal']):
+                raise ToolError('selection_changed','Review this setting again in the current context.')
             await self.validate_light_review(payload['proposal'],payload['light_review'])
         # Do not retry a potentially committed operation after an interrupted
         # reply. Store the sending state before any side effect.
@@ -663,6 +762,24 @@ class ActionTools:
                 if not state.turn.get('primary_focus_enabled'):
                     raise
                 return self.uncertain_home_confirmation()
+            check=payload.get('light_review') or {}
+            if check.get('goal'):
+                verified=False
+                if done.get('status')=='success' and not done.get('failed'):
+                    for delay in (0,0.25,0.5):
+                        await asyncio.sleep(delay)
+                        try:
+                            lamps=await self.lighting_room(check['area'])
+                        except (TimeoutError,ToolError,OSError):
+                            break
+                        if (lamps and [v[:2] for v in lamps]==[v[:2] for v in check['targets']]
+                                and all(v[2]=='on' and type(v[3])==int and abs(v[3]-check['level']*255/100)<=1 for v in lamps)):
+                            verified=True
+                            break
+                if verified:
+                    self.record_lighting_choice(state,check,True)
+                done={'status':'success' if verified else 'uncertain','verified':verified,
+                      'reviewed':row['summary'],'automatic_retry':False}
             out=self.home_receipt(state,payload['proposal'],done)
         elif kind=='reminder':
             reminder=self.container.personal_reminders
@@ -719,6 +836,11 @@ class ActionTools:
         if handle not in state.pending:
             raise ToolError('unknown_pending','No matching pending proposal exists in this conversation')
         row=state.pending[handle]
+        check=row['payload'].get('light_review') or {}
+        last=state.last_answer or {}
+        if (check.get('goal') and row['binding']==state.binding and row['expires']>self.owner.clock()
+                and last.get('host_review_displayed') and last.get('reviewed_pending_handles')==[handle]):
+            self.record_lighting_choice(state,check,False)
         if row['kind']=='routine_draft':
             self.container.contextual_routines.cancel_draft(row['payload']['token'])
         state.pending.pop(handle)

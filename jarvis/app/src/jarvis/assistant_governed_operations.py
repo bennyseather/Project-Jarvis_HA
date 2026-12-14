@@ -518,6 +518,12 @@ def is_retained_replacement(operation,proposal):
 
 def admission_focus(operation,proposal):
     """Give Qwen the criteria for the operation it already selected."""
+    if operation=='lighting_suggestion' and proposal.get('preview_only'):
+        return ('Only a conversational suggestion. Use requested for a present movie-watching goal in the '
+                'specified room or a request for room lighting ideas. The user need not ask for lighting or give '
+                'a number when stating a movie goal. No action or change will occur. '
+                'For a revision require an explicit replacement percentage. Reject other rooms, hypothetical, '
+                'negative, conditional, future or unrelated requests. Approval is a separate turn.')
     if operation=='assistant_settings' and proposal.get('setting')=='pending_suggestions':
         return ('Only unqualified feedback on the displayed suggestion is supported. Return proposal_mismatch if the '
                 'current user request itself names a location or device, a clock time, date or delay amount. '
@@ -536,7 +542,7 @@ def admission_focus(operation,proposal):
                 'Require the stated percentage, area and household scope. Reject a personal or guest preference, '
                 'a conflicted or corrected value, an example, an instruction to set the lights, or a refusal to retain it.')
     if operation=='action_cancel' and proposal.get('reviewed_kind')=='light_review':
-        return ('The user just saw one lights-off preview. No or an explicit rejection means discard that '
+        return ('The user just saw one lighting preview. No or an explicit rejection means discard that '
                 'pending preview only. No lights will change. Reject unrelated, hypothetical or conditional instructions.')
     if operation=='action_cancel' and proposal.get('reviewed_kind')=='routine_draft':
         return ('The user just saw one pending automation draft request. Explicit rejection or a request '

@@ -1,3 +1,7 @@
+## 0.45.187
+
+- Offer room lighting for movie night, revise brightness before approval, verify each light and adapt future suggestions to feedback.
+
 ## 0.45.186
 
 - Warm only the primary assistant, separate personal lighting advice from shared preferences and offer routine suggestions after recent room motion.
