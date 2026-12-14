@@ -1,3 +1,7 @@
+## 0.45.185
+
+- Use exact verified light names on each page and retain context for follow-up advice.
+
 ## 0.45.184
 
 - Keep whole-house follow-ups in scope when no room or floor is named.

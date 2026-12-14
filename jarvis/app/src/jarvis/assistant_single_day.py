@@ -316,10 +316,19 @@ def bind_routine_followup(turn, last):
 HOME_CHECKS=('home_overview','recent_changes','bedtime_check','routine_advice')
 
 
+def rewritten_light_context(house,read,answer):
+    """Retain a read scope only. Repeat the page if a rewrite lost any names."""
+    context={**house,'lamps':[]}
+    items=read['data']['items']
+    if 'offset' in context and ', '.join(items) not in answer.splitlines():
+        context['offset']=max(0,context['offset']-len(items))
+    return context
+
+
 def household_followup(provider,context,draft,deadline,context_tokens):
     house=draft['house_context']
     tools=['ordinary','lights_on','unknown_devices','exceptions','routine_advice','bedtime_check','home_overview']
-    if house.get('offset'):tools.append('next_page')
+    if 'offset' in house:tools.append('next_page')
     access=current_calendar_access.get()
     if (access.actor and access.write and not house['partial'] and house['lamps']
             and house['scope'] in ('lights_on','home_overview','bedtime_check')):
@@ -428,7 +437,20 @@ def home_writer_request(state):
     rule=('In a short natural sentence describe only the observed issues and lights left on, naming devices and '
           'their present states. Skip empty categories. Avoid headings, actions and guarantees about the home.')
     if facts['scope'] in ('lights_on','unknown_devices','exceptions'):
-        rule=('Name every item on this page, stating its current status. For lights_on explicitly say these lights are on. unknown_devices '
+        if facts['scope']=='lights_on' and facts['items']:
+            # Bind the exact page to this read. Device names are display data, not
+            # model instructions. Qwen supplies the status and continuation wording.
+            more=bool(facts['remaining'])
+            fields={'intro':{'type':'string','minLength':1,'maxLength':100}}
+            if more:fields['offer']={'type':'string','minLength':1,'maxLength':90}
+            prompt=('Introduce a verified list of lights that are on now. Use a short heading that explicitly states '
+                    'the on status, with no counts or names. The checked list is inserted automatically. '
+                    'Do not imply a change or claim completeness. Use the requested language.')
+            if facts['partial']:prompt+=' State that coverage is partial.'
+            if more:prompt+=' For offer, ask whether to list the next lights.'
+            frames=[{'role':'system','content':prompt},{'role':'user','content':language}]
+            return frames,object_schema(fields),handle,language,tuple(facts['items'])
+        rule=('Name every item on this page, stating its current status. unknown_devices '
               'means unverified. Give the remaining count if positive and only offer more when a page is available. '
               'If empty report no matches. If partial, say the check is incomplete. No actions or suggestions.')
     elif facts['scope']=='recent_changes':
@@ -775,6 +797,14 @@ class AgendaCoordinator(AssistantCoordinator):
                 and delivery.get('handle') in last.get('evidence_handles',[])
                 and delivery.get('fingerprint')==digest(last.get('answer'))):
             last['observed_house']=state.turn['observed_house']
+        elif (last and not last.get('clarification') and state.turn.get('home_check')=='lights_on'
+                and state.turn.get('observed_house') and not state.effects):
+            # A verified rewrite can still ground a follow-up read. Never transfer
+            # authority to propose a change from a rewritten list.
+            reads=state.turn.get('outcome_observations',[])
+            if (len(reads)==1 and reads[0].get('tool')=='home_read' and reads[0].get('status')=='ok'
+                    and reads[0].get('evidence_handle') in last.get('evidence_handles',[])):
+                last['observed_house']=rewritten_light_context(state.turn['observed_house'],reads[0],last['answer'])
         if (last and not last.get('clarification') and state.turn.get('suggestion_ref')
                 and delivery.get('handle') in last.get('evidence_handles',[])
                 and delivery.get('fingerprint')==digest(last.get('answer'))):
@@ -1940,7 +1970,11 @@ class AgendaProvider(LocalFirstReasoningProvider):
                 reply, _, _ = invoke(self,frames,shape,seconds=min(4,remaining(deadline)),
                                      tokens=96,context_tokens=kwargs['context_tokens'])
                 validate(reply,shape)
-                if len(writer)==5:
+                if writer is home_writer and len(writer)==5:
+                    lines=[reply['intro'].strip(),', '.join(writer[4])]
+                    if 'offer' in reply:lines.append(reply['offer'].strip())
+                    reply={'answer':'\n'.join(lines)}
+                elif len(writer)==5:
                     reply={'answer':routine_page_reply(reply,writer[4])}
                 if reply['answer'].strip():
                     parameters = offered['reply_with_sources']

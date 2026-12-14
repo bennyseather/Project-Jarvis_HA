@@ -291,6 +291,37 @@ class OperationTests(unittest.IsolatedAsyncioTestCase):
         data=await details('unknown_devices',{'location':'room: Other'})
         self.assertEqual(data['items'],['window5'])
 
+    async def test_rewritten_lights_next_repeats_omitted_names(self):
+        from jarvis.assistant_single_day import rewritten_light_context
+        now=datetime(2026,12,7,19).astimezone()
+        c=self.f.c
+        rows,_=home_fixture(c,self.addCleanup,lambda:now,self.f.client)
+        self.f.a.now=lambda:now
+        extra=['light.desk'+str(n) for n in range(6)]
+        c.proactive_allowed_entities+=tuple(extra)
+        c.situational_intelligence._assembler._reads=frozenset(c.proactive_allowed_entities)
+        rows.extend(dict(entity_id=e,state='on',attributes={'friendly_name':e.split('.')[1]}) for e in extra)
+        async def page(context):
+            self.turn('Next')
+            self.state.turn.update(home_check='lights_on',house_context=context)
+            return await self.call('home_read',{'entity_handles':[]})
+        first=await page({})
+        house=self.state.turn['observed_house']
+        items=first['data']['items']
+        incomplete=rewritten_light_context(house,first,', '.join(items[:-1]))
+        self.assertFalse(incomplete['lamps'])
+        from jarvis.assistant_single_day import household_followup
+        from time import monotonic
+        draft={'house_context':dict(incomplete,previous=', '.join(items[:-1]))}
+        with patch('jarvis.assistant_single_day.invoke',return_value=(
+                {'tool':'next_page','location':'same','language':'en-GB'},None,None)) as model:
+            household_followup(None,{'current_user_request':'Next'},draft,monotonic()+5,16384)
+        self.assertIn('next_page',model.call_args.args[2]['properties']['tool']['enum'])
+        self.assertEqual(draft['home_check'],'lights_on')
+        self.assertEqual((await page(draft['house_context']))['data']['items'],items)
+        complete=rewritten_light_context(house,first,', '.join(items))
+        self.assertEqual(len((await page(complete))['data']['items']),2)
+
     async def test_home_checks_are_read_only(self):
         from datetime import timedelta
         now=datetime(2026,12,7,19).astimezone()
