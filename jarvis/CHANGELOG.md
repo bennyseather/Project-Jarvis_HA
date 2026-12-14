@@ -1,3 +1,7 @@
+## 0.45.188
+
+- Prioritise conversations at startup, offer household plans for leaving, relaxing and bedtime, and use repeated lighting choices for the selected activity.
+
 ## 0.45.187
 
 - Offer room lighting for movie night, revise brightness before approval, verify each light and adapt future suggestions to feedback.

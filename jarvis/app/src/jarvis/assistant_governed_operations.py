@@ -519,9 +519,9 @@ def is_retained_replacement(operation,proposal):
 def admission_focus(operation,proposal):
     """Give Qwen the criteria for the operation it already selected."""
     if operation=='lighting_suggestion' and proposal.get('preview_only'):
-        return ('Only a conversational suggestion. Use requested for a present movie-watching goal in the '
+        return ('Only a conversational suggestion. Use requested for a present movie, relaxation or bedtime goal in the '
                 'specified room or a request for room lighting ideas. The user need not ask for lighting or give '
-                'a number when stating a movie goal. No action or change will occur. '
+                'a number when stating such a goal. No action or change will occur. '
                 'For a revision require an explicit replacement percentage. Reject other rooms, hypothetical, '
                 'negative, conditional, future or unrelated requests. Approval is a separate turn.')
     if operation=='assistant_settings' and proposal.get('setting')=='pending_suggestions':

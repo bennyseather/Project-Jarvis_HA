@@ -544,10 +544,16 @@ class ActionTools:
         db=self.owner.store.db
         row=db.execute("SELECT value FROM assistant_state WHERE key='room_light_feedback'").fetchone()
         ledger=json.loads(row[0]) if row else {}
-        recent=ledger.pop(key,[])
+        today=self.owner.now().astimezone(ZoneInfo('Europe/Oslo')).date()
+        cutoff=(today-timedelta(days=45)).isoformat()
+        history=ledger.pop(key,[])
+        # Undated .187 observations have no verifiable age. Keep the original
+        # history within the storage bound, but never treat it as recent.
+        recent=[x for x in history if cutoff<x.get('day','')<=today.isoformat()]
         if decision:
-            recent=(recent+[decision])[-6:]
-            ledger[key]=recent
+            event={**decision,'day':today.isoformat()}
+            recent=(recent+[event])[-32:]
+            ledger[key]=(history+[event])[-32:]
             with db:
                 db.execute("INSERT OR REPLACE INTO assistant_state VALUES ('room_light_feedback',?)",
                            (json.dumps(dict(list(ledger.items())[-64:])),))
@@ -557,8 +563,21 @@ class ActionTools:
         level=accepted[-1] if accepted else None
         if not recent[-1]['accepted'] and level==recent[-1]['level']:
             level=None
-        return {'latest':recent[-1],'last_verified_percent':level,'confirmed_count':accepted.count(level),
+        days={}
+        for item in recent:
+            value=item['level']
+            if not item['accepted']:
+                days.pop(value,None)
+            elif item.get('day'):
+                days.setdefault(value,set()).add(item['day'])
+        habitual=[value for value,dates in days.items() if len(dates)>=3]
+        result={'latest':{k:recent[-1][k] for k in ('accepted','level','revised')},
+                'last_verified_percent':level,'confirmed_count':accepted.count(level),
                 'avoid_percent':None if recent[-1]['accepted'] else recent[-1]['level']}
+        if habitual:
+            best=max(habitual,key=lambda value:(len(days[value]),max(days[value])))
+            result.update(usual_percent=best,verified_days=len(days[best]))
+        return result
 
     def record_lighting_choice(self,state,check,accepted):
         if (check.get('goal') and current_calendar_access.get().write

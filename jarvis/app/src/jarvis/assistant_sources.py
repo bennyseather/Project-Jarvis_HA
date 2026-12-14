@@ -1070,7 +1070,7 @@ class SourceTools:
             self.require_household()
             scope=state.turn['home_check']
             service=getattr(self.container,'situational_intelligence',None)
-            if (a!={'entity_handles':[]} or scope not in {'home_overview','recent_changes','bedtime_check','routine_advice','lights_on','unknown_devices','exceptions'}
+            if (a!={'entity_handles':[]} or scope not in {'home_overview','recent_changes','bedtime_check','leaving_check','relax_check','routine_advice','lights_on','unknown_devices','exceptions'}
                     or not service or not service.policy.enabled):
                 raise ToolError('home_check_unavailable','No permitted whole-home check is available.',status='unavailable')
             rows=await asyncio.wait_for(self.container.home_assistant.get_states(),10)
@@ -1078,6 +1078,11 @@ class SourceTools:
             stewardship=getattr(self.container,'stewardship',None)
             mode=stewardship.current_mode(now) if stewardship else None
             data,snapshot=service.household_check(rows,self.allowed,now,scope,mode)
+            if scope in ('bedtime_check','leaving_check','relax_check'):
+                playing=sorted(e.friendly_name[:80] for e in snapshot.entities
+                               if e.domain=='media_player' and e.entity_id in self.allowed and e.state=='playing')
+                if playing:
+                    data.update(playing_examples=playing[:3],playing_count=len(playing))
             if scope!='recent_changes':
                 follow=state.turn.get('house_context') or {}
                 location=follow.get('location') if scope in {'lights_on','unknown_devices','exceptions'} else None

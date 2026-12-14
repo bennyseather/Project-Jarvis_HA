@@ -4,7 +4,7 @@ No bookings, reminder delivery, device actions or self-deployment.
 Opted-in football updates use only silent HA written notifications.
 The existing authenticated HA boundary and action confirmation remain authoritative.
 """
-import asyncio,json,re,time
+import asyncio,json,re,time,threading
 from collections import OrderedDict
 from datetime import datetime,timezone
 from pathlib import Path
@@ -36,10 +36,22 @@ class CompanionPolicy:
    temp=self.path.with_name(self.path.name+'.new');temp.write_text(json.dumps(self.data,indent=2)+'\n',encoding='utf-8');temp.chmod(0o600);temp.replace(self.path)
 
 class BackgroundReasoning:
- def __init__(self,owner,provider):self.owner,self.provider=owner,provider
+ def __init__(self,owner,provider):
+  self.owner,self.provider=owner,provider
+  self.primary=getattr(getattr(provider,'policy',None),'assistant_profile',None)=='qwen9b_primary_v10'
+  self.slot=threading.Lock()
  def reason_local(self,**kwargs):
   if self.owner.foreground:return {'status':'unavailable','message':'Foreground conversation has priority'}
-  return self.provider.reason_local(**kwargs)
+  if not self.primary:return self.provider.reason_local(**kwargs)
+  # The inference may outlive a cancelled asyncio worker. Keep the slot until
+  # the actual transport finishes, and never queue scans behind a conversation.
+  if not self.slot.acquire(blocking=False):
+   return {'status':'unavailable','message':'Background model busy'}
+  try:
+   if self.owner.foreground or self.owner.clock()-self.owner.last_activity<10:
+    return {'status':'unavailable','message':'Foreground conversation has priority'}
+   return self.provider.reason_local(**kwargs)
+  finally:self.slot.release()
 
 class Companion:
  def __init__(self,container,policy,*,store=None,now=None,clock=time.monotonic):
@@ -120,13 +132,21 @@ class Companion:
   self.foreground+=1;self.last_activity=self.clock();self.agenda.interrupt();self.followups.interrupt();self.development.interrupt()
  def leave(self):self.foreground=max(0,self.foreground-1);self.last_activity=self.clock()
  def start(self):
-  if self.task is None:self.task=asyncio.create_task(self.run())
-  self.agenda.start();self.followups.start();self.football.start();self.development.start()
+  if self.task is not None:return
+  self.football.start()
+  self.task=asyncio.create_task(self._start_background())
+ async def _start_background(self):
+  if self.background.primary:
+   # Reserve the first minute for model loading and interactive requests.
+   await asyncio.sleep(60)
+  self.agenda.start();self.followups.start();self.development.start()
+  await self.run()
  async def close(self):
+  if self.task:self.task.cancel()
   if hasattr(self,'coordinator'):await self.coordinator.close()
   await self.agenda.close();await self.followups.close();await self.football.close();await self.development.close()
   if self.task:
-   self.task.cancel();await asyncio.gather(self.task,return_exceptions=True)
+   await asyncio.gather(self.task,return_exceptions=True)
   self.store.close()
  async def run(self):
   while True:

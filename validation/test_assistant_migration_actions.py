@@ -304,6 +304,66 @@ class OperationTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(action.lighting_reactions(action.reaction_key(self.state,'study','movie')))
             self.assertEqual(len(self.gate.calls),1)
 
+    def test_activity_preferences_count_distinct_days_age_and_rejection(self):
+        from datetime import timedelta
+        from jarvis.assistant_actions import ActionTools
+        action=ActionTools(self.f.a,self.tools.sources)
+        day=datetime(2026,12,10,19,tzinfo=timezone.utc)
+        legacy=[{'accepted':False,'level':19,'revised':False}]
+        db=self.f.a.store.db
+        with db:
+            db.execute("INSERT OR REPLACE INTO assistant_state VALUES ('room_light_feedback',?)",
+                       (json.dumps({'key':legacy}),))
+        self.f.a.now=lambda:day
+        self.assertEqual(action.lighting_reactions('key'),{})
+        self.f.a.now=lambda:day+timedelta(days=46)
+        self.assertEqual(action.lighting_reactions('key'),{})
+        self.assertEqual(json.loads(db.execute("SELECT value FROM assistant_state WHERE key='room_light_feedback'").fetchone()[0])['key'],legacy)
+        def vote(offset,pct,accepted=True):
+            self.f.a.now=lambda:day+timedelta(days=offset)
+            return action.lighting_reactions('key',dict(level=pct,accepted=accepted,revised=False))
+        for _ in range(3):
+            self.assertNotIn('usual_percent',vote(0,22))
+        self.assertNotIn('usual_percent',vote(1,22))
+        self.assertEqual(vote(2,22)['verified_days'],3)
+        self.assertEqual(vote(3,31)['usual_percent'],22)
+        self.assertNotIn('usual_percent',vote(4,22,False))
+        self.assertNotIn('usual_percent',vote(5,22))
+        self.assertEqual(vote(5,22,False)['avoid_percent'],22)
+        self.f.a.now=lambda:day+timedelta(days=51)
+        self.assertEqual(action.lighting_reactions('key'),{})
+
+    async def test_startup_reserves_primary_for_foreground(self):
+        import asyncio
+        from jarvis.companion import Companion,BackgroundReasoning
+        owner=SimpleNamespace(clock=lambda:80.,last_activity=0.,foreground=0,
+            agenda=Mock(),followups=Mock(),development=Mock(),run=AsyncMock())
+        model=Mock(policy=SimpleNamespace(assistant_profile='qwen9b_primary_v10'))
+        owner.background=BackgroundReasoning(owner,model)
+        paused=asyncio.Event()
+        ready=asyncio.Event()
+        async def delay(seconds):
+            self.assertEqual(seconds,60)
+            paused.set()
+            await ready.wait()
+        with patch('jarvis.companion.asyncio.sleep',delay):
+            job=asyncio.create_task(Companion._start_background(owner))
+            await paused.wait()
+            owner.agenda.start.assert_not_called()
+            owner.followups.start.assert_not_called()
+            ready.set()
+            await job
+        owner.agenda.start.assert_called_once()
+        owner.run.assert_awaited_once()
+        owner.foreground=1
+        self.assertEqual(owner.background.reason_local()['status'],'unavailable')
+        owner.foreground=0
+        with owner.background.slot:
+            self.assertEqual(owner.background.reason_local()['status'],'unavailable')
+        model.reason_local.assert_not_called()
+        owner.background.reason_local()
+        model.reason_local.assert_called_once()
+
     def test_primary_warm_only(self):
         from jarvis.providers.local_first_provider import LocalReasoningPolicy
         from jarvis.assistant_single_day import provider_class

@@ -820,7 +820,12 @@ class JarvisApplication:
         self.container.logger.info("Provider startup checks are connectivity-only.")
         local_provider = self.container.local_reasoning_provider
         if local_provider is not None:
-            asyncio.create_task(asyncio.to_thread(local_provider.warm))
+            if getattr(getattr(local_provider, "policy", None), "assistant_profile", None) == "qwen9b_primary_v10":
+                # The bridge starts after this bounded local check. Avoid racing its
+                # first request against the model load. No user query is replayed.
+                await asyncio.to_thread(local_provider.warm)
+            else:
+                asyncio.create_task(asyncio.to_thread(local_provider.warm))
 
     async def handle_request(
         self,
