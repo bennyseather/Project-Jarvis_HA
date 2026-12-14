@@ -313,6 +313,7 @@ def bind_routine_followup(turn, last):
         last['routine_page'] = turn['routine_page']
 
 
+PLAN_TOOLS={'preview_bedtime_plan':'bedtime','preview_leaving_plan':'leaving'}
 HOME_CHECKS=('home_overview','recent_changes','bedtime_check','leaving_check','relax_check','routine_advice')
 ROOM_PREVIEWS={'preview_movie_lighting':'movie','preview_room_lighting':'lighting',
                'preview_relax_lighting':'relax','preview_bedtime_lighting':'bedtime'}
@@ -327,9 +328,24 @@ def rewritten_light_context(house,read,answer):
     return context
 
 
+def calculate_turn(provider,context,phrases,language,deadline,context_tokens):
+    calc_schema = calculator_schema(phrases)
+    frames = [{'role':'system','content':'You are Jarvis. For a single standalone calculation with two explicit integers, select the operation and copy each operand phrase exactly from the request. Identify any remaining work beyond the sum: a separate instruction only about reply language is reply_language_only. Any additional question, action, reminder or lookup is other_work and requires decline. For reply_lead_in write only the optional words before the calculated number, such as The result is. The host inserts the number once. Use an empty lead-in for a bare number.'},
+              {'role':'user','content':json.dumps({'request':context['current_user_request'],'reply_language':language})}]
+    calc, _, _ = invoke(provider, frames, calc_schema, seconds=min(4,remaining(deadline)), tokens=110, context_tokens=context_tokens)
+    validate(calc, calc_schema)
+    if calc['operation'] != 'decline' and sorted((calc['left_phrase'], calc['right_phrase'])) == sorted(phrases):
+        return calculator_goal(calc, context, language)
+
+
 def household_followup(provider,context,draft,deadline,context_tokens):
     house=draft['house_context']
     tools=['ordinary','lights_on','unknown_devices','exceptions','routine_advice','bedtime_check','home_overview']
+    bookmarks=draft.get('bookmarks',{})
+    tools.extend(('recent_changes','relax_check','leaving_check'))
+    if bookmarks:tools.append('resume_earlier_check')
+    phrases=operand_phrases(context['current_user_request'])
+    if phrases:tools.append('calculator')
     if 'offset' in house:tools.append('next_page')
     access=current_calendar_access.get()
     if (access.actor and access.write and not house['partial'] and house['lamps']
@@ -354,9 +370,20 @@ def household_followup(provider,context,draft,deadline,context_tokens):
         'Use ordinary for ambiguity, unrelated tasks, named individual devices, exclusions, conditions, negations or other changes.'},
         {'role':'user','content':json.dumps({'previous':house['previous'],'permitted_locations':named,
           'request':context['current_user_request']},ensure_ascii=False)}]
+    if bookmarks:
+        frames[0]['content']+=(' For a return to an earlier topic use resume_earlier_check to check '+bookmarks['scope']+
+            ' again with fresh data. Only resume for an unambiguous read-only return, never approval or changes.')
+    if phrases:frames[0]['content']+=' Use calculator for a standalone arithmetic question.'
     plan,_,_=invoke(provider,frames,shape,seconds=min(4,remaining(deadline)),tokens=64,context_tokens=context_tokens)
     validate(plan,shape)
     op,place=plan['tool'],plan['location']
+    if op=='calculator':
+        return calculate_turn(provider,context,phrases,plan['language'],deadline,context_tokens)
+    if op=='resume_earlier_check':
+        if place!='same' or named:return
+        op=bookmarks['scope']
+        house.clear()
+        house['location']=bookmarks['location']
     if op=='ordinary' or (op in ('lights_on','unknown_devices','exceptions','preview_lights_off') and place=='unmatched'):return
     if op=='next_page':
         op=house['scope']
@@ -389,13 +416,18 @@ def household_followup(provider,context,draft,deadline,context_tokens):
 
 def offer_suggestions(draft, shape, frames):
     if draft.get('offer_home_check'):
-        shape['oneOf'].append(object_schema({'tool':choice(*HOME_CHECKS),
+        plans=PLAN_TOOLS if draft.get('offer_plan') else ()
+        shape['oneOf'].append(object_schema({'tool':choice(*HOME_CHECKS,*plans),
                                             'language':choice('en-GB','nb-NO','nn-NO')}))
-        frames[0]['content']+=(' For a read-only whole-house status check choose home_overview. For recent changes or '
+        frames[0]['content']+=(' For a read-only whole-house status check or a simple arrival like "I am home" choose home_overview. For recent changes or '
             'anything unusual since leaving choose recent_changes. For getting ready for bed choose bedtime_check. '
             'For heading out now or a plan before leaving choose leaving_check. For unwinding at home choose relax_check. '
             'Choose routine_advice for a suggestion based on the current devices and learned routine. '
             'Never use these for actions, specific devices or rooms, or a list of learned routines.')
+        if plans:
+            frames[0]['content']+=(' For a simple statement like "I am going to bed" or "I am leaving home now" '
+                'choose preview_bedtime_plan or preview_leaving_plan to offer switching off active lights and media '
+                'and checking windows, subject to approval. For questions about what to check use the read-only check instead.')
     if draft.get('offer_suggestions'):
         shape['oneOf'].append(object_schema({'tool':choice('pending_suggestions'),
                                             'language':choice('en-GB','nb-NO','nn-NO')}))
@@ -404,10 +436,11 @@ def offer_suggestions(draft, shape, frames):
 
 def suggestion_plan(draft, plan, request):
     op=plan['tool']
-    if op in HOME_CHECKS:
-        draft['home_check']=op
+    if op in HOME_CHECKS or op in PLAN_TOOLS:
+        draft['home_check']=PLAN_TOOLS[op]+'_check' if op in PLAN_TOOLS else op
         goals,trace=scoped_agenda(plan['language'],request,{'kind':'none'})
         trace.update(single_day_agenda=False,home_check=True,primary_required_input_families=[['live_home_states']])
+        if op in PLAN_TOOLS:trace['household_preview']=PLAN_TOOLS[op]
         return goals,trace
     if op in ('snooze_suggestion','suppress_suggestion') and plan['named_device_room_date_or_duration'].strip():
         op='suggestion_limits'
@@ -492,6 +525,8 @@ def home_writer_request(state):
         elif facts['unknown_count']:
             rule+=' Name unavailable devices as unverified.'
     if facts.get('optional_suggestion'):
+        if facts['optional_suggestion'].get('personal_verified_days'):
+            rule+=' Offer the user their usual personal brightness as advice if relevant. No change was made. '
         if facts['optional_suggestion'].get('recent_motion_in_room'):
             rule+=' Mention recent motion without guessing who is in the room. '
         rule+=(' State both current device states as facts. Then suggest the usual next step of turning on the '
@@ -658,6 +693,21 @@ def lighting_preview_plan(draft,scene,plan,request):
 
 
 class AgendaCoordinator(AssistantCoordinator):
+    async def resolve_household_preview(self,declaration,trace):
+        # Only fetch after Qwen selected a plan. With nothing to review, retain
+        # its read-only household check and do not offer an approval.
+        from jarvis.assistant_actions import ActionTools
+        try:
+            plan=await ActionTools(self.owner,self.tools.sources).household_plan(trace['household_preview'])
+        except (ToolError,TimeoutError,OSError):
+            return
+        if not plan:return
+        draft=agenda_draft.get()
+        draft['house_context']={'targets':plan['targets'],'plan':plan}
+        declaration['goals'][0].update(work_need='governed_operation',evidence_need='operation_results')
+        trace.update(home_check=False,house_context=True,primary_required_input_families=[[]],
+                     primary_governed_choices=['home_command'])
+
     async def lighting_choices(self,state,area):
         from jarvis.assistant_actions import ActionTools
         action=ActionTools(self.owner,self.tools.sources)
@@ -695,10 +745,26 @@ class AgendaCoordinator(AssistantCoordinator):
         home=getattr(self.owner.container,'situational_intelligence',None)
         if eligible and home and home.policy.enabled and access.read:
             draft['offer_home_check']=True
+            policy=getattr(self.owner.container,'compound_orchestration_policy',None)
+            draft['offer_plan']=bool(policy and policy.enabled and access.actor and access.write
+                                     and getattr(self.owner.container,'home_assistant_action_gateway',None))
         if (home and home.policy.enabled and access.actor and access.read and last.get('observed_house')
                 and last.get('clock',0)+300>self.owner.clock() and not state.pending and not state.awaiting
                 and not state.tasks and not last.get('clarification')):
             draft['house_context']={**last['observed_house'],'previous':last['answer'][:420]}
+        # One interrupted, read-only topic. No replay of old answers, entities,
+        # approvals or results, even if a subsequent question is ambiguous.
+        from jarvis.household_speaker import current_speaker
+        identity=(state.binding,state.introduced,current_speaker.get().member_id,self.owner.profile._data['revision'])
+        bookmark=getattr(state,'house_bookmark',None)
+        if (not home or not home.policy.enabled or not access.actor or not access.read or state.pending
+                or state.awaiting or state.tasks or not last or last.get('clarification') or not bookmark
+                or bookmark['identity']!=identity or bookmark['until']<=self.owner.clock()):
+            state.house_bookmark=None
+        elif not last.get('observed_house') or last['observed_house']['scope']!=bookmark['scope']:
+            draft['bookmarks']=bookmark
+            draft.setdefault('house_context',dict(previous='',lamps=[],places=[],partial=True,location=None,scope=''))
+        state.turn['read_identity']=identity
         if manager and manager.policy.enabled and access.read and not state.pending and not state.awaiting:
             if eligible:
                 draft['offer_suggestions']=True
@@ -755,6 +821,7 @@ class AgendaCoordinator(AssistantCoordinator):
             draft['review_kind']=state.pending[reviewed[0]]['kind']
             pending=state.pending[reviewed[0]]
             check=pending['payload'].get('light_review') or {}
+            if check.get('plan'):draft['plan_review']=True
             if check.get('goal') and last.get('host_review_displayed') and last.get('reviewed_pending_handles')==reviewed:
                 draft['scene_review']=check
                 levels=adaptive.brightness_values(text)
@@ -762,7 +829,7 @@ class AgendaCoordinator(AssistantCoordinator):
                     draft['replacement_level']=int(levels[0])
         draft_token = agenda_draft.set(draft if eligible or resume or prior or previous_prep or draft.get('reviewed_report') or draft.get('packing_offer') or draft.get('routine_refs') or draft.get('suggestion_ref') or draft.get('house_context') else None)
         calculated = {}
-        math_token = calculation_slot.set(calculated if eligible else None)
+        math_token = calculation_slot.set(calculated if eligible or draft.get('house_context') else None)
         try:
             await super().understand_outcomes(text, history, bootstrap, state)
         finally:
@@ -835,6 +902,8 @@ class AgendaCoordinator(AssistantCoordinator):
                 'domain':'light','service':'turn_off','service_data':{}}
             if scene:=state.turn['house_context'].get('scene'):
                 state.turn['light_review'].update(service='turn_on',service_data={'brightness_pct':scene['level']})
+            if plan:=state.turn['house_context'].get('plan'):
+                state.turn['light_review'].update(domain='household',service='preview_'+plan['plan'])
         if state.turn.get('routine_summary') and draft.get('routine_target'):
             state.turn['routine_target']=draft['routine_target']
             state.turn['routine_preview_selected']=draft.get('routine_preview_selected',False)
@@ -871,6 +940,12 @@ class AgendaCoordinator(AssistantCoordinator):
             if (len(reads)==1 and reads[0].get('tool')=='home_read' and reads[0].get('status')=='ok'
                     and reads[0].get('evidence_handle') in last.get('evidence_handles',[])):
                 last['observed_house']=rewritten_light_context(state.turn['observed_house'],reads[0],last['answer'])
+        if state.pending or state.effects or not last or last.get('clarification'):
+            state.house_bookmark=None
+        elif (observed:=last.get('observed_house')) and state.turn.get('read_identity'):
+            if observed['scope'] in ('bedtime_check','leaving_check','relax_check','home_overview') or not getattr(state,'house_bookmark',None):
+                state.house_bookmark=dict(identity=state.turn['read_identity'],until=self.owner.clock()+600,
+                    scope=observed['scope'],location=observed.get('location'))
         if (last and not last.get('clarification') and state.turn.get('suggestion_ref')
                 and delivery.get('handle') in last.get('evidence_handles',[])
                 and delivery.get('fingerprint')==digest(last.get('answer'))):
@@ -903,6 +978,7 @@ class AgendaCoordinator(AssistantCoordinator):
             for key,p in state.pending.items():
                 if p['created_turn_id']==state.turn.get('id') and p['payload'].get('light_review'):
                     kind='room' if p['payload']['light_review'].get('goal') else 'home'
+                    if p['payload']['light_review'].get('plan'):kind='plan'
                     options['routine_review']=(key,None,p['summary'],state.turn['request_plan']['reply_language'],kind)
         if state.turn.get('home_check') and current_calendar_access.get().read and not state.effects:
             if 'home_read' in exposed and not state.turn.get('outcome_observations'):
@@ -966,6 +1042,7 @@ class AgendaCoordinator(AssistantCoordinator):
             if state.pending.get(pending,{}).get('kind')=='home' and state.pending[pending]['payload'].get('light_review'):
                 state.turn['light_decision']=state.pending[pending]['summary']
                 state.turn['room_decision']=bool(state.pending[pending]['payload']['light_review'].get('goal'))
+                state.turn['plan_decision']=bool(state.pending[pending]['payload']['light_review'].get('plan'))
             if cancelling and 'action_cancel' in exposed and pending in self.tools.confirmable_pending(state):
                 options['cancel_routine']={'pending_or_job_handle':pending}
             elif not cancelling and 'action_confirm' in exposed and pending in self.tools.confirmable_pending(state):
@@ -978,6 +1055,8 @@ class AgendaCoordinator(AssistantCoordinator):
                     decision='light_cancelled' if cancelling else 'lights_off'
                     if state.turn.get('room_decision'):
                         decision='room_cancelled' if cancelling else 'room_verified'
+                    if state.turn.get('plan_decision'):
+                        decision='plan_cancelled' if cancelling else 'plan_verified'
                     options['routine_receipt']=(decision,state.turn['request_plan']['reply_language'],state.turn['light_decision'])
                     return options
                 if receipt.get('effect')=='dated_report_saved' and receipt.get('status')=='confirmed':
@@ -1180,6 +1259,7 @@ class AgendaProvider(LocalFirstReasoningProvider):
             shape=object_schema({'tool':choice(*tools),'language':choice('en-GB','nb-NO','nn-NO')})
             topic={'routine_forget':'routine removal','routine_draft':'disabled automation draft (save only, never enable)',
                    'home':'reviewed lights-off proposal','planning_report':'dated preparation update'}[draft['review_kind']]
+            if draft.get('plan_review'):topic='reviewed household plan'
             rule=('Choose action_cancel when the user says no or asks to cancel this proposal. Choose ordinary for revisions, questions, ambiguity or additional tasks.'
                   if is_draft else 'Choose ordinary for revisions, questions, cancellations, ambiguity or additional tasks.')
             frames=[{'role':'system','content':f'One {topic} was shown for review. Choose action_confirm only for an explicit unconditional approval of this exact update. '+rule},
@@ -1457,15 +1537,8 @@ class AgendaProvider(LocalFirstReasoningProvider):
                 phrases = operand_phrases(context['current_user_request'])
                 if not phrases:
                     return ordinary(context, schema, remaining(deadline), context_tokens)
-                calc_schema = calculator_schema(phrases)
-                frames = [{'role':'system','content':'You are Jarvis. For a single standalone calculation with two explicit integers, select the operation and copy each operand phrase exactly from the request. Identify any remaining work beyond the sum: a separate instruction only about reply language is reply_language_only. Any additional question, action, reminder or lookup is other_work and requires decline. For reply_lead_in write only the optional words before the calculated number, such as The result is. The host inserts the number once. Use an empty lead-in for a bare number.'},
-                          {'role':'user','content':json.dumps({'request':context['current_user_request'],'reply_language':plan['reply_language']})}]
-                calc, _, _ = invoke(self, frames, calc_schema, seconds=min(4,remaining(deadline)), tokens=110, context_tokens=context_tokens)
-                validate(calc, calc_schema)
-                if calc['operation'] != 'decline' and sorted((calc['left_phrase'], calc['right_phrase'])) == sorted(phrases):
-                    found = calculator_goal(calc, context, plan['reply_language'])
-                    if found:
-                        return found
+                found=calculate_turn(self,context,phrases,plan['reply_language'],deadline,context_tokens)
+                if found:return found
             target = speaker_member if plan['member'] == 'current_speaker' else (
                 plan['member'] if plan['member'] in named else None)
             if (not target and plan['next_tool'] in ('ask_calendar_member','calendar_lookup')
@@ -1749,7 +1822,7 @@ class AgendaProvider(LocalFirstReasoningProvider):
             # A failed shortcut cannot establish whose facts to read. Let the existing
             # missing-speaker workflow ask for the name with the remaining time.
             return self._missing_preference_subject(context, None, draft)
-        if plan['tool'] in ('pending_suggestions',*HOME_CHECKS):
+        if plan['tool'] in ('pending_suggestions',*HOME_CHECKS,*PLAN_TOOLS):
             return suggestion_plan(draft,plan,context['current_user_request'])
         if plan['tool'] != 'ask_user':
             return None
@@ -1813,7 +1886,7 @@ class AgendaProvider(LocalFirstReasoningProvider):
             validate(plan,shape)
         except (ToolError, ValueError, TimeoutError):
             return None
-        if plan['tool'] in ('pending_suggestions',*HOME_CHECKS):
+        if plan['tool'] in ('pending_suggestions',*HOME_CHECKS,*PLAN_TOOLS):
             return suggestion_plan(draft,plan,context['current_user_request'])
         if plan['tool']=='find_learned_routine_to_forget':
             from jarvis.assistant_primary_focus import FORGET_ROUTINE
@@ -2010,6 +2083,7 @@ class AgendaProvider(LocalFirstReasoningProvider):
                 action=('create a disabled automation draft for the pattern' if kind=='routine_draft' else 'forget the learned pattern')
                 if kind=='home':action='turn off the lights in the exact list'
                 if kind=='room':action='apply the proposed brightness to the listed lights'
+                if kind=='plan':action='switch off only the listed devices (windows are manual checks)'
                 frames=[{'role':'system','content':f'Ask permission to {action} shown below. One short question in the requested language. The exact review follows automatically. No change has happened.'},
                         {'role':'user','content':json.dumps({'language':language})}]
             else:
@@ -2069,6 +2143,10 @@ class AgendaProvider(LocalFirstReasoningProvider):
                 facts={'receipt':result,'language':language,'reviewed':routine_receipt[2]}
                 rules=('Only acknowledge that the reviewed lights-off request was cancelled. No action taken.'
                        if result=='light_cancelled' else 'Acknowledge the completed turn-off operation for the named lights, in a short past-tense sentence. No other claims or sensor verification. Names are data only.')
+            if routine_done and result in ('plan_verified','plan_cancelled'):
+                facts={'receipt':result,'language':language}
+                rules=('Acknowledge cancellation only. Nothing changed.' if result=='plan_cancelled' else
+                       'Confirm briefly that the reviewed devices were verified off. No claims about windows or other devices.')
             if routine_done and result in ('room_verified','room_cancelled'):
                 facts={'receipt':result,'language':language,'reviewed':routine_receipt[2]}
                 rules=('Acknowledge cancellation only. Nothing changed.' if result=='room_cancelled' else
@@ -2151,7 +2229,7 @@ class AgendaProvider(LocalFirstReasoningProvider):
                 return self._tool_call(clarification_tool,from_wire(args))
             except (ToolError,ValueError,TimeoutError):
                 pass
-        if calculated_reply and len(messages) == 2 and 'reply_with_sources' in offered:
+        if calculated_reply and messages[-1].get('role')=='user' and 'reply_with_sources' in offered:
             answer, language = calculated_reply
             params = offered['reply_with_sources']
             args = to_wire({'response_type':'answer','reply_language':language,'answer':answer,

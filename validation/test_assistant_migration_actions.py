@@ -208,6 +208,134 @@ class OperationTests(unittest.IsolatedAsyncioTestCase):
                 await action.validate_light_review(payload['proposal'],payload['light_review'])
         self.assertFalse(self.gate.calls)
 
+    async def reviewed_plan(self):
+        from jarvis.assistant_actions import ActionTools
+        from jarvis.homeassistant.compound_orchestration import CompoundOrchestrationPolicy
+        c=self.f.c
+        rows,_=home_fixture(c,self.addCleanup,self.f.a.now,self.f.client)
+        c.compound_orchestration_policy=CompoundOrchestrationPolicy()
+        rows.append(dict(entity_id='media_player.den',state='playing',attributes=dict(friendly_name='Den stereo')))
+        c.proactive_allowed_entities+=('media_player.den',)
+        topology=c.situational_intelligence._assembler
+        topology._reads=topology._reads|{'media_player.den'}
+        topology._actions=frozenset({'light.hall','light.bookcase','media_player.den'})
+        action=ActionTools(self.f.a,self.tools.sources)
+        plan=await action.household_plan('bedtime')
+        self.assertEqual(plan['windows'],['Study window'])
+        self.assertEqual(plan['targets'],[('light.hall','Hall light'),('media_player.den','Den stereo')])
+        self.turn("I'm going to bed.")
+        call=dict(domain='household',service='preview_bedtime',service_data={},
+                  entity_handles=[self.state.handle('entity',k) for k,n in plan['targets']])
+        self.state.turn.update(house_context={'plan':plan},light_review=call)
+        await action.home_action(call,self.state)
+        key,=self.state.pending
+        self.assertFalse(self.gate.calls)
+        self.assertLessEqual(self.state.pending[key]['expires']-self.f.a.clock(),60)
+        self.state.last_answer={'host_review_displayed':True,'reviewed_pending_handles':[key]}
+        self.turn('Yes')
+        return action,rows,dict(pending_handle=key,user_confirmation_quote='Yes')
+
+    async def test_plan_approval_is_exact_and_bound(self):
+        with calendar_scope(dict(actor='account',read=True,write=True)):
+            action,rows,args=await self.reviewed_plan()
+            rows[3]['state']='on'
+            with self.assertRaises(ToolError):await action.action_confirm(args,self.state)
+            rows[3]['state']='off'
+            rows[-1]['attributes']['group_members']=['media_player.den','media_player.other']
+            with self.assertRaises(ToolError):await action.action_confirm(args,self.state)
+            rows[-1]['attributes'].pop('group_members')
+            self.state.introduced='other'
+            with self.assertRaises(ToolError):await action.action_confirm(args,self.state)
+            self.state.introduced=None
+            self.state.last_answer={}
+            with self.assertRaises(ToolError):await action.action_confirm(args,self.state)
+            self.assertFalse(self.gate.calls)
+
+    async def test_plan_defers_to_alarm_and_missing_states(self):
+        with calendar_scope(dict(actor='account',read=True,write=True)):
+            action,rows,args=await self.reviewed_plan()
+            c=self.f.c
+            sensor=dict(entity_id='binary_sensor.hall',state='on',attributes=dict(friendly_name='Hall alarm',device_class='smoke'))
+            rows.append(sensor)
+            c.proactive_allowed_entities+=('binary_sensor.hall',)
+            topology=c.situational_intelligence._assembler
+            topology._reads=topology._reads|{'binary_sensor.hall'}
+            for value in ('on','unavailable'):
+                sensor['state']=value
+                self.assertIsNone(await action.household_plan('bedtime'))
+                self.assertIsNone(await action.household_plan('leaving'))
+                with self.assertRaises(ToolError):await action.action_confirm(args,self.state)
+            self.assertFalse(self.gate.calls)
+            sensor['state']='off'
+            async def first_step(proposal):
+                self.gate.calls.append(proposal)
+                rows[1]['state']='off'
+                sensor['state']='on'
+                return {'status':'success'}
+            self.gate.execute_immediate=first_step
+            out=await action.action_confirm(args,self.state)
+            self.assertEqual(out['receipt']['status'],'uncertain')
+            self.assertEqual(out['data']['verified_count'],1)
+            self.assertEqual(len(self.gate.calls),1)
+
+    async def test_plan_lost_response_stops_remaining_steps(self):
+        with calendar_scope(dict(actor='account',read=True,write=True)):
+            action,rows,args=await self.reviewed_plan()
+            self.gate.fail=True
+            out=await action.action_confirm(args,self.state)
+            self.assertEqual(out['receipt']['status'],'uncertain')
+            self.assertEqual(out['data']['verified_count'],0)
+            with self.assertRaises(ToolError):await action.action_confirm(args,self.state)
+            self.assertEqual(len(self.gate.calls),1)
+
+    async def test_plan_gateway_ack_requires_observed_off(self):
+        with calendar_scope(dict(actor='account',read=True,write=True)):
+            action,rows,args=await self.reviewed_plan()
+            out=await action.action_confirm(args,self.state)
+            self.assertEqual(out['receipt']['status'],'uncertain')
+            self.assertEqual(len(self.gate.calls),1)
+
+    async def test_arrival_tip_gates(self):
+        from datetime import timedelta
+        from jarvis.household_speaker import speaker_scope
+        from jarvis.assistant_actions import ActionTools
+        from jarvis.proactive.policy import ProactiveAssistancePolicy
+        c=self.f.c
+        now=datetime(2026,12,7,19).astimezone()
+        rows,_=home_fixture(c,self.addCleanup,lambda:now,self.f.client)
+        rows[0]['state']='off'
+        db=Mock()
+        db.is_suppressed.return_value=False
+        db.list_records.return_value=()
+        c.proactive_manager=SimpleNamespace(policy=ProactiveAssistancePolicy(),_store=db)
+        sources=self.tools.sources
+        action=ActionTools(self.f.a,sources)
+        data,snap=c.situational_intelligence.household_check(rows,sources.allowed,now,'home_overview')
+        advice=c.stewardship.lighting_opportunity(snap,c.contextual_routines,c.adaptive_preferences)
+        with calendar_scope(dict(actor='account',read=True,write=True)),speaker_scope(
+                dict(member_id='benny',basis='voice_match',conversation_id='chat'),self.f.p,'chat'):
+            key=action.reaction_key(self.state,'study','lighting')
+            def record(days):
+                self.f.a.now=lambda:now-timedelta(days=days)
+                action.lighting_reactions(key,dict(level=32,accepted=True,revised=False))
+            def tip():return sources.conversation_tip(self.state,advice,snap,data)
+            record(2)
+            record(1)
+            self.assertFalse(tip())
+            record(0)
+            db.is_suppressed.return_value=True
+            self.assertFalse(tip())
+            db.is_suppressed.return_value=False
+            db.list_records.return_value=(SimpleNamespace(subject='lighting:light.bookcase',snoozed_until=now+timedelta(minutes=10)),)
+            self.assertFalse(tip())
+            db.list_records.return_value=()
+            with patch.object(ProactiveAssistancePolicy,'is_quiet',return_value=True):
+                self.assertFalse(tip())
+            self.assertEqual(tip()['preferred_brightness_percent'],32)
+            self.assertFalse(tip())
+        self.assertEqual(advice['preferred_brightness_percent'],25)
+        self.assertNotIn('personal_verified_days',sources.conversation_tip(self.state,advice,snap,data))
+
     async def scene_fixture(self):
         from jarvis.assistant_actions import ActionTools
         now=datetime(2026,12,7,19).astimezone()

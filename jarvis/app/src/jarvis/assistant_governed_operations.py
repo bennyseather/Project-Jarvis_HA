@@ -518,6 +518,10 @@ def is_retained_replacement(operation,proposal):
 
 def admission_focus(operation,proposal):
     """Give Qwen the criteria for the operation it already selected."""
+    if operation=='household_suggestion' and proposal.get('preview_only'):
+        return ('A preview only. A current statement of going to bed or leaving home now requests a suggestion '
+                'for this goal even without a device command. Approval comes later. Reject a status question, '
+                'a named room, exclusions, conditions, hypothetical, future, negative or unrelated requests.')
     if operation=='lighting_suggestion' and proposal.get('preview_only'):
         return ('Only a conversational suggestion. Use requested for a present movie, relaxation or bedtime goal in the '
                 'specified room or a request for room lighting ideas. The user need not ask for lighting or give '

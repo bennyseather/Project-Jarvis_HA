@@ -1,3 +1,7 @@
+## 0.45.189
+
+- Review lights and media together before approval, resume an interrupted household check with fresh facts, and suggest personal lighting in context.
+
 ## 0.45.188
 
 - Prioritise conversations at startup, offer household plans for leaving, relaxing and bedtime, and use repeated lighting choices for the selected activity.

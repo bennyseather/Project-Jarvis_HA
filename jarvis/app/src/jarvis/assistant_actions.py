@@ -587,10 +587,88 @@ class ActionTools:
 
     @staticmethod
     def light_summary(check):
+        if check.get('plan'):
+            return '\n'.join(['Turn off '+key.split('.')[0].replace('_',' ')+': '+name
+                              for key,name in check['targets']]+
+                             ['Open window (check manually): '+name for name in check['windows']])
         names=', '.join(item[1] for item in check['targets'])
         if check.get('goal'):
             return f"{check['area']} — {names} → {check['level']}%"
         return 'Turn off: '+names
+
+    async def household_plan(self,goal):
+        """A bounded review of individually controllable devices, never a scene or group."""
+        self.write_access()
+        policy=getattr(self.container,'compound_orchestration_policy',None)
+        home=getattr(self.container,'situational_intelligence',None)
+        guard=getattr(self.container,'stewardship',None)
+        if (goal not in ('bedtime','leaving') or not current_calendar_access.get().actor
+                or not policy or not policy.enabled or not home or not home.policy.enabled or not guard):
+            return
+        rows=await asyncio.wait_for(self.container.home_assistant.get_states(),2)
+        now=self.owner.now()
+        mode=guard.current_mode(now)
+        if mode and (mode.name!='home' or mode.lights_off or mode.presence_simulation):
+            return
+        allowed=self.sources.allowed
+        facts,snapshot=home.household_check(rows,allowed,now,'home_overview',mode)
+        if facts['partial']:
+            return
+        targets=[]
+        windows=[]
+        for e in sorted(snapshot.entities,key=lambda v:v.entity_id):
+            if e.entity_id not in allowed:
+                continue
+            if e.domain=='binary_sensor' and e.device_class=='window' and e.state=='on':
+                windows.append(e.friendly_name)
+            elif (e.action_allowed and (e.domain,e.state) in {('light','on'),('media_player','playing')}
+                    and 'entity_id' not in e.attributes and not e.attributes.get('is_volume_muted')
+                    and e.attributes.get('group_members') in (None,[],[e.entity_id])
+                    and not (mode and e.entity_id in mode.excluded_entities)
+                    and guard._manual.get(e.entity_id,now)<=now):
+                targets.append((e.entity_id,e.friendly_name))
+        # Only open windows have an explicit manual step. Any other issue
+        # (including an alarm beyond the displayed page) needs the full check.
+        # Use the untruncated totals here, at approval and between actions.
+        if facts['unknown_count'] or facts['exception_count']!=len(windows):
+            return
+        names=windows+[name for _,name in targets]
+        if (not 0<len(targets)<=min(policy.maximum_actions,6) or len(windows)>4
+                or len(set(n.casefold() for n in names))!=len(names)
+                or any(not re.fullmatch(r"[\w .()'-]{1,48}",n) for n in names)):
+            return
+        check={'plan':goal,'targets':targets,'windows':windows}
+        summary=self.light_summary(check)
+        if len(summary)<=400 and redact_data(summary)==summary:
+            return check
+
+    async def apply_household_plan(self,payload):
+        check=payload['light_review']
+        gateway=self.container.home_assistant_action_gateway
+        verified=[]
+        try:
+            for index,(proposal,token) in enumerate(payload['steps']):
+                # A later step never runs after a failed or unverified earlier step.
+                if index and await self.household_plan(check['plan'])!={**check,'targets':check['targets'][index:]}:
+                    break
+                done=await (gateway.confirm(token,proposal) if token else gateway.execute_immediate(proposal))
+                if done.get('status')!='success' or done.get('failed') or done.get('completion_pending'):
+                    break
+                key=proposal.entity_ids[0]
+                for delay in (0,.2,.5):
+                    if delay:await asyncio.sleep(delay)
+                    rows=await asyncio.wait_for(self.container.home_assistant.get_states(),2)
+                    if key in self.sources.allowed and [r.get('state') for r in rows if r.get('entity_id')==key]==['off']:
+                        verified.append(key)
+                        break
+                else:
+                    break
+        except Exception:
+            # Dispatch may already have happened. Never retry on a lost response.
+            pass
+        return {'verified_count':len(verified),'reviewed_count':len(check['targets']),
+                'status':'success' if len(verified)==len(check['targets']) else 'uncertain',
+                'automatic_retry':False}
 
     def home_action_preflight(self, a, state):
         """Validate call arguments without admission, dispatch or effect tracking."""
@@ -599,8 +677,14 @@ class ActionTools:
         entities=tuple(state.get(h,'entity') for h in a['entity_handles'])
         if (state.turn.get('light_review') and state.turn['light_review']!=a
                 or not state.turn.get('light_review') and any(
-                    p['payload'].get('light_review',{}).get('goal') for p in state.pending.values())):
+                    any(p['payload'].get('light_review',{}).get(k) for k in ('goal','plan')) for p in state.pending.values())):
             raise ToolError('review_required','Review the exact adjustment before dispatch.',status='forbidden')
+        plan=(state.turn.get('house_context') or {}).get('plan')
+        if plan or a['domain']=='household':
+            if (not plan or not state.turn.get('light_review') or a['domain']!='household'
+                    or a['service']!='preview_'+plan['plan'] or a['service_data']
+                    or entities!=tuple(row[0] for row in plan['targets'])):
+                raise ToolError('review_required','Review a new plan first.',status='forbidden')
         if not entities or not set(entities)<=self.sources.allowed:
             raise ToolError('target_forbidden','Choose authorised discovered entities',status='forbidden')
         if set(a['service_data'])&{'target','entity_id','device_id','area_id','floor_id','label_id'}:
@@ -613,6 +697,22 @@ class ActionTools:
     async def home_action(self, a, state):
         from jarvis.models.home_assistant_gateway import HomeAssistantActionProposal
         entities,gateway=self.home_action_preflight(a,state)
+        if a['domain']=='household':
+            check=state.turn['house_context']['plan']
+            summary=self.light_summary(check)
+            steps=[]
+            for key,name in check['targets']:
+                step=HomeAssistantActionProposal(key.split('.')[0],'turn_off',(key,),{},'Turn off '+name)
+                answer=gateway.request(step)
+                if answer['status']!='immediate_action' and not (answer['status']=='requires_confirmation' and answer.get('token')):
+                    return result(answer,status='forbidden')
+                steps.append((step,answer.get('token')))
+            reviewer=(current_calendar_access.get().actor,current_speaker.get().member_id,state.introduced)
+            review=self.pending(state,'home',{'steps':steps,'light_review':check,'reviewer':reviewer,
+                                             'preview':{'changed':False}},summary)
+            row=next(iter(state.pending.values()))
+            row['expires']=min(row['expires'],self.owner.clock()+self.container.compound_orchestration_policy.confirmation_ttl_seconds)
+            return review
         data=a['service_data']
         proposal=HomeAssistantActionProposal(a['domain'],a['service'],entities,data,
                     a['domain']+'.'+a['service']+' for '+', '.join(entities))
@@ -718,7 +818,16 @@ class ActionTools:
             check=payload['light_review']
             if check.get('goal') and check['key']!=self.reaction_key(state,check['area'],check['goal']):
                 raise ToolError('selection_changed','Review this setting again in the current context.')
-            await self.validate_light_review(payload['proposal'],payload['light_review'])
+            if check.get('plan'):
+                from jarvis.models.home_assistant_gateway import HomeAssistantActionProposal
+                expected=[HomeAssistantActionProposal(k.split('.')[0],'turn_off',(k,),{},'Turn off '+n)
+                          for k,n in check['targets']]
+                if (payload['reviewer']!=(current_calendar_access.get().actor,current_speaker.get().member_id,state.introduced)
+                        or [p for p,_ in payload['steps']]!=expected or await self.household_plan(check['plan'])!=check
+                        or row['expires']<=self.owner.clock()):
+                    raise ToolError('selection_changed','The plan changed. Review a new plan first.')
+            else:
+                await self.validate_light_review(payload['proposal'],payload['light_review'])
         # Do not retry a potentially committed operation after an interrupted
         # reply. Store the sending state before any side effect.
         journal_key='assistant_operation:'+digest([state.binding[:3],handle])
@@ -769,6 +878,9 @@ class ActionTools:
         elif kind=='household':
             done=self.owner.profile._edits.handle('confirm household change',payload['owner'])
             out=self.receipt(state,'household_change',done,status='confirmed' if done.get('status')=='success' else 'uncertain')
+        elif kind=='home' and payload.get('steps'):
+            done=await self.apply_household_plan(payload)
+            out=self.receipt(state,'home_action',done,status='confirmed' if done['status']=='success' else 'uncertain')
         elif kind=='home':
             self.mark_lock_dispatch_attempt(state,payload['proposal'])
             try:

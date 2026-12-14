@@ -32,6 +32,7 @@ class SourceTools:
         self.owner, self.container, self.profile = owner, owner.container, owner.profile
         self.inference = inference
         self.note_cache = OrderedDict()
+        self.tip_cooldowns = OrderedDict()
 
     def request_time(self,state):
         value=state.turn.get('requested_at')
@@ -1065,6 +1066,41 @@ class SourceTools:
             status='ok' if page else 'ok_empty',coverage={'total':len(found),'truncated':bool(cursor),
                 'scope':'Permitted entity catalogue matching these filters; not a device-state or availability read.'})
 
+    def conversation_tip(self,state,advice,snapshot,data):
+        """Personalise only in this conversation. Never enqueue or publish personal choices."""
+        from jarvis.assistant_actions import ActionTools
+        from jarvis.household_speaker import current_speaker
+        manager=getattr(self.container,'proactive_manager',None)
+        if not manager:return advice
+        now=snapshot.captured_at
+        if not manager.policy.enabled or manager.policy.is_quiet(now):
+            return
+        lights=[e for e in snapshot.entities if e.domain=='light' and e.friendly_name[:80]==advice['usually_switched_on_next']
+                and (e.area_name or '').casefold()==advice['area'] and e.state=='off']
+        if len(lights)!=1:return
+        subject='lighting:'+lights[0].entity_id
+        if manager._store.is_suppressed(subject) or any(
+                r.subject==subject and (r.snoozed_until and r.snoozed_until>now or r.delivered_channels and r.expires_at>now)
+                for r in manager._store.list_records()):
+            return
+        action=ActionTools(self.owner,self)
+        if not current_speaker.get().member_id or not action.lighting_member(state):
+            return advice
+        key=action.reaction_key(state,advice['area'],'lighting')
+        if not key:return advice
+        history=action.lighting_reactions(key)
+        if not history:return advice
+        if (data['partial'] or data['exception_count'] or data['unknown_count'] or history['avoid_percent']
+                or self.tip_cooldowns.get(key,now)>now):
+            return
+        level=history.get('usual_percent')
+        if not level or level!=history['last_verified_percent']:return
+        # Reserve the slot before yielding to inference, including concurrent chats.
+        self.tip_cooldowns[key]=now+timedelta(minutes=manager.policy.cooldown_minutes)
+        self.tip_cooldowns.move_to_end(key)
+        if len(self.tip_cooldowns)>64:self.tip_cooldowns.popitem(last=False)
+        return {**advice,'preferred_brightness_percent':level,'personal_verified_days':history['verified_days']}
+
     async def home_read(self, a, state):
         if state.turn.get('home_check'):
             self.require_household()
@@ -1106,6 +1142,8 @@ class SourceTools:
                 advice=stewardship.lighting_opportunity(snapshot,
                     getattr(self.container,'contextual_routines',None),
                     getattr(self.container,'adaptive_preferences',None),states=rows if not data.get('partial') and not data.get('exception_count') else ())
+                if advice and scope=='home_overview':
+                    advice=self.conversation_tip(state,advice,snapshot,data)
                 if advice:
                     data['optional_suggestion']=advice
             return result(data,sources=[self.source('home_assistant',digest(data))])
