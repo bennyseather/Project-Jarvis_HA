@@ -1,3 +1,7 @@
+## 0.45.184
+
+- Keep whole-house follow-ups in scope when no room or floor is named.
+
 ## 0.45.183
 
 - Recheck household details by room or floor, review lights before switching them off, and suggest learned lighting preferences with quiet hours and repeat controls.
