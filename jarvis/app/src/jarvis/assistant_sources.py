@@ -1106,7 +1106,7 @@ class SourceTools:
             self.require_household()
             scope=state.turn['home_check']
             service=getattr(self.container,'situational_intelligence',None)
-            if (a!={'entity_handles':[]} or scope not in {'home_overview','recent_changes','bedtime_check','leaving_check','relax_check','routine_advice','lights_on','unknown_devices','exceptions'}
+            if (a!={'entity_handles':[]} or scope not in {'home_overview','recent_changes','bedtime_check','leaving_check','relax_check','routine_advice','lights_on','unknown_devices','exceptions','unfinished_devices'}
                     or not service or not service.policy.enabled):
                 raise ToolError('home_check_unavailable','No permitted whole-home check is available.',status='unavailable')
             rows=await asyncio.wait_for(self.container.home_assistant.get_states(),10)
@@ -1114,6 +1114,20 @@ class SourceTools:
             stewardship=getattr(self.container,'stewardship',None)
             mode=stewardship.current_mode(now) if stewardship else None
             data,snapshot=service.household_check(rows,self.allowed,now,scope,mode)
+            if scope=='unfinished_devices':
+                targets=(state.turn.get('house_context') or {}).get('recheck_targets')
+                if not targets or any(key not in self.allowed for key,_ in targets):
+                    raise ToolError('home_forbidden','The earlier selection is no longer available.',status='forbidden')
+                current=snapshot.entity_map()
+                statuses=[]
+                for key,name in targets:
+                    device=current.get(key)
+                    value=device.state if device and device.friendly_name==name else 'unverified'
+                    statuses.append([name,value if value in ('off','on','playing','paused','idle') else 'unverified'])
+                alerts=[row for row in data['exceptions'] if row[1].endswith('sensor active')]
+                facts={'scope':scope,'unfinished_devices':statuses,'active_safety_warnings':alerts,
+                       'all_off':all(v=='off' for n,v in statuses),'new_preview_available':False}
+                return result(facts,sources=[self.source('home_assistant',digest(facts))])
             if scope in ('bedtime_check','leaving_check','relax_check'):
                 playing=sorted(e.friendly_name[:80] for e in snapshot.entities
                                if e.domain=='media_player' and e.entity_id in self.allowed and e.state=='playing')

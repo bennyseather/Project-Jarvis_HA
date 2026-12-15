@@ -519,6 +519,15 @@ def is_retained_replacement(operation,proposal):
 def admission_focus(operation,proposal):
     """Give Qwen the criteria for the operation it already selected."""
     if operation=='household_suggestion' and proposal.get('preview_only'):
+        if proposal.get('review_unfinished_devices'):
+            return ('A fresh check was just offered for unfinished devices. An unconditional yes, request to '
+                    'recheck or retry the unfinished items means requested. No device will change. Reject '
+                    'other targets, negation, conditions, unrelated questions and additional tasks.')
+        if proposal.get('leave_on'):
+            return ('Check only whether the user wants the device in leave_on to stay on. '
+                    'For example "Yes but keep the desk lamp on" means requested for Desk lamp. '
+                    'Reject ambiguity, different devices, conditions, extra actions or multiple exclusions. '
+                    'Nothing runs until separate approval.')
         return ('A preview only. A current statement of going to bed or leaving home now requests a suggestion '
                 'for this goal even without a device command. Approval comes later. Reject a status question, '
                 'a named room, exclusions, conditions, hypothetical, future, negative or unrelated requests.')
@@ -545,6 +554,9 @@ def admission_focus(operation,proposal):
                 'household likes the proposed brightness in that room. Repeated mentions are evidence. '
                 'Require the stated percentage, area and household scope. Reject a personal or guest preference, '
                 'a conflicted or corrected value, an example, an instruction to set the lights, or a refusal to retain it.')
+    if operation=='action_cancel' and proposal.get('reviewed_kind')=='plan_preference':
+        return ('An explicit no to remembering the displayed preference discards only that suggestion. '
+                'No device changes. Reject unrelated, hypothetical or conditional instructions.')
     if operation=='action_cancel' and proposal.get('reviewed_kind')=='light_review':
         return ('The user just saw one lighting preview. No or an explicit rejection means discard that '
                 'pending preview only. No lights will change. Reject unrelated, hypothetical or conditional instructions.')

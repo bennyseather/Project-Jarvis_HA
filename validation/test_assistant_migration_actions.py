@@ -235,6 +235,103 @@ class OperationTests(unittest.IsolatedAsyncioTestCase):
         self.turn('Yes')
         return action,rows,dict(pending_handle=key,user_confirmation_quote='Yes')
 
+    async def test_unfinished_device_read_is_scoped_and_keeps_alerts(self):
+        with calendar_scope(dict(actor='account',read=True,write=True)):
+            action,rows,args=await self.reviewed_plan()
+            self.turn('Please recheck')
+            self.state.turn.update(home_check='unfinished_devices',
+                                   house_context={'recheck_targets':[('media_player.den','Den stereo')]})
+            for status in ('off','playing'):
+                rows[-1]['state']=status
+                rows[3]['state']='on'
+                if status=='playing':
+                    rows[0]['attributes']['device_class']='smoke'
+                data=(await action.sources.home_read({'entity_handles':[]},self.state))['data']
+                self.assertEqual(data['unfinished_devices'],[['Den stereo',status]])
+                self.assertEqual(data['all_off'],status=='off')
+                self.assertEqual(bool(data['active_safety_warnings']),status=='playing')
+                self.assertNotIn('Bookcase',str(data))
+            self.assertFalse(self.gate.calls)
+
+    async def test_revised_plan_requires_a_fresh_exact_approval(self):
+        with calendar_scope(dict(actor='account',read=True,write=True)):
+            action,rows,args=await self.reviewed_plan()
+            plan=await action.household_plan('bedtime')
+            old=args['pending_handle']
+            self.turn('Yes, but leave the hall light on.')
+            with self.assertRaises(ToolError):await action.action_confirm(args,self.state)
+            adjusted=action.revise_plan(self.state,plan,old,0)
+            self.assertEqual(adjusted['keep'],[('light.hall','Hall light')])
+            self.assertEqual(adjusted['targets'],[('media_player.den','Den stereo')])
+            call=dict(domain='household',service='preview_bedtime',service_data={},
+                      entity_handles=[self.state.handle('entity','media_player.den')])
+            self.state.turn.update(house_context={'plan':adjusted},light_review=call)
+            await action.home_action(call,self.state)
+            self.assertNotIn(old,self.state.pending)
+            self.turn('Yes')
+            with self.assertRaises(ToolError):await action.action_confirm(args,self.state)
+            key,=self.state.pending
+            args['pending_handle']=key
+            with self.assertRaises(ToolError):await action.action_confirm(args,self.state)
+            self.state.last_answer={'host_review_displayed':True,'reviewed_pending_handles':[key]}
+            rows[3]['state']='on'
+            with self.assertRaises(ToolError):await action.action_confirm(args,self.state)
+            self.assertFalse(self.gate.calls)
+
+    async def test_plan_preference_needs_three_days_and_specific_consent(self):
+        from datetime import timedelta
+        from jarvis.household_speaker import speaker_scope
+        with calendar_scope(dict(actor='account',read=True,write=True)),speaker_scope(
+                dict(member_id='benny',basis='voice_match',conversation_id='chat'),self.f.p,'chat'):
+            action,rows,args=await self.reviewed_plan()
+            self.state.pending.clear()
+            plan=await action.household_plan('bedtime')
+            item=plan['targets'][0]
+            revised={**plan,'revision':item,'keep':[item],'targets':plan['targets'][1:]}
+            now=self.f.a.now()
+            for days in (50,2,2,1):
+                self.f.a.now=lambda:now-timedelta(days=days)
+                action.observe_plan(self.state,revised)
+                self.assertFalse(self.state.pending)
+            self.f.a.now=lambda:now
+            action.observe_plan(self.state,revised)
+            key,=self.state.pending
+            self.assertEqual(action.personalise_plan(self.state,plan),plan)
+            self.state.last_answer={'host_review_displayed':True,'reviewed_pending_handles':[key]}
+            args['pending_handle']=key
+            with calendar_scope(dict(actor='other',read=True,write=True)):
+                with self.assertRaises(ToolError):await action.action_confirm(args,self.state)
+            out=await action.action_confirm(args,self.state)
+            self.assertEqual(out['data']['operation'],'plan_preference')
+            self.assertEqual(action.personalise_plan(self.state,plan)['keep'],[item])
+            self.assertTrue(action.plan_conflict(self.state,plan))
+            self.assertNotIn('keep',action.personalise_plan(self.state,{**plan,'plan':'leaving'}))
+            with calendar_scope(dict(actor='other',read=True,write=True)):
+                self.assertEqual(action.personalise_plan(self.state,plan),plan)
+            self.f.a.store.forget()
+            self.assertFalse(action.plan_history())
+            self.assertFalse(self.gate.calls)
+
+    async def test_plan_preference_decline_discards_the_offer(self):
+        from datetime import timedelta
+        from jarvis.household_speaker import speaker_scope
+        with calendar_scope(dict(actor='account',read=True,write=True)),speaker_scope(
+                dict(member_id='benny',basis='voice_match',conversation_id='chat'),self.f.p,'chat'):
+            action,rows,args=await self.reviewed_plan()
+            self.state.pending.clear()
+            plan=await action.household_plan('bedtime')
+            now=self.f.a.now()
+            for days in (2,1,0):
+                self.f.a.now=lambda:now-timedelta(days=days)
+                action.observe_plan(self.state,{**plan,'revision':plan['targets'][0],'targets':plan['targets'][1:]})
+            key,=self.state.pending
+            self.state.last_answer={'host_review_displayed':True,'reviewed_pending_handles':[key]}
+            self.turn('No')
+            action.action_cancel(dict(pending_or_job_handle=key),self.state)
+            self.assertFalse(action.plan_history())
+            self.assertFalse(self.state.pending)
+            self.assertFalse(self.gate.calls)
+
     async def test_plan_approval_is_exact_and_bound(self):
         with calendar_scope(dict(actor='account',read=True,write=True)):
             action,rows,args=await self.reviewed_plan()
@@ -276,6 +373,9 @@ class OperationTests(unittest.IsolatedAsyncioTestCase):
             out=await action.action_confirm(args,self.state)
             self.assertEqual(out['receipt']['status'],'uncertain')
             self.assertEqual(out['data']['verified_count'],1)
+            self.assertEqual(out['data']['verified_off'],['Hall light'])
+            self.assertEqual(out['data']['not_attempted'],['Den stereo'])
+            self.assertEqual(out['data']['unverified'],[])
             self.assertEqual(len(self.gate.calls),1)
 
     async def test_plan_lost_response_stops_remaining_steps(self):
@@ -285,6 +385,8 @@ class OperationTests(unittest.IsolatedAsyncioTestCase):
             out=await action.action_confirm(args,self.state)
             self.assertEqual(out['receipt']['status'],'uncertain')
             self.assertEqual(out['data']['verified_count'],0)
+            self.assertEqual(out['data']['unverified'],['Hall light'])
+            self.assertEqual(out['data']['not_attempted'],['Den stereo'])
             with self.assertRaises(ToolError):await action.action_confirm(args,self.state)
             self.assertEqual(len(self.gate.calls),1)
 

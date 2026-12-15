@@ -1,3 +1,7 @@
+## 0.45.190
+
+- Revise household plans before approval, report each device outcome, recheck unfinished work on request and remember personal exceptions only with consent.
+
 ## 0.45.189
 
 - Review lights and media together before approval, resume an interrupted household check with fresh facts, and suggest personal lighting in context.

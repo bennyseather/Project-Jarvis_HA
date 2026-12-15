@@ -142,7 +142,7 @@ class AssistantCoordinator:
                     schema=self.request_schema(state),timeout_seconds=declaration_timeout,
                     context_tokens=getattr(self.provider,'assistant_context_tokens',16384))
                 if trace.get('household_preview'):
-                    await self.resolve_household_preview(declaration,trace)
+                    await self.resolve_household_preview(declaration,trace,state)
                 if generation!=state.generation:raise asyncio.CancelledError()
                 accept(declaration,state)
                 if getattr(self.provider,'assistant_primary_queries',False):
@@ -613,6 +613,10 @@ class AssistantCoordinator:
             proposal['entity_targets']=[state.get(h,'entity') for h in args['entity_handles']]
             if name=='home_action' and (plan:=(state.turn.get('house_context') or {}).get('plan')):
                 proposal={'preview_only':True,'household_goal':plan['plan'],'turn_off':proposal['entity_targets']}
+                if plan.get('revision'):
+                    proposal={'preview_only':True,'leave_on':plan['revision'][1]}
+                elif plan.get('recheck'):
+                    proposal={'preview_only':True,'review_unfinished_devices':True}
             if name=='home_action' and (scene:=(state.turn.get('house_context') or {}).get('scene')):
                 proposal={'preview_only':True,'room':scene['area'],'goal':scene['goal'],
                           'lights':[v[1] for v in scene['targets']],'suggested_percent':scene['level'],
@@ -620,6 +624,8 @@ class AssistantCoordinator:
         if name=='action_cancel':
             target=args.get('pending_or_job_handle')
             pending=state.pending.get(target)
+            if pending and pending['kind']=='plan_preference' and (state.last_answer or {}).get('reviewed_pending_handles')==[target]:
+                proposal.update(reviewed_kind='plan_preference',reviewed_change=pending['summary'])
             if (pending and pending['kind']=='home' and pending['payload'].get('light_review')
                     and (state.last_answer or {}).get('reviewed_pending_handles')==[target]):
                 proposal.update(reviewed_kind='light_review',reviewed_change=pending['summary'])
@@ -633,7 +639,8 @@ class AssistantCoordinator:
             home=pending.get('payload',{}).get('proposal') if pending.get('kind')=='home' else None
             if home and home.domain=='lock':
                 state.turn.setdefault('confirmation_lock_targets',[]).extend(home.entity_ids)
-            if (name=='action_confirm' and (home or pending.get('kind')=='home' and pending['payload'].get('steps')) and reviewed==[handle]
+            if (name=='action_confirm' and (home or pending.get('kind')=='plan_preference'
+                    or pending.get('kind')=='home' and pending['payload'].get('steps')) and reviewed==[handle]
                     and state.turn.get('primary_focus_enabled')):
                 from jarvis.assistant_actions import ActionTools
                 started=time.monotonic()
@@ -675,11 +682,12 @@ class AssistantCoordinator:
             if not callable(checker):raise ToolError('intent_check_unavailable','The proposed operation could not be checked against the original request',status='unavailable')
             started=time.monotonic()
             preview=name=='home_action' and proposal.get('preview_only') and (state.turn.get('house_context') or {}).get('scene')
-            plan_preview=name=='home_action' and proposal.get('preview_only') and proposal.get('household_goal')
+            plan_preview=name=='home_action' and proposal.get('preview_only') and (state.turn.get('house_context') or {}).get('plan')
             cached[key]=await self.inference(checker,request=state.turn['text'],operation='household_suggestion' if plan_preview else 'lighting_suggestion' if preview else name,proposal=proposal,
                 recent_user_statements=[{'text':r['text'],'recorded_at':r['recorded_at']} for r in state.utterances[-5:-1]],
                 trusted_now=self.owner.now().astimezone(ZoneInfo('Europe/Oslo')).isoformat(),
-                operation_description='Offer a household plan for review. No device action.' if plan_preview else
+                operation_description='Keep this device on. Leave it out of the shutdown plan.' if plan_preview and proposal.get('leave_on') else
+                    'Offer a household plan for review. No device action.' if plan_preview else
                     'Offer one room lighting suggestion. No device action.' if preview else
                     definition['function']['description'] if definition else '',timeout_seconds=12)
             state.last_trace.append({'operation_intent':name,'allowed':cached[key]['allowed'],'seconds':round(time.monotonic()-started,4)})

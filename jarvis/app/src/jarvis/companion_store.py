@@ -172,7 +172,9 @@ class CompanionStore:
                 if ids is None or any(q in source['text'] for q in quotes) or source.get('correct_memory') in {m['id'] for m in selected}:
                     self.db.execute('DELETE FROM assistant_capture_jobs WHERE id=?',(key,))
                 else:self.db.execute("UPDATE assistant_capture_jobs SET generation=?,state='queued' WHERE id=?",(generation,key))
-            if ids is None:self.db.execute('DELETE FROM assistant_processed')
+            if ids is None:
+                self.db.execute('DELETE FROM assistant_processed')
+                self.db.execute("DELETE FROM assistant_state WHERE key='plan_exclusions'")
         return len(selected)
     def job_counts(self):return dict(self.db.execute('SELECT state,count(*) FROM assistant_capture_jobs GROUP BY state').fetchall())
     def travel_input(self,key,source_hash):
