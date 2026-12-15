@@ -519,6 +519,12 @@ def is_retained_replacement(operation,proposal):
 def admission_focus(operation,proposal):
     """Give Qwen the criteria for the operation it already selected."""
     if operation=='household_suggestion' and proposal.get('preview_only'):
+        if proposal.get('period'):
+            return ('Check only the device and recurring days in this preview. Use requested when the user wants '
+                    'leave_on to stay on for the proposed period. For example "Only keep the desk lamp on during '
+                    'weekdays" requests leave_on Desk lamp, period weekdays. These day restrictions are explicit '
+                    'instructions. Reject other days, devices, extra tasks, one-off dates, negation or uncertainty. '
+                    'Nothing changes until separate approval.')
         if proposal.get('review_unfinished_devices'):
             return ('A fresh check was just offered for unfinished devices. An unconditional yes, request to '
                     'recheck or retry the unfinished items means requested. No device will change. Reject '

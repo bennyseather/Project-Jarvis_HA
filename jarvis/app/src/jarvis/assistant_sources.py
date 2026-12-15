@@ -1105,6 +1105,9 @@ class SourceTools:
         if state.turn.get('home_check'):
             self.require_household()
             scope=state.turn['home_check']
+            if scope=='plan_exception' and a=={'entity_handles':[]}:
+                facts={'scope':scope,'single_exception_verified':False}
+                return result(facts,sources=[self.source('home_assistant',digest(facts))])
             service=getattr(self.container,'situational_intelligence',None)
             if (a!={'entity_handles':[]} or scope not in {'home_overview','recent_changes','bedtime_check','leaving_check','relax_check','routine_advice','lights_on','unknown_devices','exceptions','unfinished_devices'}
                     or not service or not service.policy.enabled):

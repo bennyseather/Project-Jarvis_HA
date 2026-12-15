@@ -591,6 +591,7 @@ class ActionTools:
             return '\n'.join(['Turn off '+key.split('.')[0].replace('_',' ')+': '+name
                               for key,name in check['targets']]+
                              ['Leave unchanged: '+name for key,name in check.get('keep',())]+
+                              ['Playback and recent motion: '+area for area in check.get('active_rooms',())]+
                              ['Open window (check manually): '+name for name in check['windows']])
         names=', '.join(item[1] for item in check['targets'])
         if check.get('goal'):
@@ -639,6 +640,17 @@ class ActionTools:
                 or any(not re.fullmatch(r"[\w .()'-]{1,48}",n) for n in names)):
             return
         check={'plan':goal,'targets':targets,'windows':windows}
+        # Room activity is a reason to protect devices, never proof of identity.
+        entities=snapshot.entity_map()
+        permitted={k:e for k,e in entities.items() if k in allowed and not (mode and k in mode.excluded_entities)}
+        motion=guard._recent_motion(rows,permitted,now,by_area_id=True)
+        active={e.area_id:e.area_name for e in permitted.values()
+                if e.domain=='media_player' and e.state=='playing' and e.area_name and e.area_id in motion}
+        busy=[key for key,_ in targets if entities[key].area_id in active]
+        if busy:
+            rooms=sorted({active[entities[k].area_id] for k in busy})
+            if any(not re.fullmatch(r"[\w .()'-]{1,48}",area) for area in rooms):return
+            check.update(busy=busy,active_rooms=rooms)
         summary=self.light_summary(check)
         if len(summary)<=400 and redact_data(summary)==summary:
             return check
@@ -671,20 +683,53 @@ class ActionTools:
             db.execute("INSERT OR REPLACE INTO assistant_state VALUES ('plan_exclusions',?)",
                        (json.dumps(dict(list(history.items())[-128:])),))
 
+    def applies_today(self,record):
+        if not record.get('accepted'):return False
+        weekend=self.owner.now().astimezone(ZoneInfo('Europe/Oslo')).weekday()>=5
+        return record.get('period','every_day') in ('every_day','weekends' if weekend else 'weekdays')
+
+    async def preference_edit(self,state,device,goal,period):
+        """Resolve one already accepted exception in the speaker's own scope."""
+        self.write_access()
+        home=getattr(self.container,'situational_intelligence',None)
+        policy=getattr(self.container,'compound_orchestration_policy',None)
+        if (not home or not home.policy.enabled or not policy or not policy.enabled
+                or period not in ('weekends','weekdays','every_day')
+                or goal not in ('bedtime','leaving','unspecified')
+                or not re.fullmatch(r"[\w .()'-]{1,48}",device) or redact_data(device)!=device):
+            return
+        rows=await asyncio.wait_for(self.container.home_assistant.get_states(),2)
+        _,snapshot=home.household_check(rows,self.sources.allowed,self.owner.now(),'home_overview',None)
+        matches=[e for e in snapshot.entities if e.entity_id in self.sources.allowed and e.action_allowed
+                 and e.domain in ('light','media_player') and e.friendly_name.casefold()==device.casefold()]
+        if len(matches)!=1:return
+        item=(matches[0].entity_id,matches[0].friendly_name)
+        history=self.plan_history()
+        edits=[]
+        for target in ('bedtime','leaving') if goal=='unspecified' else (goal,):
+            key=self.plan_key(state,target,item)
+            if key and history.get(key,{}).get('accepted'):
+                edits.append(dict(key=key,goal=target,item=item,revision=digest(history[key]),period=period))
+        if len(edits)==1:return edits[0]
+
     def personalise_plan(self,state,plan):
         history=self.plan_history()
-        keep=[item for item in plan['targets'] if history.get(self.plan_key(state,plan['plan'],item),{}).get('accepted')]
+        keep=[item for item in plan['targets'] if item[0] in plan.get('busy',())
+              or self.applies_today(history.get(self.plan_key(state,plan['plan'],item),{}))]
         if not keep:return plan
         targets=[item for item in plan['targets'] if item not in keep]
         if targets:return {**plan,'targets':targets,'keep':keep}
 
     def plan_conflict(self,state,check):
         history=self.plan_history()
-        return any(history.get(self.plan_key(state,check['plan'],item),{}).get('accepted')
+        return any(self.applies_today(history.get(self.plan_key(state,check['plan'],item),{}))
                    for item in check['targets'])
 
     @staticmethod
-    def preference_summary(goal,item):
+    def preference_summary(goal,item,period=None):
+        if period:
+            days={'weekends':'on weekends only','weekdays':'on weekdays only','every_day':'every day'}[period]
+            return f'For future {goal} plans, leave {item[1]} unchanged {days}. No device action.'
         return 'Remember for future '+goal+' plans: leave '+item[1]+' unchanged.'
 
     def observe_plan(self,state,check):
@@ -724,7 +769,7 @@ class ActionTools:
         if (not key or key!=payload['key'] or not last.get('host_review_displayed')
                 or last.get('reviewed_pending_handles')!=[handle] or row['binding']!=state.binding
                 or row['expires']<=self.owner.clock() or row['profile_revision']!=self.owner.profile._data['revision']
-                or row['summary']!=self.preference_summary(payload['goal'],payload['item'])
+                or row['summary']!=self.preference_summary(payload['goal'],payload['item'],payload.get('period'))
                 or key not in history or digest(history[key])!=payload['revision']):
             raise ToolError('preference_changed','Review the current preference again before saving.')
         return history
@@ -734,6 +779,7 @@ class ActionTools:
         # Rebuild the entire selection, including exclusions. A revision can
         # only subtract from the last exact, freshly checked proposal.
         return bool(current and current['plan']==check['plan'] and current['windows']==check['windows']
+                    and not any(key in current.get('busy',()) for key,_ in check['targets'][completed:])
                     and current['targets']==sorted(check['targets'][completed:]+check.get('keep',[])))
 
     def revise_plan(self,state,plan,handle,index):
@@ -796,7 +842,11 @@ class ActionTools:
                     any(p['payload'].get('light_review',{}).get(k) for k in ('goal','plan')) for p in state.pending.values())):
             raise ToolError('review_required','Review the exact adjustment before dispatch.',status='forbidden')
         plan=(state.turn.get('house_context') or {}).get('plan')
-        if plan or a['domain']=='household':
+        if edit:=(state.turn.get('house_context') or {}).get('preference_edit'):
+            if (plan or not state.turn.get('light_review') or a['domain']!='household'
+                    or a['service']!='preview_preference' or a['service_data'] or entities!=(edit['item'][0],)):
+                raise ToolError('review_required','Review the preference first.',status='forbidden')
+        elif plan or a['domain']=='household':
             if (not plan or not state.turn.get('light_review') or a['domain']!='household'
                     or a['service']!='preview_'+plan['plan'] or a['service_data']
                     or entities!=tuple(row[0] for row in plan['targets'])):
@@ -813,6 +863,9 @@ class ActionTools:
     async def home_action(self, a, state):
         from jarvis.models.home_assistant_gateway import HomeAssistantActionProposal
         entities,gateway=self.home_action_preflight(a,state)
+        if edit:=(state.turn.get('house_context') or {}).get('preference_edit'):
+            return self.pending(state,'plan_preference',edit,
+                                self.preference_summary(edit['goal'],edit['item'],edit['period']))
         if a['domain']=='household':
             check=state.turn['house_context']['plan']
             summary=self.light_summary(check)
@@ -927,6 +980,10 @@ class ActionTools:
         handle = a['pending_handle']
         payload=row['payload'];kind=row['kind']
         if kind=='plan_preference':
+            if 'period' in payload:
+                fresh=await self.preference_edit(state,payload['item'][1],payload['goal'],payload['period'])
+                if not fresh or fresh['key']!=payload['key']:
+                    raise ToolError('preference_changed','Review the current preference again before saving.')
             history=self.check_plan_preference(state,row,handle)
         if kind=='home' and payload.get('light_review'):
             last=state.last_answer or {}
@@ -999,6 +1056,7 @@ class ActionTools:
             out=self.receipt(state,'household_change',done,status='confirmed' if done.get('status')=='success' else 'uncertain')
         elif kind=='plan_preference':
             history[payload['key']]={'accepted':True}
+            if 'period' in payload:history[payload['key']]['period']=payload['period']
             self.save_plan_history(history)
             out=self.receipt(state,'memory_saved',{'operation':'plan_preference','goal':payload['goal'],
                                                    'leave_unchanged':payload['item'][1]})
@@ -1099,8 +1157,9 @@ class ActionTools:
         if row['kind']=='plan_preference':
             self.write_access()
             history=self.check_plan_preference(state,row,handle)
-            history.pop(row['payload']['key'])
-            self.save_plan_history(history)
+            if 'period' not in row['payload']:
+                history.pop(row['payload']['key'])
+                self.save_plan_history(history)
         check=row['payload'].get('light_review') or {}
         last=state.last_answer or {}
         if (check.get('goal') and row['binding']==state.binding and row['expires']>self.owner.clock()

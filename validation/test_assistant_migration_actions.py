@@ -278,6 +278,122 @@ class OperationTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ToolError):await action.action_confirm(args,self.state)
             self.assertFalse(self.gate.calls)
 
+    async def test_activity_after_review_protects_playing_room(self):
+        from datetime import timedelta
+        with calendar_scope(dict(actor='account',read=True,write=True)):
+            action,rows,args=await self.reviewed_plan()
+            c=self.f.c
+            topology=c.situational_intelligence._assembler
+            for key in ('media_player.den','binary_sensor.motion'):
+                topology._registry[key]={'area_id':'study'}
+            topology._reads=topology._reads|{'binary_sensor.motion'}
+            c.proactive_allowed_entities+=('binary_sensor.motion',)
+            rows.append(dict(entity_id='binary_sensor.motion',state='on',last_changed=self.f.a.now().isoformat(),
+                             attributes=dict(friendly_name='Study motion',device_class='motion')))
+            plan=await action.household_plan('bedtime')
+            self.assertEqual(plan['busy'],['media_player.den'])
+            with self.assertRaises(ToolError):await action.action_confirm(args,self.state)
+            self.assertFalse(self.gate.calls)
+            rows[-1]['last_changed']=(self.f.a.now()-timedelta(minutes=10)).isoformat()
+            self.assertNotIn('busy',await action.household_plan('bedtime'))
+
+    async def test_identically_named_active_rooms_are_independently_protected(self):
+        from datetime import timedelta
+        with calendar_scope(dict(actor='account',read=True,write=True)):
+            action,rows,args=await self.reviewed_plan()
+            c=self.f.c
+            topology=c.situational_intelligence._assembler
+            topology._area_names['study_upstairs']='Study'
+            rows.append(dict(entity_id='media_player.tv',state='playing',attributes=dict(friendly_name='Upstairs TV')))
+            topology._actions=topology._actions|{'media_player.tv'}
+            for n,(area,player) in enumerate([('study','media_player.den'),('study_upstairs','media_player.tv')]):
+                motion='binary_sensor.motion'+str(n)
+                rows.append(dict(entity_id=motion,state='on',last_changed=(self.f.a.now()-timedelta(minutes=n)).isoformat(),
+                                 attributes=dict(friendly_name='Motion',device_class='motion')))
+                for k in (player,motion):topology._registry[k]={'area_id':area}
+                topology._reads=topology._reads|{motion,player}
+            c.proactive_allowed_entities=tuple(topology._reads)
+            plan=await action.household_plan('bedtime')
+            self.assertEqual(set(plan['busy']),{'media_player.den','media_player.tv'})
+            preview=action.personalise_plan(self.state,plan)
+            self.assertEqual(preview['targets'],[('light.hall','Hall light')])
+            rows[-2]['last_changed']=(self.f.a.now()-timedelta(minutes=2)).isoformat()
+            fresh=await action.household_plan('bedtime')
+            self.assertTrue(action.plan_matches(fresh,preview))
+            for item in preview['keep']:
+                self.assertFalse(action.plan_matches(fresh,{**plan,'targets':[item],
+                    'keep':[v for v in plan['targets'] if v!=item]}))
+            self.assertFalse(self.gate.calls)
+
+    async def test_window_needs_fresh_authorised_same_room_readings(self):
+        from datetime import timedelta
+        from jarvis.proactive.manager import ProactiveAssistanceManager
+        c=self.f.c
+        now=self.f.a.now()
+        rows,_=home_fixture(c,self.addCleanup,self.f.a.now,self.f.client)
+        rows[0]['last_changed']=now.isoformat()
+        sensor=dict(entity_id='sensor.temp',state='68',last_updated=now.isoformat(),
+                    attributes=dict(device_class='temperature',unit_of_measurement='°F',friendly_name='Temperature'))
+        home=c.situational_intelligence
+        topology=home._assembler
+        topology._reads=topology._reads|{'sensor.temp'}
+        topology._registry['binary_sensor.study']={'area_id':'study'}
+        allowed=set(c.proactive_allowed_entities)|{'sensor.temp'}
+        def samples():
+            return ProactiveAssistanceManager.window_samples(None,home,allowed,rows+[sensor],now)
+        self.assertFalse(samples())
+        topology._registry['sensor.temp']={'area_id':'study'}
+        self.assertEqual(samples()['binary_sensor.study'][-1],20)
+        allowed.remove('sensor.temp')
+        self.assertFalse(samples())
+        allowed.add('sensor.temp')
+        sensor['last_updated']=(now-timedelta(minutes=11)).isoformat()
+        self.assertFalse(samples())
+
+    async def test_change_exception_preserves_prior_choice_until_review(self):
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        from jarvis.household_speaker import speaker_scope
+        with calendar_scope(dict(actor='account',read=True,write=True)),speaker_scope(
+                dict(member_id='benny',basis='voice_match',conversation_id='chat'),self.f.p,'chat'):
+            action,rows,args=await self.reviewed_plan()
+            self.state.pending.clear()
+            plan=await action.household_plan('bedtime')
+            item=plan['targets'][0]
+            key=action.plan_key(self.state,'bedtime',item)
+            prior={key:{'accepted':True}}
+            action.save_plan_history(prior)
+            async def offer():
+                return await action.preference_edit(self.state,'Hall light','unspecified','weekends')
+            with calendar_scope(dict(actor='other',read=True,write=True)):
+                self.assertIsNone(await offer())
+            edit=await offer()
+            def display():
+                action.pending(self.state,'plan_preference',edit,action.preference_summary('bedtime',item,'weekends'))
+                handle,=self.state.pending
+                self.state.last_answer={'host_review_displayed':True,'reviewed_pending_handles':[handle]}
+                args['pending_handle']=handle
+                return handle
+            handle=display()
+            self.turn('No')
+            action.action_cancel(dict(pending_or_job_handle=handle),self.state)
+            self.assertEqual(action.plan_history(),prior)
+            display()
+            self.turn('Yes')
+            action.save_plan_history({**prior,action.plan_key(self.state,'leaving',item):{'accepted':True}})
+            self.assertIsNone(await offer())
+            action.save_plan_history({key:{'accepted':True,'period':'weekdays'}})
+            with self.assertRaises(ToolError):await action.action_confirm(args,self.state)
+            action.save_plan_history(prior)
+            display()
+            self.turn('Yes')
+            await action.action_confirm(args,self.state)
+            for day,expected in [(11,False),(12,True),(13,True),(14,False)]:
+                self.f.a.now=lambda:datetime(2026,12,day,19,tzinfo=ZoneInfo('Europe/Oslo'))
+                self.assertEqual(action.plan_conflict(self.state,plan),expected)
+                self.assertEqual('keep' in action.personalise_plan(self.state,plan),expected)
+            self.assertFalse(self.gate.calls)
+
     async def test_plan_preference_needs_three_days_and_specific_consent(self):
         from datetime import timedelta
         from jarvis.household_speaker import speaker_scope

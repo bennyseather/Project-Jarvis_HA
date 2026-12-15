@@ -1517,6 +1517,10 @@ class JarvisApplication:
                 while True:
                     self._refresh_proactive(states)
                     try:
+                        await self.container.proactive_manager.review_windows(self.container,states)
+                    except Exception as error:
+                        self.container.logger.warning(f"Skipped window suggestion: {type(error).__name__}")
+                    try:
                         await self.container.proactive_delivery.deliver(client)
                     except Exception as error:
                         self.container.logger.warning(

@@ -189,7 +189,7 @@ class StewardshipController:
             return self.lighting_opportunity(snapshot,routines,preferences,proactive=True,states=states)
 
     @staticmethod
-    def _recent_motion(states, entities, now):
+    def _recent_motion(states, entities, now, *, by_area_id=False):
         """A permitted motion edge is evidence of room activity, never identity."""
         latest = {}
         if not now.tzinfo:
@@ -210,7 +210,8 @@ class StewardshipController:
             at = at.astimezone(timezone.utc)
             if not instant-timedelta(minutes=5)<at<=instant:
                 continue
-            area=sensor.area_name.casefold()
+            area=sensor.area_id if by_area_id else sensor.area_name.casefold()
+            if not area:continue
             if area not in latest or at>latest[area][0]:
                 latest[area]=(at,sensor.entity_id)
         return latest

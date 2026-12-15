@@ -1,3 +1,7 @@
+## 0.45.191
+
+- Protect rooms in use, suggest manual window checks during cooling and review changes to the days a personal exception applies.
+
 ## 0.45.190
 
 - Revise household plans before approval, report each device outcome, recheck unfinished work on request and remember personal exceptions only with consent.

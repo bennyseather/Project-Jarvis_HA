@@ -24,10 +24,109 @@ class ProactiveAssistanceManager:
         self._current_by_conversation: dict[str, str] = {}
         self._verified_low = set()
         self._lighting = None
+        self._window_samples = {}
+        self._window_until = {}
         self._last_scan = None
 
     def set_action_gateway(self, gateway) -> None:
         self._gateway = gateway
+
+    def window_samples(self,home,allowed,states,now):
+        """Pair each open contact only with one fresh temperature sensor in its registered room."""
+        from math import isfinite
+        from datetime import timezone
+        states=[r for r in states if isinstance(r,dict) and r.get('entity_id') in allowed]
+        facts,_=home.household_check(states,allowed,now,'home_overview')
+        if facts['partial'] or any(status.endswith('sensor active') for _,status in facts['exceptions']):
+            return {}
+        sensors=[r for r in states if (r.get('attributes') or {}).get('device_class') in ('window','temperature')]
+        raw={r['entity_id']:r for r in sensors}
+        if len(raw)!=len(sensors):return {}
+        entities=home._assembler.assemble(sensors,captured_at=now).entities
+        samples={}
+        for w in entities:
+            if (w.domain!='binary_sensor' or w.device_class!='window' or not w.area_id or w.state!='on'
+                    or not w.friendly_name or len(w.friendly_name)>64 or not all(c.isalnum() or c in " .-'()" for c in w.friendly_name)):
+                continue
+            matches=[e for e in entities if e.area_id==w.area_id and e.domain=='sensor' and e.device_class=='temperature']
+            if len(matches)!=1:continue
+            sensor=matches[0]
+            try:
+                opened=datetime.fromisoformat(raw[w.entity_id]['last_changed'])
+                updated=datetime.fromisoformat(raw[sensor.entity_id]['last_updated'])
+                level=float(sensor.state)
+            except (KeyError,ValueError,TypeError):
+                continue
+            if not opened.tzinfo or not updated.tzinfo or not isfinite(level):continue
+            if sensor.attributes.get('unit_of_measurement')=='°F':level=(level-32)*5/9
+            elif sensor.attributes.get('unit_of_measurement')!='°C':continue
+            instant=now.astimezone(timezone.utc)
+            if not (0<=level<=45 and opened<=instant and instant-timedelta(minutes=10)<=updated<=instant):
+                continue
+            samples[w.entity_id]=(w.area_id,w.friendly_name,sensor.entity_id,opened,instant,updated,round(level,2))
+        return samples
+
+    async def review_windows(self,container,states):
+        """At most one local decision per scan. No queued inference, voice or device operations."""
+        from jarvis.models.proactive import ProactiveSuggestionKind
+        from jarvis.assistant_single_day import coordinator_for,provider_class,AgendaProvider
+        previous,self._window_samples=self._window_samples,{}
+        self._window_until={}
+        now=self._clock()
+        home=getattr(container,'situational_intelligence',None)
+        guard=getattr(container,'stewardship',None)
+        owner=getattr(container,'companion',None)
+        if (not self.policy.enabled or self.policy.is_quiet(now) or not home or not home.policy.enabled
+                or not guard or not guard.policy.enabled or not owner or not owner.policy.data.get('enabled')
+                or owner.policy.data.get('conversation_mode')!='qwen_assistant'
+                or not isinstance(owner.provider,AgendaProvider) or provider_class(owner.provider.policy)!=AgendaProvider):
+            return
+        mode=guard.current_mode(now)
+        if mode and mode.name!='home':return
+        allowed=set(container.proactive_allowed_entities)
+        if mode:allowed.difference_update(mode.excluded_entities)
+        current=self.window_samples(home,allowed,states,now)
+        self._window_samples=current
+        for key,sample in sorted(current.items()):
+            old=previous.get(key)
+            if not old or old[:4]!=sample[:4]:continue
+            subject='cooling-window:'+key
+            if self._store.is_suppressed(subject):continue
+            identifier=hashlib.sha256(subject.encode()).hexdigest()[:24]
+            record=self._store.get(identifier)
+            elapsed=(sample[4]-old[4]).total_seconds()
+            if not 180<=elapsed<=1200 or sample[-1]>20:continue
+            if record and (record.created_at>=sample[3] or record.expires_at>now):
+                if (record.expires_at>now and record.status in {ProactiveSuggestionStatus.PENDING,ProactiveSuggestionStatus.SNOOZED}
+                        and record.created_at>=sample[3] and tuple(record.source_ids)==(key,sample[2])
+                        and sample[5]>=old[5] and sample[-1]<=old[-1] and record.message.startswith(sample[1]+' — ')):
+                    self._window_until[subject]=now+timedelta(seconds=self.policy.scan_interval_seconds)
+                continue
+            if (old[5]<sample[3] or sample[5]<=old[5] or round(old[-1]-sample[-1],2)<1 or owner.foreground
+                    or owner.clock()-owner.last_activity<10):continue
+            if not hasattr(owner,'coordinator'):owner.coordinator=coordinator_for(owner)
+            coordinator=owner.coordinator
+            if coordinator.inferences or coordinator.inference_slots.locked():return
+            def decide():
+                if not owner.background.slot.acquire(blocking=False):return
+                try:
+                    if owner.foreground or owner.clock()-owner.last_activity<10:return
+                    return owner.provider.window_advice(before=old[-1],after=sample[-1],minutes=round(elapsed/60))
+                finally:
+                    owner.background.slot.release()
+            question=await coordinator.inference(decide)
+            if (not question or owner.foreground or self.policy.is_quiet(self._clock())
+                    or not {key,sample[2]}<=set(container.proactive_allowed_entities)):return
+            candidate=ProactiveCandidate(ProactiveSuggestionKind.ATTENTION,subject,
+                f'{sample[1]} — open. Room temperature fell from {old[-1]:g} to {sample[-1]:g} °C. {question}',
+                'The window remained open across two readings in the same room.',0.9,(key,sample[2]))
+            if self.policy.permits_candidate(candidate,suppressed=self._store.is_suppressed(subject)):
+                until=now+timedelta(seconds=self.policy.scan_interval_seconds)
+                self._window_until[subject]=until
+                self._store.upsert(replace(self._suggestion(candidate,None,now),
+                    expires_at=max(until,now+timedelta(minutes=self.policy.cooldown_minutes))))
+                self._bound_pending()
+            return
 
     def lighting_notices(self):
         return self._store.lighting_notices()
@@ -106,6 +205,8 @@ class ProactiveAssistanceManager:
             (
                 record for record in self._store.list_records()
                 if record.expires_at > now
+                and (not record.subject.startswith('cooling-window:') or
+                     (self._window_until.get(record.subject,now)>now and not self.policy.is_quiet(now)))
                 and (not record.subject.startswith("lighting:") or (
                     self._lighting and self._lighting[0]==record.subject and now<self._lighting[1]
                     and not self.policy.is_quiet(now)))
@@ -118,7 +219,7 @@ class ProactiveAssistanceManager:
                 or (
                     record.status is ProactiveSuggestionStatus.SNOOZED
                     and record.snoozed_until is not None
-                    and record.snoozed_until <= now
+                     and record.snoozed_until <= now
                 ))
             ),
             key=lambda item: (-item.confidence, item.created_at, item.suggestion_id),
@@ -157,8 +258,8 @@ class ProactiveAssistanceManager:
         now = self._clock()
         return tuple(r for r in self.pending() if not r.sensitive and r.expires_at > now
                      and not self._store.is_suppressed(r.subject)
-                     and r.subject.partition(":")[0] in {"low-battery", "routine", "lighting"}
-                     and (not r.subject.startswith("lighting:") or set(r.source_ids)<=set(allowed))
+                     and r.subject.partition(":")[0] in {"low-battery", "routine", "lighting","cooling-window"}
+                     and (not r.subject.startswith(("lighting:","cooling-window:")) or set(r.source_ids)<=set(allowed))
                      and r.subject.partition(":")[2].split(":",1)[0] in allowed)
 
     def feedback(self, record, operation, allowed):

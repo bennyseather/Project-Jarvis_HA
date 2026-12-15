@@ -611,6 +611,8 @@ class AssistantCoordinator:
                 proposal['checked_event_relative_clock']=action.reminder_before_event_basis(args,state)
         if args.get('entity_handles'):
             proposal['entity_targets']=[state.get(h,'entity') for h in args['entity_handles']]
+            if name=='home_action' and (edit:=(state.turn.get('house_context') or {}).get('preference_edit')):
+                proposal={'preview_only':True,'leave_on':edit['item'][1],'period':edit['period']}
             if name=='home_action' and (plan:=(state.turn.get('house_context') or {}).get('plan')):
                 proposal={'preview_only':True,'household_goal':plan['plan'],'turn_off':proposal['entity_targets']}
                 if plan.get('revision'):
@@ -682,11 +684,12 @@ class AssistantCoordinator:
             if not callable(checker):raise ToolError('intent_check_unavailable','The proposed operation could not be checked against the original request',status='unavailable')
             started=time.monotonic()
             preview=name=='home_action' and proposal.get('preview_only') and (state.turn.get('house_context') or {}).get('scene')
-            plan_preview=name=='home_action' and proposal.get('preview_only') and (state.turn.get('house_context') or {}).get('plan')
+            plan_preview=name=='home_action' and proposal.get('preview_only') and ((state.turn.get('house_context') or {}).get('plan') or proposal.get('period'))
             cached[key]=await self.inference(checker,request=state.turn['text'],operation='household_suggestion' if plan_preview else 'lighting_suggestion' if preview else name,proposal=proposal,
                 recent_user_statements=[{'text':r['text'],'recorded_at':r['recorded_at']} for r in state.utterances[-5:-1]],
                 trusted_now=self.owner.now().astimezone(ZoneInfo('Europe/Oslo')).isoformat(),
-                operation_description='Keep this device on. Leave it out of the shutdown plan.' if plan_preview and proposal.get('leave_on') else
+                operation_description='Review a personal exception for future plans.' if plan_preview and proposal.get('period') else
+                    'Keep this device on. Leave it out of the shutdown plan.' if plan_preview and proposal.get('leave_on') else
                     'Offer a household plan for review. No device action.' if plan_preview else
                     'Offer one room lighting suggestion. No device action.' if preview else
                     definition['function']['description'] if definition else '',timeout_seconds=12)
