@@ -526,6 +526,34 @@ class ActionTools:
         if len(identity)==1 and identity <= {p['id'] for p in self.owner.profile._data['members']}:
             return next(iter(identity))
 
+    def home_topics(self,state,*,remember=None,forget=False):
+        """Two local dates of topic handles only. Never cache a reading or an answer."""
+        db=self.owner.store.db
+        chat=digest(state.binding)
+        if forget:
+            with db:db.execute("DELETE FROM assistant_state WHERE key GLOB ?",('home-topic:*:'+chat,))
+            return
+        access=current_calendar_access.get()
+        if (not access.read or not access.actor or not self.owner.policy.data.get('automatic_learning')
+                or remember and not access.write):return ()
+        try:self.sources.require_household()
+        except ToolError:return ()
+        member=self.lighting_member(state)
+        if not member or member!=current_speaker.get().member_id:return ()
+        today=self.owner.now().astimezone(ZoneInfo('Europe/Oslo')).date()
+        yesterday=today-timedelta(days=1)
+        account=digest([access.actor,member,self.owner.profile._data['revision']])
+        if remember:
+            key=f'home-topic:{today}:{account}:{chat}'
+            with db:
+                db.execute("DELETE FROM assistant_state WHERE key GLOB 'home-topic:*' AND key<?",(f'home-topic:{yesterday}:',))
+                db.execute("INSERT OR REPLACE INTO assistant_state VALUES (?,?)",(key,json.dumps(remember)))
+                db.execute("DELETE FROM assistant_state WHERE key IN (SELECT key FROM assistant_state "
+                           "WHERE key GLOB 'home-topic:*' ORDER BY rowid DESC LIMIT -1 OFFSET 64)")
+            return
+        return tuple(sorted({json.loads(r[0]) for r in db.execute(
+            "SELECT value FROM assistant_state WHERE key GLOB ?",(f'home-topic:{yesterday}:{account}:*',))}))
+
     def reaction_key(self,state,area,goal):
         policy=self.container.adaptive_preferences
         if (not self.owner.policy.data.get('automatic_learning') or not policy.policy.enabled
@@ -1095,9 +1123,9 @@ class ActionTools:
         row=state.pending.get(a['pending_handle'])
         report_approval=bool(row and row['kind']=='planning_report' and quote=='yes, confirm that update')
         draft_approval=bool(row and row['kind']=='routine_draft' and quote=='yes, confirm')
-        rate_setting=bool(row and row['kind']=='electricity_alerts')
+        rate_setting=bool(row and row['kind'] in ('electricity_alerts','household_followup'))
         if rate_setting and quote in ('confirm household change','confirm reminder'):
-            raise ToolError('confirmation_required','Confirm only the displayed electricity preference.',status='forbidden')
+            raise ToolError('confirmation_required','Confirm only the displayed setting.',status='forbidden')
         rate_approval=rate_setting and quote=='yes, save that'
         if quote!=normalise(state.turn['text']) or (not report_approval and not draft_approval and not rate_approval and quote not in {
                 'yes','yes please','yes, please','confirm','go ahead','approved','do it','ja','ja takk','bekreft','gjør det','gjer det',
@@ -1124,6 +1152,14 @@ class ActionTools:
         row = self.confirmation_preflight(a, state)
         handle = a['pending_handle']
         payload=row['payload'];kind=row['kind']
+        if kind=='household_followup':
+            details,summary=await self.followup_review(payload['request'])
+            last=state.last_answer or {}
+            if (not last.get('host_review_displayed') or last.get('reviewed_pending_handles')!=[handle]
+                    or row['summary']!=summary or payload['details']!=details or payload['reviewer']!=self.reviewer(state)
+                    or state.pending.get(handle)!=row):
+                raise ToolError('review_required','Review the current household setting again.')
+            self.confirmation_preflight(a,state)
         if kind=='electricity_alerts':
             manager=self.container.proactive_manager
             last=state.last_answer or {}
@@ -1190,6 +1226,8 @@ class ActionTools:
             if digest(self.owner.store.memories(include_historical=True))!=payload['revision'] or self.owner.store.generation!=payload['generation']:
                 raise ToolError('memory_changed','Learned details changed; review the current bulk deletion again')
             count=self.owner.store.forget()
+            with self.owner.store.db:
+                self.owner.store.db.execute("DELETE FROM assistant_state WHERE key GLOB 'home-topic:*'")
             if hasattr(self.owner,'coordinator'):self.owner.coordinator.invalidate_memory_context()
             else:state.messages=[];state.last_answer=None
             out=self.receipt(state,'memory_forgotten',{'forgotten_count':count,'scope':'learned_conversation_details'})
@@ -1274,6 +1312,13 @@ class ActionTools:
                     raise ToolError('reminder_changed','Reminder data or due time changed; review again')
                 data['items'].append(payload['row']);reminder._save(data)
             out=self.receipt(state,'reminder_saved',{'owner':payload['row']['owner'],'text':payload['row']['text'],'due':payload['row']['due']})
+        elif kind=='household_followup':
+            manager=self.container.proactive_manager
+            if 'notice' in details:
+                saved=manager._store.save_rating(**details,now=manager._clock().timestamp())
+            else:saved=manager.update_watch(**details)
+            if not saved:raise ToolError('setting_changed','The notification setting changed. Please review again.')
+            out=self.receipt(state,'assistant_policy_changed',{'setting':payload['request']['value']})
         elif kind=='electricity_alerts':
             if not manager._store.save_rate_preference(payload['mode'],payload['revision']):
                 raise ToolError('setting_changed','The electricity preference changed. Please review again.')
@@ -1516,9 +1561,55 @@ class ActionTools:
             return self.receipt(state,'suggestion_snoozed',{'minutes':manager.policy.snooze_minutes})
         return self.receipt(state,'suggestion_suppressed',{'suppressed':True})
 
+    async def followup_review(self,request):
+        self.write_access()
+        manager=self.container.proactive_manager
+        if request['value'] in ('useful_notice','unhelpful_notice'):
+            preview=manager.rating_preview(self.container,request['token'],request['value']=='useful_notice')
+            if not preview:raise ToolError('notice_unavailable','Choose a recent unrated household suggestion.')
+            return preview
+        rows=await asyncio.wait_for(self.container.home_assistant.get_states_isolated(),3)
+        allowed=manager._permitted(self.container,manager._clock(),stopping=request['value']=='stop_watch')
+        rows=[r for r in rows if r.get('entity_id') in allowed]
+        names=self.sources.opening_rows(rows)
+        ref=request['reference'].casefold()
+        target=None
+        if not ref:
+            token=request.get('token')
+            notice=manager.recent_notices(self.container).get(token)
+            if not notice:raise ToolError('target_required','Name the window to check.')
+            target=notice.source_ids[0]
+        matches=[k for k,n in names.items() if (k==target if target else n.casefold()==ref)]
+        if len(matches)!=1:raise ToolError('target_required','Name one available window.')
+        key=matches[0];name=names[key]
+        found=[r for r in rows if r['entity_id']==key]
+        label=manager._signature(name)
+        if (len(found)!=1 or not key.startswith('binary_sensor.') or sum(n.casefold()==name.casefold() for n in names.values())!=1
+                or target and label!=notice.metadata.get('label')
+                or not manager.window_sensor(found[0],name)):
+            raise ToolError('target_required','A verified window sensor is required.')
+        current=manager.watch(key)
+        details=dict(key=key,label=label,previous=current.created_at.isoformat() if current else None)
+        if request['value']=='stop_watch' and current:
+            return details,f'Stop the shared closure watch for {name}. No device changes.'
+        if (request['value']!='watch_window' or current or found[0].get('state')!='on'
+                or not manager.policy.notification_enabled or manager._store.is_suppressed('insight:'+key)
+                or manager._store.is_suppressed('insight:'+key+':watch')):
+            raise ToolError('watch_unavailable','A new watch needs an open, permitted window with no active watch.')
+        return details,(f'{name} — watch for up to 24 hours. One shared Home Assistant notification when '
+                        'reported closed, subject to quiet hours and availability. No device changes.')
+
+    async def followup_preview(self,a,state):
+        if a!=state.turn.get('suggestion_call') or a['operation']!='preview_change':
+            raise ToolError('review_required','Request one household follow-up first.')
+        request={'value':a['value'],**state.turn['followup_target']}
+        details,summary=await self.followup_review(request)
+        return self.pending(state,'household_followup',dict(details=details,request=request,reviewer=self.reviewer(state)),summary)
+
     def assistant_settings(self, a, state):
         self.sources.require_household()
         setting=a['setting'];operation=a['operation']
+        if setting=='household_followup':return self.followup_preview(a,state)
         if setting=='pending_suggestions':
             return self.suggestion(a,state)
         if setting=='electricity_alerts':
@@ -1547,6 +1638,7 @@ class ActionTools:
                 if not isinstance(done,dict) or done.get('status')!='success':
                     raise ToolError('summary_forget_unavailable','The durable conversation summary did not confirm deletion.',status='unavailable')
                 if hasattr(self.owner,'coordinator'):self.owner.coordinator.invalidate_memory_context()
+            self.home_topics(state,forget=True)
             state.messages=[];state.tasks=[];state.last_answer=None;state.introduced=None
             state.utterances=[];state.context_revision+=1
             state.pending.clear();state.handles.clear();state.receipts.clear()

@@ -1,3 +1,7 @@
+## 0.45.196
+
+- Repeat a prior household check with fresh readings, follow an open window until closure and learn from confirmed suggestion feedback.
+
 ## 0.45.195
 
 - Recheck recent home notices, review shared electricity alert limits and suggest waiting before recurring openings during forecast rain.

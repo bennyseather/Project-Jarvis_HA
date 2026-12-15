@@ -394,6 +394,105 @@ class OperationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual('keep' in action.personalise_plan(self.state,plan),expected)
             self.assertFalse(self.gate.calls)
 
+    def test_home_topic_is_scoped_expires_and_can_be_forgotten(self):
+        from jarvis.household_speaker import speaker_scope
+        from datetime import timedelta
+        now=datetime(2026,12,15,12,tzinfo=timezone.utc)
+        self.f.a.now=lambda:now
+        from jarvis.assistant_actions import ActionTools
+        topic=ActionTools(self.f.a,self.tools.sources).home_topics
+        with speaker_scope(dict(member_id='benny',basis='voice_match',conversation_id='chat'),self.f.p,'chat'):
+            with calendar_scope(dict(actor='first',read=True,write=True)):
+                topic(self.state,remember='energy_use')
+                self.assertFalse(topic(self.state))
+                now+=timedelta(days=1)
+                self.assertEqual(topic(self.state),('energy_use',))
+            with calendar_scope(dict(actor='other',read=True,write=True)):
+                self.assertFalse(topic(self.state))
+            with calendar_scope(dict(actor='first',read=True,write=True)):
+                topic(self.state,forget=True)
+                self.assertFalse(topic(self.state))
+                topic(self.state,remember='energy_prices')
+                now+=timedelta(days=2)
+                self.assertFalse(topic(self.state))
+
+    def test_watches_expire_and_old_stop_cannot_cancel_replacement(self):
+        from datetime import timedelta
+        from jarvis.proactive.manager import ProactiveAssistanceManager
+        from jarvis.proactive.policy import ProactiveAssistancePolicy
+        from jarvis.proactive.store import SQLiteProactiveStore
+        store=SQLiteProactiveStore(':memory:')
+        self.addCleanup(store.close)
+        now=datetime.now(timezone.utc)
+        manager=ProactiveAssistanceManager(store,ProactiveAssistancePolicy(),None,clock=lambda:now)
+        key='binary_sensor.study'
+        label=manager._signature('Study window')
+        self.assertTrue(manager.update_watch(key,label,None))
+        old=manager.watch(key).created_at.isoformat()
+        self.assertFalse(manager.update_watch(key,label,None))
+        self.assertFalse(manager.pending())
+        now+=timedelta(hours=24)
+        self.assertIsNone(manager.watch(key))
+        self.assertTrue(manager.update_watch(key,label,None))
+        self.assertFalse(manager.update_watch(key,label,old))
+        self.assertTrue(manager.update_watch(key,label,manager.watch(key).created_at.isoformat()))
+        self.assertIsNone(manager.watch(key))
+
+    def test_notice_feedback_counts_distinct_days_and_respects_learning(self):
+        from datetime import timedelta
+        from jarvis.proactive.manager import ProactiveAssistanceManager
+        from jarvis.proactive.policy import ProactiveAssistancePolicy
+        from jarvis.proactive.store import SQLiteProactiveStore
+        store=SQLiteProactiveStore(':memory:')
+        self.addCleanup(store.close)
+        now=datetime.now(timezone.utc)
+        manager=ProactiveAssistanceManager(store,ProactiveAssistancePolicy(),None,clock=lambda:now)
+        c=SimpleNamespace(companion=self.f.a,adaptive_preferences=SimpleNamespace(
+            policy=SimpleNamespace(enabled=True),_disabled_categories=set()))
+        r=SimpleNamespace(source_ids=('sensor.rate',),metadata={'kind':'electricity'})
+        notices={}
+        manager.recent_notices=lambda c:notices
+        for token,useful,count in [('one',False,1),('two',False,1),('three',False,2),('four',True,0)]:
+            if token in ('three','four'):now+=timedelta(days=1)
+            notices={token:r}
+            change,_=manager.rating_preview(c,token,useful)
+            self.assertEqual(len(change['days']),count)
+            self.assertTrue(store.save_rating(**change,now=now.timestamp()))
+            self.assertFalse(store.save_rating(**change,now=now.timestamp()))
+            self.assertIsNone(manager.rating_preview(c,token,False))
+        notices={'next':r,'another':r}
+        self.assertIsNone(manager.rating_preview(c,'next',False))
+        for token in ('day1','day2','day3'):
+            now+=timedelta(days=1)
+            notices={token:r}
+            change,_=manager.rating_preview(c,token,False)
+            self.assertTrue(store.save_rating(**change,now=now.timestamp()))
+        notices={'next':r}
+        c.adaptive_preferences._disabled_categories.add('routine')
+        self.assertIsNone(manager.rating_preview(c,'next',False))
+        self.assertFalse(manager.rating_topic(c,'rain','sensor.rate'))
+        self.assertTrue(manager.paused(c,'electricity','sensor.rate'))
+        self.assertFalse(manager.paused(c,'watch','sensor.rate'))
+        self.assertFalse(manager.paused(c,'rain','sensor.rate'))
+        now+=timedelta(days=7)
+        self.assertFalse(manager.paused(c,'electricity','sensor.rate'))
+
+    async def test_watch_read_timeout_does_not_abort_the_scan(self):
+        from jarvis.proactive.manager import ProactiveAssistanceManager
+        from jarvis.proactive.policy import ProactiveAssistancePolicy
+        from jarvis.proactive.store import SQLiteProactiveStore
+        store=SQLiteProactiveStore(':memory:')
+        self.addCleanup(store.close)
+        manager=ProactiveAssistanceManager(store,ProactiveAssistancePolicy(),None)
+        key='binary_sensor.study'
+        self.assertTrue(manager.update_watch(key,manager._signature('Study window'),None))
+        self.f.c.home_assistant=self.f.client
+        self.f.client.get_states_isolated=AsyncMock(side_effect=TimeoutError)
+        await manager._check_watches(self.tools.sources,[dict(entity_id=key,state='off')],manager._clock())
+        self.f.client.get_states_isolated.assert_awaited_once()
+        self.assertTrue(manager.watch(key))
+        self.assertFalse(manager.pending())
+
     def test_shared_rate_threshold_rejects_stale_or_unknown_choices(self):
         from jarvis.proactive.store import SQLiteProactiveStore
         from jarvis.proactive.manager import ProactiveAssistanceManager

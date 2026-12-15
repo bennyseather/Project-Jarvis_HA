@@ -565,7 +565,7 @@ def admission_focus(operation,proposal):
                 'household likes the proposed brightness in that room. Repeated mentions are evidence. '
                 'Require the stated percentage, area and household scope. Reject a personal or guest preference, '
                 'a conflicted or corrected value, an example, an instruction to set the lights, or a refusal to retain it.')
-    if operation=='action_cancel' and proposal.get('reviewed_kind') in ('plan_preference','electricity_alerts'):
+    if operation=='action_cancel' and proposal.get('reviewed_kind') in ('plan_preference','electricity_alerts','household_followup'):
         return ('An explicit no to remembering the displayed preference discards only that suggestion. '
                 'No device changes. Reject unrelated, hypothetical or conditional instructions.')
     if operation=='action_cancel' and proposal.get('reviewed_kind')=='light_review':
@@ -605,6 +605,14 @@ def admission_focus(operation,proposal):
             'A different value or setting does not match. Asking to inspect settings or to change '
             'the wording of a single reply does not request a saved change.')
     if operation=='assistant_settings' and proposal.get('operation')=='preview_change':
+        if proposal.get('setting')=='household_followup':
+            if proposal.get('value') in ('useful_notice','unhelpful_notice'):
+                return ('Only a proposal to record feedback on a recent notification. Allow explicit feedback '
+                        'that the suggestion was useful for useful_notice, or NOT helpful for unhelpful_notice. '
+                        'Reject uncertainty, other topics, different polarity or an instruction to disable alerts.')
+            return ('Preview only. watch_window requires an explicit request to keep an eye on a window or '
+                    'monitor it until closed. stop_watch requires an explicit request to stop monitoring. '
+                    'Reject status questions, device operations, other conditions, durations and mixed requests.')
         if proposal.get('setting')=='electricity_alerts':
             return ('Check a preview only. No change without separate approval. Significant means the user '
                     'wants electricity notifications only for substantial savings or big rate drops. Standard '

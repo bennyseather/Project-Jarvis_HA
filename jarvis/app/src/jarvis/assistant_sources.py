@@ -1440,6 +1440,10 @@ class SourceTools:
             stewardship=getattr(self.container,'stewardship',None)
             mode=stewardship.current_mode(now) if stewardship else None
             if scope in special:
+                if state.turn.get('rechecked_topic'):
+                    from jarvis.assistant_actions import ActionTools
+                    if ActionTools(self.owner,self).home_topics(state)!=(scope,):
+                        raise ToolError('topic_expired','Ask which household check to repeat.')
                 permitted=self.allowed.difference(mode.excluded_entities if mode else ())
                 rows=[r for r in rows if r.get('entity_id') in permitted]
                 query=(state.turn.get('house_context') or {}).get('reference','')

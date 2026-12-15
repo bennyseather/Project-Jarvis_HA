@@ -144,13 +144,13 @@ class ProactiveAssistanceManager:
                 self._bound_pending()
             return True
 
-    def _permitted(self,container,now):
+    def _permitted(self,container,now,*,stopping=False):
         home=getattr(container,'situational_intelligence',None)
         guard=getattr(container,'stewardship',None)
         if (not self.policy.enabled or not home or not home.policy.enabled or not guard
-                or not guard.policy.enabled or self.policy.is_quiet(now)):return frozenset()
+                or not guard.policy.enabled or not stopping and self.policy.is_quiet(now)):return frozenset()
         mode=guard.current_mode(now)
-        if mode and mode.name!='home':return frozenset()
+        if mode and mode.name!='home' and not stopping:return frozenset()
         return frozenset(container.proactive_allowed_entities).difference(mode.excluded_entities if mode else ())
 
     @staticmethod
@@ -236,10 +236,112 @@ class ProactiveAssistanceManager:
                     'The later hour has a lower average rate. Actual cost depends on usage.')
         return options
 
+    def rating_topic(self,container,kind,key):
+        owner=getattr(container,'companion',None)
+        adaptive=getattr(container,'adaptive_preferences',None)
+        if (kind in ('electricity','routine') and owner and owner.policy.data.get('automatic_learning')
+                and adaptive and adaptive.policy.enabled and 'routine' not in adaptive._disabled_categories):
+            return self._signature(kind+':'+key)
+
+    def paused(self,container,kind,key):
+        # The household confirmed this pause. A later learning opt-out must
+        # prevent new observations without cancelling that instruction.
+        if kind not in ('electricity','routine'):return False
+        topic=self._signature(kind+':'+key)
+        now=self._clock().timestamp()
+        return self._store.ratings(topic,now)[2]>now
+
+    def rating_preview(self,container,token,useful):
+        from jarvis.assistant_sources import ZONE
+        records=self.recent_notices(container)
+        if set(records)!={token}:return
+        r=records[token]
+        kind=r.metadata['kind']
+        topic=self.rating_topic(container,kind,r.source_ids[0])
+        if not topic:return
+        now=self._clock()
+        previous,days,until=self._store.ratings(topic,now.timestamp())
+        if previous==token:return
+        today=now.astimezone(ZONE).date().toordinal()
+        days=[] if useful else sorted({d for d in days if today-30<d<=today}|{today})
+        pause=len(days)>=3
+        change=dict(topic=topic,notice=token,days=[] if pause else days,pause=pause,previous=previous)
+        subject='electricity price' if kind=='electricity' else 'routine opening'
+        effect=('Reset the unhelpful count.' if useful else
+                'Pause matching suggestions for 7 days.' if pause else
+                f'{len(days)} of 3 days. Three unhelpful days in 30 pause matching suggestions for 7 days.')
+        return change,(f"Shared {subject} suggestion — mark as {'useful' if useful else 'unhelpful'}. "
+                      f"{effect} No changes to warnings or device settings.")
+
+    @staticmethod
+    def window_sensor(row,name):
+        import re
+        kind=row['attributes'].get('device_class')
+        return kind=='window' or kind=='opening' and bool(re.search(r'\b(window|vindu\w*)\b',name,re.I))
+
+    def has_watch(self,container):
+        allowed=self._permitted(container,self._clock(),stopping=True)
+        return any(r.metadata.get('kind')=='watch' and r.source_ids and r.source_ids[0] in allowed
+                   and self.watch(r.source_ids[0]) for r in self._store.list_records())
+
+    def watch(self,key):
+        subject='insight:'+key+':watch'
+        row=self._store.get(self._signature(subject)[:24])
+        if (row and row.subject==subject and row.metadata.get('kind')=='watch'
+                and row.status is ProactiveSuggestionStatus.PENDING and row.expires_at>self._clock()
+                and 'notification' not in row.delivered_channels):
+            return row
+
+    def update_watch(self,key,label,previous):
+        from jarvis.models.proactive import ProactiveSuggestionKind
+        current=self.watch(key)
+        if previous:
+            if not current or previous!=current.created_at.isoformat():return False
+            self._store.delete(current.suggestion_id)
+            self._advice.pop(current.subject,None)
+            return True
+        if current or not self.policy.notification_enabled:return False
+        candidate=ProactiveCandidate(ProactiveSuggestionKind.ATTENTION,'insight:'+key+':watch',
+            'Reported closed.','A shared check was requested until this contact reported closed.',1.0,(key,))
+        if not self.policy.permits_candidate(candidate,suppressed=self._store.is_suppressed(candidate.subject)):return False
+        now=self._clock().astimezone(timezone.utc)
+        record=replace(self._suggestion(candidate,None,now),expires_at=now+timedelta(hours=24),
+                       metadata={'kind':'watch','label':label})
+        self._advice.pop(record.subject,None)
+        self._store.upsert(record)
+        return self.watch(key)==record
+
+    async def _check_watches(self,reader,rows,now):
+        """Only surface a closure after a second permitted read of the same opening."""
+        container=reader.container
+        if not self.policy.notification_enabled:return
+        watches={r['entity_id']:w for r in rows if r.get('state')=='off'
+                 and r['entity_id'].startswith('binary_sensor.') and (w:=self.watch(r['entity_id']))}
+        if not watches:return
+        import asyncio
+        try:
+            latest=await asyncio.wait_for(container.home_assistant.get_states_isolated(),3)
+        except (OSError,RuntimeError,TimeoutError,ValueError,AttributeError,TypeError):
+            return
+        if not isinstance(latest,(list,tuple)) or not all(isinstance(r,dict) for r in latest):return
+        at=self._clock()
+        allowed=self._permitted(container,at)
+        latest=[r for r in latest if r.get('entity_id') in allowed]
+        names=reader.opening_rows(latest)
+        for key,record in watches.items():
+            name=names.get(key)
+            if (not name or sum(n.casefold()==name.casefold() for n in names.values())!=1 or self._signature(name)!=record.metadata['label']
+                    or self.watch(key)!=record or self._store.is_suppressed('insight:'+key)):continue
+            matches=[r for r in latest if r['entity_id']==key]
+            if len(matches)!=1 or matches[0].get('state')!='off' or not self.window_sensor(matches[0],name):continue
+            stamp=reader.instant(matches[0].get('last_changed'))
+            if stamp and record.created_at<=stamp<=at:
+                self._show_advice(record,container,at,name+' —')
+
     async def review_windows(self,container,states):
         """One background decision per scan, with priority for the existing cooling check."""
         self._advice={}
-        if await self._review_cooling(container,states):return
+        cooling=await self._review_cooling(container,states)
         from jarvis.assistant_single_day import coordinator_for,provider_class,AgendaProvider
         from jarvis.assistant_sources import SourceTools
         from jarvis.models.proactive import ProactiveSuggestionKind
@@ -256,11 +358,14 @@ class ProactiveAssistanceManager:
                     and not any(status.endswith('sensor active') for _,status in facts['exceptions']))
         if not usable(rows,now):return
         reader=SourceTools(owner)
+        await self._check_watches(reader,rows,now)
+        if cooling:return
         rate_revision=self._store.rate_preference()[1]
         options=await self._opportunities(reader,rows,now)
         if rate_revision!=self._store.rate_preference()[1]:options.pop('electricity',None)
         choices={}
         for kind,(ids,episode,signals,summary,reason) in options.items():
+            if self.paused(container,kind,ids[0]):continue
             subject='insight:'+ids[0]
             if self._store.is_suppressed(subject):continue
             identifier=hashlib.sha256(subject.encode()).hexdigest()[:24]
@@ -301,6 +406,7 @@ class ProactiveAssistanceManager:
         def snapshot(items):
             return {r['entity_id']:(r.get('state'),r.get('last_changed'),r.get('attributes')) for r in items if r['entity_id'] in ids}
         if snapshot(current)!=snapshot(rows):return
+        if self.paused(container,kind,ids[0]):return
         if kind=='electricity' and rate_revision!=self._store.rate_preference()[1]:return
         if kind=='routine' and not self._routine_enabled(container):return
         candidate=ProactiveCandidate(ProactiveSuggestionKind.ATTENTION,subject,question,reason,0.9,ids)
@@ -326,6 +432,9 @@ class ProactiveAssistanceManager:
         if not record.subject.startswith('insight:'):return True
         info=self._advice.get(record.subject)
         return bool(info and now<info[1] and set(record.source_ids)<=self._permitted(info[0],now)
+                    and not self.paused(info[0],record.metadata.get('kind'),record.source_ids[0])
+                    and (record.metadata.get('kind')!='watch' or self.policy.notification_enabled
+                         and not self._store.is_suppressed('insight:'+record.source_ids[0]))
                     and (info[3] is None or info[3]==self._store.rate_preference()[1])
                     and (record.metadata.get('kind')!='routine' or self._routine_enabled(info[0]))
                     and not self._store.is_suppressed(record.subject))
@@ -680,7 +789,7 @@ class ProactiveAssistanceManager:
         records = sorted(
             (
                 record for record in self._store.list_records()
-                if record.status in {
+                if record.metadata.get('kind')!='watch' and record.status in {
                     ProactiveSuggestionStatus.PENDING,
                     ProactiveSuggestionStatus.SNOOZED,
                 }

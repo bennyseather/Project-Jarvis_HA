@@ -48,6 +48,9 @@ class SQLiteProactiveStore:
             self._connection.execute("""CREATE TABLE IF NOT EXISTS proactive_rate_preference (
                 id INTEGER PRIMARY KEY CHECK(id=1), mode TEXT NOT NULL CHECK(mode IN ('standard','significant')),
                 revision INTEGER NOT NULL)""")
+            self._connection.execute("""CREATE TABLE IF NOT EXISTS proactive_ratings (
+                topic TEXT PRIMARY KEY, notice TEXT NOT NULL, days TEXT NOT NULL,
+                pause_until REAL NOT NULL, updated REAL NOT NULL)""")
             if version < 4:
                 self._connection.execute("UPDATE schema_version SET version=4")
 
@@ -62,6 +65,20 @@ class SQLiteProactiveStore:
             change=self._connection.execute('UPDATE proactive_rate_preference SET mode=?, revision=revision+1 WHERE id=1 AND revision=?',
                                             (mode,revision))
             return change.rowcount==1 and self.rate_preference()==(mode,revision+1)
+
+    def ratings(self,topic,now):
+        row=self._connection.execute("SELECT notice,days,pause_until FROM proactive_ratings "
+            "WHERE topic=? AND updated BETWEEN ? AND ?",(topic,now-30*86400,now)).fetchone()
+        return (row[0],json.loads(row[1]),row[2]) if row else (None,[],0)
+
+    def save_rating(self,topic,notice,days,pause,previous,now):
+        until=now+7*86400 if pause else 0
+        with self._connection:
+            self._connection.execute('DELETE FROM proactive_ratings WHERE updated<?',(now-30*86400,))
+            if self.ratings(topic,now)[0]!=previous or notice==previous:return False
+            self._connection.execute("INSERT OR REPLACE INTO proactive_ratings VALUES (?,?,?,?,?)",
+                                     (topic,notice,json.dumps(days),until,now))
+        return self.ratings(topic,now)==(notice,days,until)
 
     def lighting_notices(self):
         return {row[0] for row in self._connection.execute("SELECT id FROM proactive_lighting_notices")}
