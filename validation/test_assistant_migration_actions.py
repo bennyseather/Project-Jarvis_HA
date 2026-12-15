@@ -394,6 +394,43 @@ class OperationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual('keep' in action.personalise_plan(self.state,plan),expected)
             self.assertFalse(self.gate.calls)
 
+    async def test_tonight_does_not_replace_weekends_or_explain_to_another_actor(self):
+        from jarvis.household_speaker import speaker_scope
+        from zoneinfo import ZoneInfo
+        with calendar_scope(dict(actor='account',read=True,write=True)),speaker_scope(
+                dict(member_id='benny',basis='voice_match',conversation_id='chat'),self.f.p,'chat'):
+            action,rows,args=await self.reviewed_plan()
+            self.state.pending.clear()
+            plan=await action.household_plan('bedtime')
+            item=plan['targets'][0]
+            key=action.plan_key(self.state,'bedtime',item)
+            original={'accepted':True,'period':'weekends'}
+            action.save_plan_history({key:original})
+            def at(day,hour):
+                self.f.a.now=lambda:datetime(2026,12,day,hour,tzinfo=ZoneInfo('Europe/Oslo'))
+            at(7,21)
+            edit=await action.preference_edit(self.state,item[1],'bedtime','tonight')
+            action.pending(self.state,'plan_preference',edit,action.preference_summary('bedtime',item,'tonight'))
+            handle,=self.state.pending
+            self.state.last_answer={'host_review_displayed':True,'reviewed_pending_handles':[handle]}
+            args['pending_handle']=handle
+            self.assertFalse(action.plan_conflict(self.state,plan))
+            await action.action_confirm(args,self.state)
+            at(8,5)
+            check=action.personalise_plan(self.state,plan)
+            reviewer=action.reviewer(self.state)
+            self.assertIn('tonight',action.plan_reasons(self.state,check,reviewer)[0]['reason'])
+            with calendar_scope(dict(actor='other',read=True,write=True)):
+                self.assertFalse(action.plan_reasons(self.state,check,reviewer))
+                self.assertFalse(action.plan_conflict(self.state,plan))
+            at(8,6)
+            self.assertFalse(action.plan_conflict(self.state,plan))
+            self.assertFalse(action.plan_reasons(self.state,check,reviewer))
+            at(12,22)
+            self.assertTrue(action.plan_conflict(self.state,plan))
+            self.assertEqual(action.plan_history()[key]['period'],'weekends')
+            self.assertFalse(self.gate.calls)
+
     async def test_plan_preference_needs_three_days_and_specific_consent(self):
         from datetime import timedelta
         from jarvis.household_speaker import speaker_scope
@@ -678,6 +715,67 @@ class OperationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(vote(5,22,False)['avoid_percent'],22)
         self.f.a.now=lambda:day+timedelta(days=51)
         self.assertEqual(action.lighting_reactions('key'),{})
+
+    def test_one_new_trial_does_not_refresh_an_expired_brightness(self):
+        from datetime import timedelta
+        from jarvis.assistant_actions import ActionTools
+        action=ActionTools(self.f.a,self.tools.sources)
+        now=self.f.a.now()
+        for day,level in enumerate((20,20,20,45)):
+            self.f.a.now=lambda:now+timedelta(days=day)
+            action.lighting_reactions('test',dict(level=level,accepted=True,revised=level==45))
+        self.f.a.now=lambda:now+timedelta(days=47)
+        current=action.lighting_reactions('test')
+        self.assertNotIn('usual_percent',current)
+        self.assertEqual(current['last_verified_percent'],45)
+        self.assertNotIn('change',current)
+
+    def test_declined_lighting_change_cannot_promote_when_the_old_choice_expires(self):
+        from datetime import timedelta
+        from jarvis.assistant_actions import ActionTools
+        action=ActionTools(self.f.a,self.tools.sources)
+        now=self.f.a.now()
+        for day in (0,1,2,35,36,37):
+            self.f.a.now=lambda:now+timedelta(days=day)
+            action.lighting_reactions('test',dict(level=20 if day<3 else 45,accepted=True,
+                                                  revised=day>=35,dismissed=day==37))
+        self.f.a.now=lambda:now+timedelta(days=48)
+        current=action.lighting_reactions('test')
+        self.assertNotIn('usual_percent',current)
+        self.assertIsNone(current['suggested_percent'])
+        self.assertNotIn('change',current)
+
+    async def test_changed_lighting_needs_three_revised_days_and_separate_approval(self):
+        from jarvis.household_speaker import speaker_scope
+        from jarvis.assistant_actions import ActionTools
+        from datetime import timedelta
+        with calendar_scope(dict(actor='account',read=True,write=True)),speaker_scope(
+                dict(member_id='benny',basis='voice_match',conversation_id='chat'),self.f.p,'chat'):
+            home_fixture(self.f.c,self.addCleanup,self.f.a.now,self.f.client)
+            action=ActionTools(self.f.a,self.tools.sources)
+            key=action.reaction_key(self.state,'study','movie')
+            now=self.f.a.now()
+            def record(day,level):
+                self.f.a.now=lambda:now+timedelta(days=day)
+                return action.lighting_reactions(key,dict(level=level,accepted=True,revised=level!=20))
+            for i in range(3):record(i,20)
+            for i in (3,3,4):self.assertNotIn('change',record(i,45))
+            result=record(5,45)
+            self.assertEqual(result['usual_percent'],20)
+            self.assertEqual(result['change']['days'],3)
+            p=dict(result['change'],lighting=True,key=key,goal='movie',area='study',targets=['light.bookcase'],
+                   reviewer=action.reviewer(self.state))
+            self.turn('Yes')
+            action.pending(self.state,'plan_preference',p,action.brightness_summary(p))
+            handle,=self.state.pending
+            self.state.last_answer={'host_review_displayed':True,'reviewed_pending_handles':[handle]}
+            with calendar_scope(dict(actor='other',read=True,write=True)):
+                with self.assertRaises(ToolError):action.resolve_brightness_change(self.state,self.state.pending[handle],handle,True)
+            self.turn('No')
+            action.action_cancel(dict(pending_or_job_handle=handle),self.state)
+            self.assertNotIn('change',record(6,45))
+            for day in range(7,42):self.assertEqual(record(day,45)['usual_percent'],20)
+            self.assertFalse(self.gate.calls)
 
     async def test_startup_reserves_primary_for_foreground(self):
         import asyncio

@@ -613,10 +613,12 @@ class AssistantCoordinator:
             proposal['entity_targets']=[state.get(h,'entity') for h in args['entity_handles']]
             if name=='home_action' and (edit:=(state.turn.get('house_context') or {}).get('preference_edit')):
                 proposal={'preview_only':True,'leave_on':edit['item'][1],'period':edit['period']}
+                if edit['period']=='tonight':proposal['plan']=edit['goal']
             if name=='home_action' and (plan:=(state.turn.get('house_context') or {}).get('plan')):
                 proposal={'preview_only':True,'household_goal':plan['plan'],'turn_off':proposal['entity_targets']}
                 if plan.get('revision'):
                     proposal={'preview_only':True,'leave_on':plan['revision'][1]}
+                    if plan.get('once'):proposal['period']='tonight'
                 elif plan.get('recheck'):
                     proposal={'preview_only':True,'review_unfinished_devices':True}
             if name=='home_action' and (scene:=(state.turn.get('house_context') or {}).get('scene')):

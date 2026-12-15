@@ -1105,6 +1105,11 @@ class SourceTools:
         if state.turn.get('home_check'):
             self.require_household()
             scope=state.turn['home_check']
+            if scope=='plan_reason' and a=={'entity_handles':[]}:
+                reason=(state.turn.get('house_context') or {}).get('plan_reason')
+                if not reason:raise ToolError('plan_unavailable','No reviewed plan is available.')
+                facts={'scope':scope,**reason}
+                return result(facts,sources=[self.source('reviewed_plan',digest(facts))])
             if scope=='plan_exception' and a=={'entity_handles':[]}:
                 facts={'scope':scope,'single_exception_verified':False}
                 return result(facts,sources=[self.source('home_assistant',digest(facts))])

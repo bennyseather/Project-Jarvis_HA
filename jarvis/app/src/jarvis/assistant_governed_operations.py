@@ -519,6 +519,11 @@ def is_retained_replacement(operation,proposal):
 def admission_focus(operation,proposal):
     """Give Qwen the criteria for the operation it already selected."""
     if operation=='household_suggestion' and proposal.get('preview_only'):
+        if proposal.get('period')=='tonight':
+            return ('A temporary exclusion only. Use requested if the user asks for this device to stay on or '
+                    'be left alone tonight or just this time. A leaving plan requires explicit departure from home. '
+                    'Bedtime is the default for tonight. Reject switching on, another time, extra tasks, '
+                    'different devices, uncertainty, conditions and recurring requests. Nothing is executed.')
         if proposal.get('period'):
             return ('Check only the device and recurring days in this preview. Use requested when the user wants '
                     'leave_on to stay on for the proposed period. For example "Only keep the desk lamp on during '

@@ -551,7 +551,10 @@ class ActionTools:
         # history within the storage bound, but never treat it as recent.
         recent=[x for x in history if cutoff<x.get('day','')<=today.isoformat()]
         if decision:
-            event={**decision,'day':today.isoformat()}
+            # Carry the established level across the bounded event window. New
+            # observations are evidence for review, never consent to replace it.
+            baseline=self.lighting_reactions(key).get('basis')
+            event={**decision,'day':today.isoformat(),'baseline':baseline}
             recent=(recent+[event])[-32:]
             ledger[key]=(history+[event])[-32:]
             with db:
@@ -564,25 +567,112 @@ class ActionTools:
         if not recent[-1]['accepted'] and level==recent[-1]['level']:
             level=None
         days={}
+        usual=None
+        adopted=None
+        streak=set()
         for item in recent:
             value=item['level']
+            if 'baseline' in item:
+                basis=item['baseline'] or {}
+                usual=basis.get('level')
+                adopted=basis.get('adopted_on')
+                if usual:
+                    # Carry dated evidence across the 32-event cap. A newer
+                    # trial at another level never refreshes the old evidence.
+                    dates=days.setdefault(usual,set())
+                    dates.update(d for d in basis['days'] if cutoff<d<=today.isoformat())
+                    if not (adopted and cutoff<adopted<=today.isoformat()):adopted=None
+                    if not adopted and len(dates)<3:usual=None
             if not item['accepted']:
                 days.pop(value,None)
+                if usual==value:usual=adopted=None
             elif item.get('day'):
-                days.setdefault(value,set()).add(item['day'])
-        habitual=[value for value,dates in days.items() if len(dates)>=3]
+                # Trials made against a different established preference are
+                # review evidence only, including after that preference expires.
+                alternate=(item.get('baseline') or {}).get('level') not in (None,value)
+                if not alternate or item.get('adopted'):
+                    days.setdefault(value,set()).add(item['day'])
+                if item.get('adopted'):
+                    usual,adopted=value,item['day']
+                elif not alternate and usual is None and len(days[value])>=3:
+                    usual=value
+                if 'baseline' not in item:
+                    # Preserve the winner under the previous release's ranking.
+                    prior=[v for v,dates in days.items() if len(dates)>=3]
+                    if prior:usual=max(prior,key=lambda v:(len(days[v]),max(days[v])))
+            if (not item['accepted'] or not item['revised'] or item.get('dismissed') or item.get('adopted')
+                    or value!=level or not usual or value==usual):
+                streak.clear()
+            else:
+                streak.add(item['day'])
         result={'latest':{k:recent[-1][k] for k in ('accepted','level','revised')},
                 'last_verified_percent':level,'confirmed_count':accepted.count(level),
                 'avoid_percent':None if recent[-1]['accepted'] else recent[-1]['level']}
-        if habitual:
-            best=max(habitual,key=lambda value:(len(days[value]),max(days[value])))
-            result.update(usual_percent=best,verified_days=len(days[best]))
+        result['suggested_percent']=usual or (level if level in days else None)
+        if usual:
+            result.update(usual_percent=usual,verified_days=len(days[usual]),
+                          basis=dict(level=usual,days=sorted(days[usual])[-3:],adopted_on=adopted))
+            if len(streak)>=3:
+                result['change']={'previous':usual,'proposed':level,'days':len(streak),'revision':digest(recent)}
         return result
+
+    @staticmethod
+    def brightness_summary(change):
+        return (f"Change the usual {change['goal']} brightness in {change['area']} from "
+                f"{change['previous']}% to {change['proposed']}% for future suggestions? "
+                f"Revised on {change['days']} separate days. No further device action.")
+
+    async def offer_brightness_change(self,state,check,record):
+        change=(record or {}).get('change')
+        member=current_speaker.get().member_id
+        if (not change or not member or member!=self.lighting_member(state)
+                or not current_calendar_access.get().read or not check.get('revised')):return
+        decide=getattr(getattr(self.owner,'provider',None),'brightness_change',None)
+        if not callable(decide):return
+        try:
+            offer=await self.owner.coordinator.inference(decide,previous=change['previous'],
+                proposed=change['proposed'],days=change['days'])
+        except (OSError,ValueError,TimeoutError,ToolError,RuntimeError):
+            return
+        if not offer or self.lighting_reactions(check['key']).get('change')!=change:return
+        payload=dict(change,lighting=True,key=check['key'],area=check['area'],goal=check['goal'],
+                     targets=[lamp[0] for lamp in check['targets']],reviewer=self.reviewer(state))
+        self.pending(state,'plan_preference',payload,self.brightness_summary(payload))
+
+    def check_brightness_change(self,state,row,handle):
+        p=row['payload']
+        last=state.last_answer or {}
+        key=self.reaction_key(state,p['area'],p['goal'])
+        if (not key or key!=p['key'] or not current_speaker.get().member_id
+                or self.reviewer(state)!=p['reviewer'] or not current_calendar_access.get().read
+                or not set(p['targets'])<=self.sources.allowed or not last.get('host_review_displayed')
+                or last.get('reviewed_pending_handles')!=[handle] or row['binding']!=state.binding
+                or row['expires']<=self.owner.clock() or row['profile_revision']!=self.owner.profile._data['revision']
+                or row['summary']!=self.brightness_summary(p)
+                or self.lighting_reactions(key).get('change')!={k:p[k] for k in ('previous','proposed','days','revision')}):
+            raise ToolError('preference_changed','Review the current preference again before saving.')
+
+    def resolve_brightness_change(self,state,row,handle,accepted):
+        self.check_brightness_change(state,row,handle)
+        db=self.owner.store.db
+        with db:
+            raw=db.execute("SELECT value FROM assistant_state WHERE key='room_light_feedback'").fetchone()[0]
+            ledger=json.loads(raw)
+            events=ledger[row['payload']['key']]
+            today=self.owner.now().astimezone(ZoneInfo('Europe/Oslo')).date()
+            cutoff=(today-timedelta(days=45)).isoformat()
+            recent=[x for x in events if cutoff<x.get('day','')<=today.isoformat()]
+            if not recent or recent[-1] is not events[-1] or digest(recent)!=row['payload']['revision']:
+                raise ToolError('preference_changed','Review the current preference again before saving.')
+            events[-1]['adopted' if accepted else 'dismissed']=True
+            if not db.execute("UPDATE assistant_state SET value=? WHERE key='room_light_feedback' AND value=?",
+                              (json.dumps(ledger),raw)).rowcount:
+                raise ToolError('preference_changed','Review the current preference again before saving.')
 
     def record_lighting_choice(self,state,check,accepted):
         if (check.get('goal') and current_calendar_access.get().write
                 and check['key'] and check['key']==self.reaction_key(state,check['area'],check['goal'])):
-            self.lighting_reactions(check['key'],{'level':check['level'],'accepted':accepted,
+            return self.lighting_reactions(check['key'],{'level':check['level'],'accepted':accepted,
                                                    'revised':check.get('revised',False)})
 
     @staticmethod
@@ -590,7 +680,8 @@ class ActionTools:
         if check.get('plan'):
             return '\n'.join(['Turn off '+key.split('.')[0].replace('_',' ')+': '+name
                               for key,name in check['targets']]+
-                             ['Leave unchanged: '+name for key,name in check.get('keep',())]+
+                              ['Leave unchanged: '+name for key,name in check.get('keep',())]+
+                              (['This plan only. No preference change.'] if check.get('once') else [])+
                               ['Playback and recent motion: '+area for area in check.get('active_rooms',())]+
                              ['Open window (check manually): '+name for name in check['windows']])
         names=', '.join(item[1] for item in check['targets'])
@@ -650,7 +741,9 @@ class ActionTools:
         if busy:
             rooms=sorted({active[entities[k].area_id] for k in busy})
             if any(not re.fullmatch(r"[\w .()'-]{1,48}",area) for area in rooms):return
-            check.update(busy=busy,active_rooms=rooms)
+            sources={e.entity_id for e in permitted.values() if e.domain=='media_player'
+                     and e.state=='playing' and e.area_id in active}
+            check.update(busy=busy,active_rooms=rooms,activity_sources=sorted(sources|{motion[a][1] for a in active}))
         summary=self.light_summary(check)
         if len(summary)<=400 and redact_data(summary)==summary:
             return check
@@ -683,18 +776,23 @@ class ActionTools:
             db.execute("INSERT OR REPLACE INTO assistant_state VALUES ('plan_exclusions',?)",
                        (json.dumps(dict(list(history.items())[-128:])),))
 
+    def plan_night(self):
+        local=self.owner.now().astimezone(ZoneInfo('Europe/Oslo'))
+        return (local-timedelta(hours=6)).date().isoformat()
+
     def applies_today(self,record):
+        if record.get('night')==self.plan_night():return True
         if not record.get('accepted'):return False
         weekend=self.owner.now().astimezone(ZoneInfo('Europe/Oslo')).weekday()>=5
         return record.get('period','every_day') in ('every_day','weekends' if weekend else 'weekdays')
 
     async def preference_edit(self,state,device,goal,period):
-        """Resolve one already accepted exception in the speaker's own scope."""
+        """Resolve one personal exception without dispatching a device command."""
         self.write_access()
         home=getattr(self.container,'situational_intelligence',None)
         policy=getattr(self.container,'compound_orchestration_policy',None)
         if (not home or not home.policy.enabled or not policy or not policy.enabled
-                or period not in ('weekends','weekdays','every_day')
+                or period not in ('weekends','weekdays','every_day','tonight')
                 or goal not in ('bedtime','leaving','unspecified')
                 or not re.fullmatch(r"[\w .()'-]{1,48}",device) or redact_data(device)!=device):
             return
@@ -705,6 +803,13 @@ class ActionTools:
         if len(matches)!=1:return
         item=(matches[0].entity_id,matches[0].friendly_name)
         history=self.plan_history()
+        if period=='tonight':
+            if goal=='unspecified':goal='bedtime'
+            key=self.plan_key(state,goal,item)
+            if key and (key in history or len(history)<128):
+                return dict(key=key,goal=goal,item=item,revision=digest(history.get(key,{})),
+                            period=period,night=self.plan_night())
+            return
         edits=[]
         for target in ('bedtime','leaving') if goal=='unspecified' else (goal,):
             key=self.plan_key(state,target,item)
@@ -718,7 +823,36 @@ class ActionTools:
               or self.applies_today(history.get(self.plan_key(state,plan['plan'],item),{}))]
         if not keep:return plan
         targets=[item for item in plan['targets'] if item not in keep]
-        if targets:return {**plan,'targets':targets,'keep':keep}
+        if targets:
+            reasons={key:('media playback and recent motion in the same room' if key in plan.get('busy',())
+                          else 'you prefer this device left alone') for key,_ in keep}
+            revisions={k:digest(history.get(self.plan_key(state,plan['plan'],(k,n)),{})) for k,n in keep
+                       if k not in plan.get('busy',())}
+            return {**plan,'targets':targets,'keep':keep,'reasons':reasons,'reason_revisions':revisions}
+
+    def plan_reasons(self,state,check,reviewer):
+        if (not check.get('reasons') or not current_calendar_access.get().read
+                or not current_calendar_access.get().actor or reviewer!=self.reviewer(state)):
+            return []
+        history=self.plan_history()
+        reasons=[]
+        for item in check['keep']:
+            key,name=item
+            reason=check['reasons'].get(key)
+            if not reason or key not in self.sources.allowed:continue
+            basis='request'
+            if key in check.get('busy',()):
+                if not set(check['activity_sources'])<=self.sources.allowed:continue
+                basis='activity'
+            elif key not in check.get('requested_keep',()):
+                record=history.get(self.plan_key(state,check['plan'],item),{})
+                if not self.applies_today(record) or digest(record)!=check['reason_revisions'].get(key):continue
+                if record.get('night')==self.plan_night():reason='your request for tonight only'
+                else:
+                    reason+=' ('+record.get('period','every_day').replace('_',' ')+')'
+                    basis='preference'
+            reasons.append(dict(device=name,reason=reason,plan=check['plan'],basis=basis))
+        return reasons
 
     def plan_conflict(self,state,check):
         history=self.plan_history()
@@ -727,6 +861,8 @@ class ActionTools:
 
     @staticmethod
     def preference_summary(goal,item,period=None):
+        if period=='tonight':
+            return f'Tonight only, until 06:00 Oslo time, leave {item[1]} unchanged in {goal} plans. No device action or permanent change.'
         if period:
             days={'weekends':'on weekends only','weekdays':'on weekdays only','every_day':'every day'}[period]
             return f'For future {goal} plans, leave {item[1]} unchanged {days}. No device action.'
@@ -734,6 +870,7 @@ class ActionTools:
 
     def observe_plan(self,state,check):
         """Only a verified, explicitly amended plan can supply a new positive observation."""
+        if check.get('once'):return
         goal=check['plan']
         history=self.plan_history()
         before=dict(history)
@@ -747,7 +884,7 @@ class ActionTools:
             cutoff=(today-timedelta(days=45)).isoformat()
             if history.get(key,{}).get('accepted'):return
             if key not in history and len(history)>=128:
-                stale=next((k for k,v in history.items() if not v.get('accepted')),None)
+                stale=next((k for k,v in history.items() if not v.get('accepted') and v.get('night')!=self.plan_night()),None)
                 if not stale:return
                 history.pop(stale)
             old=history.pop(key,{})
@@ -770,7 +907,9 @@ class ActionTools:
                 or last.get('reviewed_pending_handles')!=[handle] or row['binding']!=state.binding
                 or row['expires']<=self.owner.clock() or row['profile_revision']!=self.owner.profile._data['revision']
                 or row['summary']!=self.preference_summary(payload['goal'],payload['item'],payload.get('period'))
-                or key not in history or digest(history[key])!=payload['revision']):
+                or (payload.get('period')=='tonight' and payload.get('night')!=self.plan_night())
+                or (key not in history and payload.get('period')!='tonight')
+                or digest(history.get(key,{}))!=payload['revision']):
             raise ToolError('preference_changed','Review the current preference again before saving.')
         return history
 
@@ -796,7 +935,9 @@ class ActionTools:
             return
         targets=list(old['targets'])
         omit=targets.pop(index)
-        return {**old,'targets':targets,'keep':old.get('keep',[])+[omit],'revision':omit}
+        return {**old,'targets':targets,'keep':old.get('keep',[])+[omit],'revision':omit,
+                'requested_keep':[*old.get('requested_keep',()),omit[0]],
+                'reasons':{**old.get('reasons',{}),omit[0]:'your request during this review'}}
 
     async def apply_household_plan(self,payload,state):
         check=payload['light_review']
@@ -979,7 +1120,9 @@ class ActionTools:
         row = self.confirmation_preflight(a, state)
         handle = a['pending_handle']
         payload=row['payload'];kind=row['kind']
-        if kind=='plan_preference':
+        if kind=='plan_preference' and payload.get('lighting'):
+            self.check_brightness_change(state,row,handle)
+        elif kind=='plan_preference':
             if 'period' in payload:
                 fresh=await self.preference_edit(state,payload['item'][1],payload['goal'],payload['period'])
                 if not fresh or fresh['key']!=payload['key']:
@@ -1054,12 +1197,21 @@ class ActionTools:
         elif kind=='household':
             done=self.owner.profile._edits.handle('confirm household change',payload['owner'])
             out=self.receipt(state,'household_change',done,status='confirmed' if done.get('status')=='success' else 'uncertain')
+        elif kind=='plan_preference' and payload.get('lighting'):
+            self.resolve_brightness_change(state,row,handle,True)
+            out=self.receipt(state,'memory_saved',{'operation':'plan_preference','lighting':True,
+                                                   'goal':payload['goal'],'level':payload['proposed']})
         elif kind=='plan_preference':
-            history[payload['key']]={'accepted':True}
-            if 'period' in payload:history[payload['key']]['period']=payload['period']
+            if payload.get('period')=='tonight':
+                history.setdefault(payload['key'],{})['night']=payload['night']
+            else:
+                old=history.get(payload['key'],{})
+                record=history[payload['key']]={'accepted':True}
+                if 'period' in payload:record['period']=payload['period']
+                if old.get('night')==self.plan_night():record['night']=old['night']
             self.save_plan_history(history)
             out=self.receipt(state,'memory_saved',{'operation':'plan_preference','goal':payload['goal'],
-                                                   'leave_unchanged':payload['item'][1]})
+                                                   'leave_unchanged':payload['item'][1],'period':payload.get('period','every_day')})
         elif kind=='home' and payload.get('steps'):
             done=await self.apply_household_plan(payload,state)
             if done['status']=='uncertain':
@@ -1067,6 +1219,8 @@ class ActionTools:
                     'remaining':check['targets'][done['verified_count']:],'keep':check.get('keep',[])}
             else:
                 self.observe_plan(state,check)
+                if check.get('reasons'):
+                    state.turn['explained_plan']=(check,payload['reviewer'])
             out=self.receipt(state,'home_action',done,status='confirmed' if done['status']=='success' else 'uncertain')
         elif kind=='home':
             self.mark_lock_dispatch_attempt(state,payload['proposal'])
@@ -1095,7 +1249,8 @@ class ActionTools:
                             verified=True
                             break
                 if verified:
-                    self.record_lighting_choice(state,check,True)
+                    record=self.record_lighting_choice(state,check,True)
+                    await self.offer_brightness_change(state,check,record)
                 done={'status':'success' if verified else 'uncertain','verified':verified,
                       'reviewed':row['summary'],'automatic_retry':False}
             out=self.home_receipt(state,payload['proposal'],done)
@@ -1156,10 +1311,13 @@ class ActionTools:
         row=state.pending[handle]
         if row['kind']=='plan_preference':
             self.write_access()
-            history=self.check_plan_preference(state,row,handle)
-            if 'period' not in row['payload']:
-                history.pop(row['payload']['key'])
-                self.save_plan_history(history)
+            if row['payload'].get('lighting'):
+                self.resolve_brightness_change(state,row,handle,False)
+            else:
+                history=self.check_plan_preference(state,row,handle)
+                if 'period' not in row['payload']:
+                    history.pop(row['payload']['key'])
+                    self.save_plan_history(history)
         check=row['payload'].get('light_review') or {}
         last=state.last_answer or {}
         if (check.get('goal') and row['binding']==state.binding and row['expires']>self.owner.clock()

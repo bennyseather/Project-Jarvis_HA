@@ -1,3 +1,7 @@
+## 0.45.192
+
+- Explain household plan exclusions, support tonight-only exceptions and ask before adopting revised brightness preferences.
+
 ## 0.45.191
 
 - Protect rooms in use, suggest manual window checks during cooling and review changes to the days a personal exception applies.
