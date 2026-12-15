@@ -1177,35 +1177,43 @@ class SourceTools:
         return facts
 
     async def closed_at_this_hour(self,keys,now):
-        """Require three complete, comparable local hours. Missing history is not a closed contact."""
+        return await self._contact_history(keys,now,opened=False)
+
+    async def opened_at_this_hour(self,keys,now):
+        return await self._contact_history(keys,now,opened=True)
+
+    async def _contact_history(self,keys,now,*,opened):
+        """Match the same local hour on all three days. An initial state isn't an event."""
         utc=ZoneInfo('UTC')
         hour=now.astimezone(ZONE).replace(minute=0,second=0,microsecond=0)
         if not keys or len(keys)>8 or hour.replace(fold=0).utcoffset()!=hour.replace(fold=1).utcoffset():return set()
-        closed=set(keys)
+        candidates=set(keys)
         try:
             for day in (1,2,3):
                 start=hour-timedelta(days=day)
                 if start.replace(fold=0).utcoffset()!=start.replace(fold=1).utcoffset():return set()
                 begin=start.astimezone(utc)
                 end=begin+timedelta(hours=1)
-                groups=await self.container.home_assistant.get_targeted_history(sorted(closed),begin,end)
+                groups=await self.container.home_assistant.get_targeted_history(sorted(candidates),begin,end)
                 seen=set()
                 received=set()
                 for group in groups:
                     if not group:continue
                     key=group[0].get('entity_id')
-                    if key not in closed or key in received:return set()
+                    if key not in candidates or key in received:return set()
                     received.add(key)
-                    seen.add(key)
                     stamps=[self.instant(r.get('last_changed') or r.get('last_updated')) for r in group]
-                    if (not all(stamps) or stamps[0]>begin or stamps[-1]>end or stamps!=sorted(stamps)
-                            or any(r.get('entity_id',key)!=key or r.get('state')!='off' for r in group)):
-                        seen.remove(key)
-                closed.intersection_update(seen)
-                if not closed:break
+                    if (not all(stamps) or stamps[0]>begin or stamps[-1]>end or group[0].get('state')!='off'
+                            or any(r.get('entity_id',key)!=key or r.get('state') not in ('on','off') for r in group)
+                            or any(t<=max(begin,prev) for prev,t in zip(stamps,stamps[1:]))):continue
+                    if opened:
+                        if any(r['state']=='on' and t<end for r,t in zip(group,stamps)):seen.add(key)
+                    elif all(r['state']=='off' for r in group):seen.add(key)
+                candidates.intersection_update(seen)
+                if not candidates:break
         except (OSError,RuntimeError,ValueError,TypeError,AttributeError,KeyError):
             return set()
-        return closed
+        return candidates
 
     async def rain_ahead(self,rows,now):
         forecasts=[r for r in rows if r['entity_id'].startswith('weather.')]
@@ -1262,7 +1270,7 @@ class SourceTools:
         active=slots[current_slot]
         if abs(active-current)>.011:return
         span=len(times)//24
-        costs=[(sum(slots[t] for t in times[i:i+span])/span,times[i])
+        costs=[(math.fsum(slots[t] for t in times[i:i+span])/span,times[i])
                for i in range(len(times)-span+1) if times[i]>=moment]
         # The rolling cost is linear between tariff boundaries. Also compare
         # the first remaining whole minute, prorating the two partial slots.
@@ -1281,10 +1289,10 @@ class SourceTools:
             price,at=min(costs)
             if compare:
                 initial,beginning=min(costs,key=lambda pair:pair[1])
-                facts.update(first_hour_mean=round(initial,3),first_hour_start=beginning,best_hour_start=at)
+                facts.update(first_hour_mean=initial,first_hour_start=beginning,best_hour_start=at)
             facts['cheapest_remaining_hour_today']={'start':at.astimezone(ZONE).strftime('%H:%M'),
                 'end':(at+timedelta(hours=1)).astimezone(ZONE).strftime('%H:%M'),
-                'window_minutes':60,'mean_NOK_per_kWh':round(price,3)}
+                'window_minutes':60,'mean_NOK_per_kWh':price if compare else round(price,3)}
         return facts
 
     async def energy_prices(self,rows,now,*,compare=False):
@@ -1381,6 +1389,34 @@ class SourceTools:
                 'forecast_today':weather,'current_NOK_per_kWh':prices.get('current_NOK_per_kWh'),
                 'cheapest_hour_today_remaining':best}
 
+    def notice_facts(self,rows,scope,context):
+        manager=self.container.proactive_manager
+        records=manager.recent_notices(self.container)
+        tokens=context.get('notices',())
+        if not tokens or not set(tokens)<=set(records):return {'unavailable':True}
+        names=self.opening_rows(rows)
+        matches=[]
+        ref=context.get('reference','').casefold()
+        for token in tokens:
+            record=records[token]
+            key=record.source_ids[0]
+            if record.metadata['kind']=='electricity':
+                if scope=='notice_reason' and not ref:
+                    matches.append({'reason':record.reason})
+                continue
+            target=[r for r in rows if r.get('entity_id')==key]
+            if len(target)!=1 or key not in names:continue
+            item=target[0]
+            name=names[key]
+            if record.metadata.get('label')!=manager._signature(name):return {'unavailable':True}
+            if ref and ref!=name.casefold():continue
+            if (scope=='notice_window' and item['attributes'].get('device_class')!='window'
+                    and not re.search(r'\b(window|vindu\w*)\b',name,re.I)):continue
+            matches.append({'device':name,'current_reading':{'on':'open','off':'closed'}.get(item.get('state'),'unknown'),
+                            'reason':record.reason})
+        if len(matches)!=1 or len(tokens)>1 and not ref:return {'clarify':True}
+        return matches[0]
+
     async def home_read(self, a, state):
         if state.turn.get('home_check'):
             self.require_household()
@@ -1394,7 +1430,8 @@ class SourceTools:
                 facts={'scope':scope,'single_exception_verified':False}
                 return result(facts,sources=[self.source('home_assistant',digest(facts))])
             service=getattr(self.container,'situational_intelligence',None)
-            special={'today_events','away_events','events_since','opening_duration','energy_use','energy_prices','daily_brief'}
+            special={'today_events','away_events','events_since','opening_duration','energy_use','energy_prices','daily_brief',
+                     'notice_reason','notice_window','notice_contact'}
             if (a!={'entity_handles':[]} or scope not in special|{'home_overview','recent_changes','bedtime_check','leaving_check','relax_check','routine_advice','lights_on','unknown_devices','exceptions','unfinished_devices'}
                     or not service or not service.policy.enabled):
                 raise ToolError('home_check_unavailable','No permitted whole-home check is available.',status='unavailable')
@@ -1407,7 +1444,8 @@ class SourceTools:
                 rows=[r for r in rows if r.get('entity_id') in permitted]
                 query=(state.turn.get('house_context') or {}).get('reference','')
                 if scope=='opening_duration':query=state.turn['text']
-                if scope=='daily_brief':details=await self.daily_brief(rows,permitted,now,service,mode)
+                if scope.startswith('notice_'):details=self.notice_facts(rows,scope,state.turn.get('house_context') or {})
+                elif scope=='daily_brief':details=await self.daily_brief(rows,permitted,now,service,mode)
                 elif scope=='energy_prices':details=await self.energy_prices(rows,now)
                 elif scope=='energy_use':details=await self.electricity_use(rows,now)
                 else:details=await self.recorded_openings(rows,now,scope,query)

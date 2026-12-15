@@ -1095,7 +1095,11 @@ class ActionTools:
         row=state.pending.get(a['pending_handle'])
         report_approval=bool(row and row['kind']=='planning_report' and quote=='yes, confirm that update')
         draft_approval=bool(row and row['kind']=='routine_draft' and quote=='yes, confirm')
-        if quote!=normalise(state.turn['text']) or (not report_approval and not draft_approval and quote not in {
+        rate_setting=bool(row and row['kind']=='electricity_alerts')
+        if rate_setting and quote in ('confirm household change','confirm reminder'):
+            raise ToolError('confirmation_required','Confirm only the displayed electricity preference.',status='forbidden')
+        rate_approval=rate_setting and quote=='yes, save that'
+        if quote!=normalise(state.turn['text']) or (not report_approval and not draft_approval and not rate_approval and quote not in {
                 'yes','yes please','yes, please','confirm','go ahead','approved','do it','ja','ja takk','bekreft','gjør det','gjer det',
                 'apply that change','please apply that change',
                 'confirm household change','confirm reminder'}):
@@ -1120,6 +1124,14 @@ class ActionTools:
         row = self.confirmation_preflight(a, state)
         handle = a['pending_handle']
         payload=row['payload'];kind=row['kind']
+        if kind=='electricity_alerts':
+            manager=self.container.proactive_manager
+            last=state.last_answer or {}
+            if (not manager.policy.enabled or payload['reviewer']!=self.reviewer(state)
+                    or not last.get('host_review_displayed') or last.get('reviewed_pending_handles')!=[handle]
+                    or row['summary']!=manager.rate_review(payload['mode'])
+                    or manager._store.rate_preference()[1]!=payload['revision']):
+                raise ToolError('review_required','Review the current shared electricity preference again.')
         if kind=='plan_preference' and payload.get('lighting'):
             self.check_brightness_change(state,row,handle)
         elif kind=='plan_preference':
@@ -1262,6 +1274,10 @@ class ActionTools:
                     raise ToolError('reminder_changed','Reminder data or due time changed; review again')
                 data['items'].append(payload['row']);reminder._save(data)
             out=self.receipt(state,'reminder_saved',{'owner':payload['row']['owner'],'text':payload['row']['text'],'due':payload['row']['due']})
+        elif kind=='electricity_alerts':
+            if not manager._store.save_rate_preference(payload['mode'],payload['revision']):
+                raise ToolError('setting_changed','The electricity preference changed. Please review again.')
+            out=self.receipt(state,'assistant_policy_changed',manager.rate_limits())
         elif kind=='assistant_policy':
             self.owner.policy.update(**payload['flags'])
             out=self.receipt(state,'assistant_policy_changed',payload['flags'])
@@ -1505,6 +1521,17 @@ class ActionTools:
         setting=a['setting'];operation=a['operation']
         if setting=='pending_suggestions':
             return self.suggestion(a,state)
+        if setting=='electricity_alerts':
+            manager=getattr(self.container,'proactive_manager',None)
+            if not manager or not manager.policy.enabled or a!=state.turn.get('suggestion_call'):
+                raise ToolError('setting_unavailable','Choose a supported electricity alert preference.')
+            if operation=='inspect':return result(manager.rate_limits())
+            self.write_access()
+            mode=a.get('value')
+            if operation!='preview_change' or mode not in manager.RATE_LIMITS:
+                raise ToolError('invalid_setting_value','Choose significant or standard.')
+            return self.pending(state,'electricity_alerts',dict(mode=mode,revision=manager._store.rate_preference()[1],
+                reviewer=self.reviewer(state)),manager.rate_review(mode))
         manager=getattr(self.container,'personality_manager',None)
         if operation=='forget_summary' and setting in ('conversation','summary','summaries'):
             self.write_access()

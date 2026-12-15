@@ -15,6 +15,19 @@ from jarvis.models.proactive import (
 
 
 class ProactiveAssistanceManager:
+    RATE_LIMITS={'standard':(25,0.30),'significant':(50,0.75)}
+
+    def rate_limits(self,mode=None):
+        if mode is None:mode=self._store.rate_preference()[0] if self._store is not None else 'standard'
+        percent,minimum=self.RATE_LIMITS[mode]
+        return dict(mode=mode,minimum_percent=percent,minimum_NOK_per_kWh=minimum)
+
+    def rate_review(self,mode):
+        limits=self.rate_limits(mode)
+        return (f"Shared household electricity suggestions — {mode}. Require a one-hour average rate drop of "
+                f"at least {limits['minimum_percent']}% and {limits['minimum_NOK_per_kWh']:.2f} NOK/kWh. "
+                "No device changes.")
+
     def __init__(self, store, policy, detector, action_gateway=None, clock=None):
         self._store = store
         self.policy = policy
@@ -27,6 +40,7 @@ class ProactiveAssistanceManager:
         self._window_samples = {}
         self._window_until = {}
         self._advice = {}
+        self._notices = {}
         self._retry_after = datetime.min.replace(tzinfo=timezone.utc)
         self._last_scan = None
 
@@ -139,19 +153,28 @@ class ProactiveAssistanceManager:
         if mode and mode.name!='home':return frozenset()
         return frozenset(container.proactive_allowed_entities).difference(mode.excluded_entities if mode else ())
 
+    @staticmethod
+    def _routine_enabled(container):
+        routines=getattr(container,'contextual_routines',None)
+        return bool(routines and routines.policy.enabled)
+
     async def _opportunities(self,reader,rows,now):
         """Bounded evidence only. The assistant chooses among supported suggestions."""
         import asyncio
         from jarvis.assistant_sources import ZONE
         names=reader.opening_rows(rows)
         contacts={}
+        closed=[]
         for row in rows:
             key=row['entity_id']
-            if not (key in names and key.startswith('binary_sensor.') and row.get('state')=='on'
+            if not (key in names and key.startswith('binary_sensor.') and row.get('state') in ('on','off')
                     and (row.get('attributes') or {}).get('device_class') in ('window','opening')
                     and list(names.values()).count(names[key])==1 and 'cooling-window:'+key not in self._window_until
                     and not self._store.is_suppressed('insight:'+key)):continue
             start=reader.instant(row.get('last_changed'))
+            if row['state']=='off':
+                if start and start<=now and self._routine_enabled(reader.container):closed.append(key)
+                continue
             if start and timedelta(minutes=10)<=now-start<=timedelta(hours=24):
                 contacts[key]=start
         long_open=[k for k,t in contacts.items() if now-t>=timedelta(minutes=90)]
@@ -161,7 +184,7 @@ class ProactiveAssistanceManager:
         local=now.astimezone(ZONE)
         baseline,rain,prices=await asyncio.gather(
             bounded(reader.closed_at_this_hour(long_open,local)),
-            bounded(reader.rain_ahead(rows,local)) if contacts else asyncio.sleep(0),
+            bounded(reader.rain_ahead(rows,local)) if contacts or closed else asyncio.sleep(0),
             bounded(reader.energy_prices(rows,local,compare=True)))
         options={}
         # HA withdraws stale notices on the next scan. Allow time for both
@@ -181,14 +204,31 @@ class ProactiveAssistanceManager:
                     dict(open_minutes=minutes,rain_forecast_in_minutes=int((at-now).total_seconds()//60)),
                     f'{names[key]} — reported open. Rain forecast for {at.astimezone(ZONE):%H:%M}.',
                     'Rain is forecast soon. The contact does not establish exposure to rain.'))
+        if closed and rain and rain[1]>next_review and 'rain' not in options:
+            weather,at=rain
+            hour=at.astimezone(ZONE)
+            if not (hour.minute or hour.second or hour.microsecond or self.policy.is_quiet(hour)):
+                repeated=await bounded(reader.opened_at_this_hour(closed,hour))
+                if repeated:
+                    key=sorted(repeated)[0]
+                    options['routine']=((key,weather),local.date(),
+                        dict(previous_days_opened_this_hour=3,currently_closed=True,
+                             rain_forecast_in_minutes=int((at-now).total_seconds()//60)),
+                        f'{names[key]} — opened during the {hour:%H:%M} hour on each of the past three days. '
+                        f'Rain forecast for {hour:%H:%M}.',
+                        'Rain was forecast for the hour when the contact opened on each of the previous three days.')
         if prices and 'best_hour_start' in prices:
             start=prices['best_hour_start']
             earlier=prices['first_hour_start']
             first=prices['first_hour_mean']
             best=prices['cheapest_remaining_hour_today']['mean_NOK_per_kWh']
+            limits=self.rate_limits()
+            from decimal import Decimal
+            drop=Decimal(str(first))-Decimal(str(best))
             if (earlier>next_review and timedelta(minutes=60)<=start-earlier<=timedelta(hours=6)
-                    and first-best>=max(0.30,abs(first)*0.25)
+                    and drop>=max(Decimal(str(limits['minimum_NOK_per_kWh'])),abs(Decimal(str(first)))*limits['minimum_percent']/100)
                     and not self.policy.is_quiet(start) and not self.policy.is_quiet(start+timedelta(minutes=59))):
+                first,best=round(first,3),round(best,3)
                 options['electricity']=((prices['source'],),local.date(),
                     dict(first_hour_NOK_kWh=first,later_hour_NOK_kWh=best,wait_minutes=int((start-earlier).total_seconds()//60)),
                     f'One-hour electricity averages today — {earlier.astimezone(ZONE):%H:%M}: {first:g} vs '
@@ -215,7 +255,10 @@ class ProactiveAssistanceManager:
             return (len({r['entity_id'] for r in rows})==len(rows) and not facts['partial']
                     and not any(status.endswith('sensor active') for _,status in facts['exceptions']))
         if not usable(rows,now):return
-        options=await self._opportunities(SourceTools(owner),rows,now)
+        reader=SourceTools(owner)
+        rate_revision=self._store.rate_preference()[1]
+        options=await self._opportunities(reader,rows,now)
+        if rate_revision!=self._store.rate_preference()[1]:options.pop('electricity',None)
         choices={}
         for kind,(ids,episode,signals,summary,reason) in options.items():
             subject='insight:'+ids[0]
@@ -258,10 +301,13 @@ class ProactiveAssistanceManager:
         def snapshot(items):
             return {r['entity_id']:(r.get('state'),r.get('last_changed'),r.get('attributes')) for r in items if r['entity_id'] in ids}
         if snapshot(current)!=snapshot(rows):return
+        if kind=='electricity' and rate_revision!=self._store.rate_preference()[1]:return
+        if kind=='routine' and not self._routine_enabled(container):return
         candidate=ProactiveCandidate(ProactiveSuggestionKind.ATTENTION,subject,question,reason,0.9,ids)
         if not self.policy.permits_candidate(candidate,suppressed=self._store.is_suppressed(subject)):return
         record=replace(self._suggestion(candidate,None,at),
             metadata={'episode':hashlib.sha256(str(episode).encode()).hexdigest(),'kind':kind,
+                      'label':self._signature(reader.opening_rows(rows).get(ids[0],'')),
                       'match':self._signature(summary)})
         self._store.upsert(record)
         self._show_advice(record,container,now,summary)
@@ -272,13 +318,16 @@ class ProactiveAssistanceManager:
         return hashlib.sha256(summary.encode()).hexdigest()
 
     def _show_advice(self,record,container,now,summary):
+        revision=self._store.rate_preference()[1] if record.metadata.get('kind')=='electricity' else None
         self._advice[record.subject]=(container,now+timedelta(seconds=self.policy.scan_interval_seconds),
-                                      summary+' '+record.message)
+                                      summary+' '+record.message,revision)
 
     def _visible(self,record,now):
         if not record.subject.startswith('insight:'):return True
         info=self._advice.get(record.subject)
         return bool(info and now<info[1] and set(record.source_ids)<=self._permitted(info[0],now)
+                    and (info[3] is None or info[3]==self._store.rate_preference()[1])
+                    and (record.metadata.get('kind')!='routine' or self._routine_enabled(info[0]))
                     and not self._store.is_suppressed(record.subject))
 
     def _display(self,record):
@@ -552,10 +601,32 @@ class ProactiveAssistanceManager:
             "confidence": item[3].confidence,
         } for item in sorted(ranked)[:limit])
 
+    def recent_notices(self,container):
+        """Short-lived references to actual shared notifications, never transcripts."""
+        now=self._clock()
+        allowed=self._permitted(container,now)
+        records={}
+        for token,(identifier,created,when) in tuple(self._notices.items()):
+            if not timedelta(0)<=now-when<timedelta(minutes=20):
+                del self._notices[token]
+                continue
+            r=self._store.get(identifier)
+            if (r and r.created_at==created and 'notification' in r.delivered_channels
+                    and (r.metadata.get('kind')!='routine' or self._routine_enabled(container))
+                    and r.status is ProactiveSuggestionStatus.PENDING and r.expires_at>now
+                    and r.source_ids and set(r.source_ids)<=allowed and not self._store.is_suppressed(r.subject)):
+                records[token]=r
+        return records
+
     def mark_delivered(self, suggestion_id: str, channel: str) -> None:
         record = self._store.get(suggestion_id)
         if record is None or channel in record.delivered_channels:
             return
+        if channel=='notification' and record.subject.startswith('insight:') and self._visible(record,self._clock()):
+            token=hashlib.sha256((suggestion_id+record.created_at.isoformat()).encode()).hexdigest()
+            self._notices[token]=(suggestion_id,record.created_at,self._clock())
+            while len(self._notices)>self.policy.maximum_pending:
+                del self._notices[next(iter(self._notices))]
         self._store.upsert(replace(
             record,
             delivered_channels=tuple(sorted((*record.delivered_channels, channel))),

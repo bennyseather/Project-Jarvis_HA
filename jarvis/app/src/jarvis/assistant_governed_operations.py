@@ -565,7 +565,7 @@ def admission_focus(operation,proposal):
                 'household likes the proposed brightness in that room. Repeated mentions are evidence. '
                 'Require the stated percentage, area and household scope. Reject a personal or guest preference, '
                 'a conflicted or corrected value, an example, an instruction to set the lights, or a refusal to retain it.')
-    if operation=='action_cancel' and proposal.get('reviewed_kind')=='plan_preference':
+    if operation=='action_cancel' and proposal.get('reviewed_kind') in ('plan_preference','electricity_alerts'):
         return ('An explicit no to remembering the displayed preference discards only that suggestion. '
                 'No device changes. Reject unrelated, hypothetical or conditional instructions.')
     if operation=='action_cancel' and proposal.get('reviewed_kind')=='light_review':
@@ -605,6 +605,12 @@ def admission_focus(operation,proposal):
             'A different value or setting does not match. Asking to inspect settings or to change '
             'the wording of a single reply does not request a saved change.')
     if operation=='assistant_settings' and proposal.get('operation')=='preview_change':
+        if proposal.get('setting')=='electricity_alerts':
+            return ('Check a preview only. No change without separate approval. Significant means the user '
+                    'wants electricity notifications only for substantial savings or big rate drops. Standard '
+                    'requires asking to restore normal electricity alerts. Require this direction and topic. '
+                    'Reject questions, uncertainty, specific numeric limits, complete suppression, temporary '
+                    'snoozing, device actions and changes to unrelated settings.')
         return ('Match the setting, scope and direction to the current request. Turning learning off for one named '
             'category calls for adaptive_learning for that category and value off or false. A global setting does not '
             'stand in for a category. A question about current settings does not request a change.')

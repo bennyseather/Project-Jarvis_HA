@@ -1,3 +1,7 @@
+## 0.45.195
+
+- Recheck recent home notices, review shared electricity alert limits and suggest waiting before recurring openings during forecast rain.
+
 ## 0.45.194
 
 - Offer quiet-hours-aware suggestions for unusual openings, forecast rain and cheaper electricity hours without operating devices.

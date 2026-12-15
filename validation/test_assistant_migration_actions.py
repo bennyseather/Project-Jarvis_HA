@@ -394,6 +394,59 @@ class OperationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual('keep' in action.personalise_plan(self.state,plan),expected)
             self.assertFalse(self.gate.calls)
 
+    def test_shared_rate_threshold_rejects_stale_or_unknown_choices(self):
+        from jarvis.proactive.store import SQLiteProactiveStore
+        from jarvis.proactive.manager import ProactiveAssistanceManager
+        store=SQLiteProactiveStore(':memory:')
+        self.addCleanup(store.close)
+        manager=ProactiveAssistanceManager(store,None,None)
+        self.assertEqual(store.rate_preference(),('standard',0))
+        self.assertFalse(store.save_rate_preference('never',0))
+        self.assertTrue(store.save_rate_preference('significant',0))
+        self.assertFalse(store.save_rate_preference('standard',0))
+        self.assertEqual(manager.rate_limits(),dict(mode='significant',minimum_percent=50,minimum_NOK_per_kWh=0.75))
+        self.assertTrue(store.save_rate_preference('standard',1))
+        self.assertEqual(store.rate_preference(),('standard',2))
+
+    def test_notification_requires_unambiguous_unchanged_source(self):
+        from jarvis.proactive.manager import ProactiveAssistanceManager
+        keys=['binary_sensor.a','binary_sensor.b']
+        rows=[dict(entity_id=k,state='off',attributes=dict(friendly_name=name,device_class='window'))
+              for k,name in zip(keys,['Study','Loft'])]
+        manager=self.f.c.proactive_manager=ProactiveAssistanceManager(None,None,None)
+        records={k:SimpleNamespace(source_ids=[k],reason='Rain forecast',metadata=dict(kind='rain',
+            label=manager._signature(row['attributes']['friendly_name']))) for k,row in zip(keys,rows)}
+        manager.recent_notices=lambda c:records
+        read=self.tools.sources.notice_facts
+        context=dict(notices=tuple(records))
+        self.assertEqual(read(rows,'notice_window',context),{'clarify':True})
+        context['reference']='Study'
+        self.assertEqual(read(rows,'notice_window',context)['current_reading'],'closed')
+        rows[0]['attributes']['friendly_name']='Kitchen'
+        self.assertEqual(read(rows,'notice_window',context),{'unavailable':True})
+        records.clear()
+        self.assertEqual(read(rows,'notice_reason',context),{'unavailable':True})
+
+    async def test_repeated_opening_requires_an_actual_transition_each_day(self):
+        from jarvis.assistant_sources import ZONE
+        from datetime import timedelta
+        now=datetime(2026,12,15,14,tzinfo=ZONE)
+        self.f.c.home_assistant=self.f.client
+        sensor='binary_sensor.study'
+        async def history(keys,start,end):
+            initial=dict(entity_id=sensor,state='off',last_changed=start.isoformat())
+            changed=dict(initial,state='on',last_changed=(start+timedelta(minutes=5)).isoformat())
+            return [[initial,changed]] if (now-start).days<3 else [last_day(initial,changed,end)]
+        self.f.client.get_targeted_history=history
+        read=self.tools.sources.opened_at_this_hour
+        last_day=lambda a,b,t:[a,b]
+        self.assertEqual(await read([sensor],now),{sensor})
+        for last_day in (lambda a,b,t:[a],lambda a,b,t:[dict(a,state='on')],
+                         lambda a,b,t:[a,dict(b,last_changed=t.isoformat())],
+                         lambda a,b,t:[a,dict(b,entity_id='binary_sensor.other')],
+                         lambda a,b,t:[a,dict(b,state='unavailable')],lambda a,b,t:[a,b,b]):
+            self.assertFalse(await read([sensor],now))
+
     async def test_unusual_opening_requires_three_closed_hours(self):
         from jarvis.assistant_sources import ZONE
         from datetime import timedelta
@@ -464,6 +517,35 @@ class OperationTests(unittest.IsolatedAsyncioTestCase):
         manager.policy=ProactiveAssistancePolicy()
         tariff['attributes']['app_nickname']='other'
         self.assertFalse(await offers())
+
+    async def test_alert_threshold_uses_full_precision_and_current_preference(self):
+        from jarvis.assistant_sources import ZONE
+        from jarvis.proactive.manager import ProactiveAssistanceManager
+        from jarvis.proactive.store import SQLiteProactiveStore
+        from jarvis.proactive.policy import ProactiveAssistancePolicy
+        from datetime import timedelta
+        now=datetime(2026,12,15,11,tzinfo=ZONE)
+        store=SQLiteProactiveStore(':memory:')
+        self.addCleanup(store.close)
+        manager=ProactiveAssistanceManager(store,ProactiveAssistancePolicy(),None)
+        self.f.c.home_assistant=self.f.client
+        tariff=dict(entity_id='sensor.rate',state='1.4996',last_updated=now.isoformat(),
+                    attributes=dict(app_nickname='test',unit_of_measurement='NOK/kWh',intraday_price_ranking=3))
+        slots=[dict(start_time=(now.replace(hour=0)+timedelta(hours=i)).isoformat(),
+                    price=0.7504 if i==14 else 1.4996) for i in range(24)]
+        self.f.client.call_service_response=AsyncMock(return_value={'prices':{'test':slots}})
+        async def offers():return await manager._opportunities(self.tools.sources,[tariff],now)
+        self.assertIn('electricity',await offers())
+        manager._permitted=lambda c,t:{'sensor.rate'}
+        queued=SimpleNamespace(subject='insight:sensor.rate',source_ids=('sensor.rate',),
+                               metadata={'kind':'electricity'},message='Wait?')
+        manager._show_advice(queued,self.f.c,now,'Cheaper later.')
+        self.assertTrue(manager._visible(queued,now))
+        self.assertTrue(store.save_rate_preference('significant',0))
+        self.assertFalse(manager._visible(queued,now))
+        self.assertFalse(await offers())
+        for i,row in enumerate(slots):row['price']=0.75 if i==14 else 1.5
+        self.assertIn('electricity',await offers())
 
     def test_advice_cannot_invent_rain_damage_or_switch_tasks(self):
         from jarvis.assistant_single_day import AgendaProvider

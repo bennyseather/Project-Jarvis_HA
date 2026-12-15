@@ -628,8 +628,8 @@ class AssistantCoordinator:
         if name=='action_cancel':
             target=args.get('pending_or_job_handle')
             pending=state.pending.get(target)
-            if pending and pending['kind']=='plan_preference' and (state.last_answer or {}).get('reviewed_pending_handles')==[target]:
-                proposal.update(reviewed_kind='plan_preference',reviewed_change=pending['summary'])
+            if pending and pending['kind'] in ('plan_preference','electricity_alerts') and (state.last_answer or {}).get('reviewed_pending_handles')==[target]:
+                proposal.update(reviewed_kind=pending['kind'],reviewed_change=pending['summary'])
             if (pending and pending['kind']=='home' and pending['payload'].get('light_review')
                     and (state.last_answer or {}).get('reviewed_pending_handles')==[target]):
                 proposal.update(reviewed_kind='light_review',reviewed_change=pending['summary'])
@@ -643,7 +643,7 @@ class AssistantCoordinator:
             home=pending.get('payload',{}).get('proposal') if pending.get('kind')=='home' else None
             if home and home.domain=='lock':
                 state.turn.setdefault('confirmation_lock_targets',[]).extend(home.entity_ids)
-            if (name=='action_confirm' and (home or pending.get('kind')=='plan_preference'
+            if (name=='action_confirm' and (home or pending.get('kind') in ('plan_preference','electricity_alerts')
                     or pending.get('kind')=='home' and pending['payload'].get('steps')) and reviewed==[handle]
                     and state.turn.get('primary_focus_enabled')):
                 from jarvis.assistant_actions import ActionTools

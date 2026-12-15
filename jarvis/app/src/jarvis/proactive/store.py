@@ -45,8 +45,23 @@ class SQLiteProactiveStore:
                 )"""
             )
             self._connection.execute("CREATE TABLE IF NOT EXISTS proactive_lighting_notices (id TEXT PRIMARY KEY)")
+            self._connection.execute("""CREATE TABLE IF NOT EXISTS proactive_rate_preference (
+                id INTEGER PRIMARY KEY CHECK(id=1), mode TEXT NOT NULL CHECK(mode IN ('standard','significant')),
+                revision INTEGER NOT NULL)""")
             if version < 4:
                 self._connection.execute("UPDATE schema_version SET version=4")
+
+    def rate_preference(self):
+        row=self._connection.execute('SELECT mode, revision FROM proactive_rate_preference WHERE id=1').fetchone()
+        return row or ('standard',0)
+
+    def save_rate_preference(self,mode,revision):
+        if mode not in ('standard','significant'):return False
+        with self._connection:
+            self._connection.execute("INSERT OR IGNORE INTO proactive_rate_preference VALUES (1,'standard',0)")
+            change=self._connection.execute('UPDATE proactive_rate_preference SET mode=?, revision=revision+1 WHERE id=1 AND revision=?',
+                                            (mode,revision))
+            return change.rowcount==1 and self.rate_preference()==(mode,revision+1)
 
     def lighting_notices(self):
         return {row[0] for row in self._connection.execute("SELECT id FROM proactive_lighting_notices")}
