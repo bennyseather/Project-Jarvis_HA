@@ -526,8 +526,8 @@ class ActionTools:
         if len(identity)==1 and identity <= {p['id'] for p in self.owner.profile._data['members']}:
             return next(iter(identity))
 
-    def home_topics(self,state,*,remember=None,forget=False):
-        """Two local dates of topic handles only. Never cache a reading or an answer."""
+    def home_topics(self,state,*,remember=None,forget=False,recent=False,room='',advised=False):
+        """Keep bounded check handles, never replies, sensor names or readings."""
         db=self.owner.store.db
         chat=digest(state.binding)
         if forget:
@@ -540,19 +540,37 @@ class ActionTools:
         except ToolError:return ()
         member=self.lighting_member(state)
         if not member or member!=current_speaker.get().member_id:return ()
-        today=self.owner.now().astimezone(ZoneInfo('Europe/Oslo')).date()
-        yesterday=today-timedelta(days=1)
+        now=self.owner.now().astimezone(ZoneInfo('Europe/Oslo'))
+        today=now.date()
         account=digest([access.actor,member,self.owner.profile._data['revision']])
+        valid=('energy_use','energy_prices','daily_brief','thermal_check')
         if remember:
-            key=f'home-topic:{today}:{account}:{chat}'
+            if remember not in valid:return
+            record={'topic':remember}
+            if remember=='thermal_check':
+                if not room:return
+                record['room']=room
+                if advised:record['advice_at']=now.isoformat()
+            key=f'home-topic:{today}:{account}:{remember}:{int(advised)}:{chat}'
             with db:
-                db.execute("DELETE FROM assistant_state WHERE key GLOB 'home-topic:*' AND key<?",(f'home-topic:{yesterday}:',))
-                db.execute("INSERT OR REPLACE INTO assistant_state VALUES (?,?)",(key,json.dumps(remember)))
+                cutoff=today-timedelta(days=7)
+                db.execute("DELETE FROM assistant_state WHERE key GLOB 'home-topic:*' AND key<?",(f'home-topic:{cutoff}:',))
+                db.execute("INSERT OR REPLACE INTO assistant_state VALUES (?,?)",(key,json.dumps(record)))
                 db.execute("DELETE FROM assistant_state WHERE key IN (SELECT key FROM assistant_state "
                            "WHERE key GLOB 'home-topic:*' ORDER BY rowid DESC LIMIT -1 OFFSET 64)")
             return
-        return tuple(sorted({json.loads(r[0]) for r in db.execute(
-            "SELECT value FROM assistant_state WHERE key GLOB ?",(f'home-topic:{yesterday}:{account}:*',))}))
+        items=[]
+        dates={str(today-timedelta(days=d)):d for d in range(1,8 if recent else 2)}
+        for key,value in db.execute("SELECT key,value FROM assistant_state WHERE key GLOB ? ORDER BY rowid DESC",
+                                    (f'home-topic:????-??-??:{account}:*',)):
+            day=key.split(':',2)[1]
+            if day not in dates:continue
+            rec=json.loads(value)
+            if isinstance(rec,str):rec={'topic':rec}  # Previous releases
+            if rec.get('topic') in valid:items.append(dict(rec,days=dates[day]))
+        items.sort(key=lambda rec:rec['days'])
+        if recent:return tuple(items)
+        return tuple(sorted({r['topic'] for r in items}))
 
     def reaction_key(self,state,area,goal):
         policy=self.container.adaptive_preferences

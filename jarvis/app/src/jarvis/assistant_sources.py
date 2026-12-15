@@ -1417,6 +1417,160 @@ class SourceTools:
         if len(matches)!=1 or len(tokens)>1 and not ref:return {'clarify':True}
         return matches[0]
 
+    @staticmethod
+    def degrees(value,*,outside=False):
+        if isinstance(value,bool):return None
+        try:v=float(value)
+        except (ValueError,TypeError,OverflowError):return None
+        if (-60 if outside else -5)<=v<=55:return round(v,1)
+
+    async def temperature_sample(self,key,at):
+        # Only an actual measurement near the same local hour. A recorder's
+        # older initial state is not proof of a measurement at that hour.
+        try:
+            groups=await self.container.home_assistant.get_targeted_history([key],at-timedelta(minutes=30),at)
+            group,=groups
+            if (group[0]['entity_id']!=key or
+                    group[0].get('attributes',{}).get('unit_of_measurement')!='°C'):return
+            samples=[]
+            for r in group:
+                stamp=self.instant(r.get('last_updated') or r.get('last_changed'))
+                if (r.get('entity_id',key)!=key or not stamp or stamp>at
+                        or r.get('attributes',{}).get('unit_of_measurement','°C')!='°C'):return
+                if samples and stamp<=samples[-1][0]:return
+                if stamp>=at-timedelta(minutes=30):samples.append((stamp,self.degrees(r['state'])))
+            if samples and all(v is not None for _,v in samples):return max(samples,key=lambda x:x[0])[1]
+        except (OSError,RuntimeError,ValueError,KeyError,IndexError,TypeError,AttributeError):
+            return None
+
+    async def window_outcome(self,key,contact,start,now):
+        """Evidence of a temperature change following closure, not proof of cause."""
+        end=start+timedelta(minutes=95)
+        if end>now or now-start>timedelta(days=8):return
+        try:
+            groups=await self.container.home_assistant.get_targeted_history(sorted([key,contact]),start,end)
+            series={}
+            for group in groups:
+                source=group[0]['entity_id']
+                if source in series or source not in (key,contact):return
+                if source==key and group[0].get('attributes',{}).get('unit_of_measurement')!='°C':return
+                rows=series[source]=[]
+                for r in group:
+                    stamp=self.instant(r.get('last_changed') or r.get('last_updated'))
+                    if (r.get('entity_id',source)!=source or not stamp or stamp>end
+                            or rows and stamp<=rows[-1][0]):return
+                    value=r['state']
+                    if source==key:
+                        if r.get('attributes',{}).get('unit_of_measurement','°C')!='°C':return
+                        value=self.degrees(value)
+                        if value is None:return
+                    elif value not in ('on','off'):return
+                    rows.append((stamp,value))
+            windows=series[contact]
+            if not start-timedelta(hours=1)<=windows[0][0]<=start or windows[0][1]!='on':return
+            closed=next(t for t,v in windows if v=='off')
+            if not start<closed<=start+timedelta(hours=1):return
+            if any(v!='off' for t,v in windows if closed<=t<=closed+timedelta(minutes=35)):return
+            before=[v for t,v in series[key] if closed-timedelta(minutes=10)<=t<=closed]
+            after=[(t,v) for t,v in series[key] if timedelta(minutes=30)<=t-closed<=timedelta(minutes=35)]
+            if before and after:
+                t,value=after[0]
+                return round(value-before[-1],1),round((t-closed).total_seconds()/60)
+        except (StopIteration,KeyError,TypeError,IndexError,ValueError,AttributeError,OSError,RuntimeError):
+            return None
+
+    async def thermal_facts(self,rows,now,service,state):
+        """Compare a single measured room. Never join unrelated sensors by name."""
+        utc=now.astimezone(ZoneInfo('UTC'))
+        rooms={}
+        outside=[]
+        by_id={r['entity_id']:r for r in rows}
+        openings=self.opening_rows(rows)
+        for e in service._assembler.assemble(rows,captured_at=now).entities:
+            key=e.entity_id
+            row=by_id[key]
+            a=e.attributes
+            stamp=self.instant(row.get('last_reported') or row.get('last_updated') or row.get('last_changed'))
+            if (not stamp or not timedelta(0)<=utc-stamp<=timedelta(hours=1)
+                    or e.state in ('unknown','unavailable','none','')):continue
+            if e.domain=='weather' and a.get('temperature_unit')=='°C':
+                if (v:=self.degrees(a.get('temperature'),outside=True)) is not None:outside.append(v)
+                continue
+            if not (e.area_id and e.area_name and re.fullmatch(r"[\w .()'-]{1,48}",e.area_name)
+                    and redact_data(e.area_name)==e.area_name):continue
+            room=rooms.setdefault((e.area_id,e.area_name),dict(temps=[],heat=[],windows=[]))
+            if e.domain=='climate' and a.get('temperature_unit',a.get('unit_of_measurement'))=='°C':
+                room['heat'].append((key,self.degrees(a.get('current_temperature')),self.degrees(a.get('temperature')),
+                                     a.get('hvac_action')))
+            if (e.domain=='sensor' and a.get('device_class')=='temperature' and a.get('unit_of_measurement')=='°C'
+                    and not re.search(r'gpu|cpu|battery|water|pipe|floor|outdoor|outside|boiler|fridge|freezer|gulv|ute.temp|vann',
+                                      key+' '+e.friendly_name,re.I)
+                    and (v:=self.degrees(e.state)) is not None):
+                room['temps'].append((key,v))
+            if (key in openings and e.domain=='binary_sensor' and e.state in ('on','off')
+                    and (a.get('device_class')=='window' or a.get('device_class')=='opening'
+                         and re.search(r'\b(window|vindu)\b',openings[key],re.I))):
+                room['windows'].append((key,openings[key],e.state))
+        candidates=[]
+        for (area,name),room in rooms.items():
+            heat=room['heat'][0] if len(room['heat'])==1 else None
+            if re.search(r'\b(outdoors?|outside|garden|patio|balcony|terrace|ute|hage|terrasse|balkong)\b',name,re.I):continue
+            if len(room['temps'])==1:
+                key,v=room['temps'][0]
+                if heat and heat[1] is not None and abs(v-heat[1])>2:continue
+            elif heat and heat[1] is not None:
+                key,v=heat[:2]
+            else:continue
+            candidates.append((v,key,area,name,heat,room['windows']))
+        if not candidates:return {'measurement_unavailable':True}
+        def signature(entry):
+            _,key,area,name,_,windows=entry
+            return digest([area,name,key,by_id[key].get('attributes',{}).get('friendly_name'),
+                           sorted(w[:2] for w in windows)])
+        from jarvis.assistant_actions import ActionTools
+        recent=ActionTools(self.owner,self).home_topics(state,recent=True)
+        thermal=[r for r in recent if r['topic']=='thermal_check']
+        if state.turn.get('rechecked_topic'):
+            if len({r['room'] for r in thermal})!=1:return {'measurement_unavailable':True}
+            candidates=[v for v in candidates if signature(v)==thermal[0]['room']]
+            if not candidates:return {'measurement_unavailable':True}
+            selected=candidates[0]
+        else:
+            choice=state.turn.get('thermal_selection')
+            if choice in ('warmest','coldest'):
+                selected=(max if choice=='warmest' else min)(candidates)
+            else:
+                matching=[v for v in candidates if v[3].casefold()==choice]
+                if len(matching)!=1:return {'measurement_unavailable':True}
+                selected=matching[0]
+        state.turn['thermal_room']=signature(selected)
+        temp,key,area,name,heat,windows=selected
+        details={'one_room':name,'current_C':temp}
+        if len(outside)==1:details['outside_C']=outside[0]
+        if heat:
+            if heat[2] is not None:details['setpoint_C']=heat[2]
+            if heat[3] in ('idle','heating','off','cooling'):details['hvac']=heat[3]
+        if len(windows)==1:details['window_sensor']='open' if windows[0][2]=='on' else 'closed'
+        if key.startswith('sensor.'):
+            times=[(now-timedelta(days=d)).astimezone(ZoneInfo('UTC')) for d in (1,2,3)]
+            if any(t.astimezone(ZONE).hour!=now.hour for t in times):return details
+            jobs=[self.temperature_sample(key,t) for t in times]
+            advice=next((r for r in thermal if r['room']==state.turn['thermal_room'] and 'advice_at' in r),None)
+            if advice and len(windows)==1 and (start:=self.instant(advice['advice_at'])):
+                jobs.append(self.window_outcome(key,windows[0][0],start,utc))
+            samples=await asyncio.gather(*(asyncio.wait_for(job,1) for job in jobs),return_exceptions=True)
+            if all(isinstance(s,float) for s in samples[:3]):
+                details['previous_three_days_same_time_mean_C']=round(sum(samples[:3])/3,1)
+            if len(samples)>3:
+                if isinstance(samples[3],tuple):
+                    delta,minutes=samples[3]
+                    details.update(last_window_advice_change_C=delta,after_closure_minutes=minutes,
+                                   temperature_direction='rose' if delta>0 else 'fell' if delta<0 else 'unchanged')
+                else:details['last_window_advice_change_C']='unverified'
+                if recent!=ActionTools(self.owner,self).home_topics(state,recent=True):
+                    raise ToolError('topic_expired','Prior advice is no longer available.')
+        return details
+
     async def home_read(self, a, state):
         if state.turn.get('home_check'):
             self.require_household()
@@ -1430,7 +1584,7 @@ class SourceTools:
                 facts={'scope':scope,'single_exception_verified':False}
                 return result(facts,sources=[self.source('home_assistant',digest(facts))])
             service=getattr(self.container,'situational_intelligence',None)
-            special={'today_events','away_events','events_since','opening_duration','energy_use','energy_prices','daily_brief',
+            special={'clarify_topic','thermal_check','today_events','away_events','events_since','opening_duration','energy_use','energy_prices','daily_brief',
                      'notice_reason','notice_window','notice_contact'}
             if (a!={'entity_handles':[]} or scope not in special|{'home_overview','recent_changes','bedtime_check','leaving_check','relax_check','routine_advice','lights_on','unknown_devices','exceptions','unfinished_devices'}
                     or not service or not service.policy.enabled):
@@ -1440,10 +1594,18 @@ class SourceTools:
             stewardship=getattr(self.container,'stewardship',None)
             mode=stewardship.current_mode(now) if stewardship else None
             if scope in special:
-                if state.turn.get('rechecked_topic'):
+                def check_topics():
                     from jarvis.assistant_actions import ActionTools
-                    if ActionTools(self.owner,self).home_topics(state)!=(scope,):
+                    recent=ActionTools(self.owner,self).home_topics(state,recent=True)
+                    topics=sorted({r['topic'] for r in recent})
+                    if (digest(recent)!=state.turn.get('topic_version') or not topics
+                            or scope!='clarify_topic' and topics!=[scope]):
                         raise ToolError('topic_expired','Ask which household check to repeat.')
+                    return topics
+                if scope=='clarify_topic':
+                    facts={'scope':scope,'choices':check_topics()}
+                    return result(facts,sources=[self.source('household_topics',digest(facts))])
+                if state.turn.get('rechecked_topic'):check_topics()
                 permitted=self.allowed.difference(mode.excluded_entities if mode else ())
                 rows=[r for r in rows if r.get('entity_id') in permitted]
                 query=(state.turn.get('house_context') or {}).get('reference','')
@@ -1451,12 +1613,14 @@ class SourceTools:
                 if scope.startswith('notice_'):details=self.notice_facts(rows,scope,state.turn.get('house_context') or {})
                 elif scope=='daily_brief':details=await self.daily_brief(rows,permitted,now,service,mode)
                 elif scope=='energy_prices':details=await self.energy_prices(rows,now)
+                elif scope=='thermal_check':details=await self.thermal_facts(rows,now,service,state)
                 elif scope=='energy_use':details=await self.electricity_use(rows,now)
                 else:details=await self.recorded_openings(rows,now,scope,query)
                 self.require_household()
                 latest=stewardship.current_mode(self.owner.now().astimezone(ZONE)) if stewardship else None
                 if not service.policy.enabled or not permitted<=self.allowed.difference(latest.excluded_entities if latest else ()):
                     raise ToolError('home_forbidden','Household access changed during the check.',status='forbidden')
+                if state.turn.get('rechecked_topic'):check_topics()
                 facts={'scope':scope,**details}
                 return result(facts,sources=[self.source('home_assistant',digest(facts))])
             data,snapshot=service.household_check(rows,self.allowed,now,scope,mode)

@@ -1,3 +1,7 @@
+## 0.45.197
+
+- Investigate temperature changes across permitted sources, revisit checks for a week and compare measured results after window advice.
+
 ## 0.45.196
 
 - Repeat a prior household check with fresh readings, follow an open window until closure and learn from confirmed suggestion feedback.

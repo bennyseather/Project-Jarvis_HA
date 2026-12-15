@@ -394,6 +394,75 @@ class OperationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual('keep' in action.personalise_plan(self.state,plan),expected)
             self.assertFalse(self.gate.calls)
 
+    def test_only_delivered_window_suggestions_count_as_advice(self):
+        from jarvis.assistant_single_day import window_suggestions
+        choices=window_suggestions('en-GB')
+        self.assertIn('Could you check the window?',choices)
+        self.assertIn('Would it be worth checking the window?',choices)
+        for status in ('','The window is open.',"Don't check the window."):
+            self.assertNotIn(status,choices)
+
+    def test_recent_checks_are_account_scoped_and_expire(self):
+        from jarvis.household_speaker import speaker_scope
+        from jarvis.assistant_actions import ActionTools
+        from datetime import timedelta
+        now=datetime(2026,12,15,12,tzinfo=timezone.utc)
+        self.f.a.now=lambda:now
+        topic=ActionTools(self.f.a,self.tools.sources).home_topics
+        with speaker_scope(dict(member_id='benny',basis='voice_match',conversation_id='chat'),self.f.p,'chat'):
+            with calendar_scope(dict(actor='first',read=True,write=True)):
+                topic(self.state,remember='thermal_check',room=digest('study'),advised=True)
+                topic(self.state,remember='daily_brief')
+                now+=timedelta(days=7)
+                checks=topic(self.state,recent=True)
+                self.assertEqual({r['topic'] for r in checks},{'thermal_check','daily_brief'})
+                self.assertNotIn('study',json.dumps(checks))
+                self.assertEqual(sum('advice_at' in r for r in checks),1)
+            with calendar_scope(dict(actor='other',read=True,write=True)):
+                self.assertFalse(topic(self.state,recent=True))
+            with calendar_scope(dict(actor='first',read=True,write=False)):
+                now+=timedelta(days=1)
+                self.assertFalse(topic(self.state,recent=True))
+                topic(self.state,remember='energy_use')
+                now+=timedelta(days=1)
+                self.assertFalse(topic(self.state,recent=True))
+
+    async def test_window_outcome_needs_matching_evidence_and_no_reopening(self):
+        from datetime import timedelta
+        start=datetime(2026,12,15,12,tzinfo=timezone.utc)
+        def row(n,value):
+            return dict(last_changed=(start+timedelta(minutes=n)).isoformat(),state=value)
+        temp=[dict(row(0,'19'),entity_id='sensor.t'),row(40,'18')]
+        window=[dict(row(0,'on'),entity_id='binary_sensor.w'),row(10,'off')]
+        self.f.client.get_targeted_history=AsyncMock(return_value=[window,temp])
+        def read():
+            return self.tools.sources.window_outcome('sensor.t','binary_sensor.w',start,start+timedelta(hours=2))
+        self.assertIsNone(await read())
+        temp[0]['attributes']={'unit_of_measurement':'°C'}
+        self.assertEqual(await read(),(-1,30))
+        for bad in ('on','unavailable'):
+            window.append(row(35,bad))
+            self.assertIsNone(await read())
+            window.pop()
+        temp.append(row(42,'NaN'))
+        self.assertIsNone(await read())
+        temp.pop()
+        temp[0]['entity_id']='sensor.other'
+        self.assertIsNone(await read())
+
+    async def test_thermal_history_ignores_old_and_wrong_unit(self):
+        from datetime import timedelta
+        at=datetime(2026,12,15,12,tzinfo=timezone.utc)
+        sample=dict(entity_id='sensor.t',state='20',last_changed=at.isoformat())
+        self.f.client.get_targeted_history=AsyncMock(return_value=[[sample]])
+        read=self.tools.sources.temperature_sample
+        self.assertIsNone(await read('sensor.t',at))
+        sample['attributes']=dict(unit_of_measurement='°C')
+        self.assertEqual(await read('sensor.t',at),20)
+        self.assertIsNone(await read('sensor.t',at+timedelta(hours=1)))
+        sample['attributes']=dict(unit_of_measurement='°F')
+        self.assertIsNone(await read('sensor.t',at))
+
     def test_home_topic_is_scoped_expires_and_can_be_forgotten(self):
         from jarvis.household_speaker import speaker_scope
         from datetime import timedelta
