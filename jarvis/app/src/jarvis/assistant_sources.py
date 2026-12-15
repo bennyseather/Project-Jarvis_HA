@@ -1101,6 +1101,224 @@ class SourceTools:
         if len(self.tip_cooldowns)>64:self.tip_cooldowns.popitem(last=False)
         return {**advice,'preferred_brightness_percent':level,'personal_verified_days':history['verified_days']}
 
+    @staticmethod
+    def instant(value):
+        try:
+            stamp=datetime.fromisoformat(value)
+            if stamp.utcoffset() is not None:return stamp.astimezone(ZoneInfo('UTC'))
+        except (ValueError,TypeError,OverflowError):
+            pass
+
+    @staticmethod
+    def opening_rows(rows):
+        found={}
+        for row in rows:
+            attrs=row.get('attributes') or {}
+            key=row['entity_id']
+            if not (key.startswith('binary_sensor.') and attrs.get('device_class') in
+                    ('opening','window','door','garage_door') or key.startswith('cover.') and
+                    attrs.get('device_class') in ('window','door','garage')):continue
+            name=attrs.get('friendly_name','')
+            if (isinstance(name,str) and re.fullmatch(r"[\w .()'-]{1,60}",name)
+                    and redact_data(name)==name):found[key]=name
+        return found
+
+    async def recorded_openings(self,rows,now,scope,query):
+        """Recorder start rows describe initial state, never an arrival or departure."""
+        utc=now.astimezone(ZoneInfo('UTC'))
+        names=self.opening_rows(rows)
+        labels={'on':'open','off':'closed','open':'open','closed':'closed'}
+        if scope=='opening_duration':
+            matching=[r for r in rows if r['entity_id'] in names and
+                      re.search(r'(?<!\w)'+re.escape(names[r['entity_id']])+r'(?!\w)',query,re.I)]
+            if len(matching)!=1:return {'unique_sensor':False}
+            row=matching[0]
+            status=labels.get(row.get('state'),'unknown')
+            stamp=self.instant(row.get('last_changed'))
+            minutes=int((utc-stamp).total_seconds()//60) if stamp and stamp<=utc and status=='open' else None
+            return {'device':names[row['entity_id']],'sensor_state':status,'reported_open_minutes':minutes}
+        start=now.replace(hour=0,minute=0,second=0,microsecond=0)
+        if scope=='events_since':
+            if not re.fullmatch(r'(?:[01]?\d|2[0-3]):[0-5]\d',query):return {'time_unverified':True}
+            hh,mm=map(int,query.split(':'))
+            start=start.replace(hour=hh,minute=mm)
+            if start.replace(fold=0).utcoffset()!=start.replace(fold=1).utcoffset() or start>=now:
+                return {'time_unverified':True}
+        begin=max(start.astimezone(ZoneInfo('UTC')),utc-timedelta(hours=24))
+        facts={'from_local':begin.astimezone(ZONE).strftime('%H:%M'),'recorded_changes':[],
+               'coverage':'limited to recorded opening sensors','record_available':False}
+        if scope=='away_events':facts['departure_time']='unknown'
+        history=getattr(self.container.home_assistant,'get_targeted_history',None)
+        if not names or not callable(history) or begin>=utc:return facts
+        keys=sorted(names)[:8]
+        try:
+            groups=await asyncio.wait_for(history(keys,begin,utc),1.5)
+            changes=[]
+            seen=set()
+            for group in groups:
+                if not group:continue
+                key=group[0].get('entity_id')
+                if key not in keys or key in seen:return facts
+                seen.add(key)
+                last=previous=None
+                for entry in group:
+                    if entry.get('entity_id',key)!=key:return facts
+                    stamp=self.instant(entry.get('last_changed') or entry.get('last_updated'))
+                    if not stamp or stamp>utc or last and stamp<last:return facts
+                    status=labels.get(entry.get('state'))
+                    if stamp>begin and status and previous and previous!=status and list(names.values()).count(names[key])==1:
+                        changes.append((stamp,names[key],status))
+                    last,previous=stamp,status
+            facts.update(record_available=bool(seen),total=len(changes),
+                         recorded_changes=[[when.astimezone(ZONE).strftime('%H:%M'),name,status]
+                                           for when,name,status in sorted(changes,reverse=True)[:5]])
+        except (OSError,RuntimeError,ValueError,TypeError,TimeoutError,AttributeError):
+            pass
+        return facts
+
+    @staticmethod
+    def tariff_prices(prices,now,current,home):
+        """Compare complete, equally spaced hours in today's verified tariff."""
+        if not isinstance(home,str) or not home.strip() or not isinstance(prices,dict) or set(prices)!={home}:return
+        rows=prices[home]
+        if not isinstance(rows,list) or not 23<=len(rows)<=200 or not math.isfinite(current):return
+        utc=ZoneInfo('UTC')
+        start=now.replace(hour=0,minute=0,second=0,microsecond=0)
+        end=(start+timedelta(days=1)).astimezone(utc)
+        begin=start.astimezone(utc)
+        # Local wall-clock labels must be unambiguous for an appliance start.
+        if end-begin!=timedelta(days=1):return
+        moment=now.astimezone(utc)
+        slots={}
+        for row in rows:
+            if not isinstance(row,dict):return
+            when=SourceTools.instant(row.get('start_time'))
+            if not when or when in slots:return
+            if begin<=when<end:
+                if isinstance(row.get('price'),bool):return
+                try:price=float(row.get('price'))
+                except (TypeError,ValueError,OverflowError):return
+                if not math.isfinite(price) or abs(price)>100:return
+                slots[when]=price
+        if len(slots) not in (24,96):return
+        step=timedelta(days=1)/len(slots)
+        times=sorted(slots)
+        if any(t!=begin+i*step for i,t in enumerate(times)):return
+        current_slot=max(t for t in times if t<=moment)
+        active=slots[current_slot]
+        if abs(active-current)>.011:return
+        span=len(times)//24
+        costs=[(sum(slots[t] for t in times[i:i+span])/span,times[i])
+               for i in range(len(times)-span+1) if times[i]>=moment]
+        # The rolling cost is linear between tariff boundaries. Also compare
+        # the first remaining whole minute, prorating the two partial slots.
+        first=moment.replace(second=0,microsecond=0)
+        if first<moment:first+=timedelta(minutes=1)
+        if current_slot<first<current_slot+step and first+timedelta(hours=1)<=end:
+            i=times.index(current_slot)
+            fraction=(first-current_slot)/step
+            cost=sum(slots[t] for t in times[i:i+span])+fraction*(slots[times[i+span]]-active)
+            costs.append((cost/span,first))
+        facts={'current_NOK_per_kWh':round(current,3),'today_mean_NOK_per_kWh':round(sum(slots.values())/len(times),3)}
+        if costs:
+            price,at=min(costs)
+            facts['cheapest_remaining_hour_today']={'start':at.astimezone(ZONE).strftime('%H:%M'),
+                'end':(at+timedelta(hours=1)).astimezone(ZONE).strftime('%H:%M'),
+                'window_minutes':60,'mean_NOK_per_kWh':round(price,3)}
+        return facts
+
+    async def energy_prices(self,rows,now):
+        # Only use the response-only feed with one permitted matching home and rate.
+        rates=[r for r in rows if r['entity_id'].startswith('sensor.')
+               and str((r.get('attributes') or {}).get('unit_of_measurement','')).casefold()=='nok/kwh'
+               and 'intraday_price_ranking' in r['attributes']]
+        if len(rates)!=1:return {}
+        reading=rates[0]
+        stamp=self.instant(reading.get('last_updated'))
+        if not stamp or not timedelta(0)<=now.astimezone(ZoneInfo('UTC'))-stamp<=timedelta(minutes=70):return {}
+        try:
+            current=float(reading['state'])
+            if not math.isfinite(current) or abs(current)>100:return {}
+        except (TypeError,ValueError,KeyError):return {}
+        try:
+            client=self.container.home_assistant
+            response=await asyncio.wait_for(client.call_service_response('tibber','get_prices',{}),1.5)
+            tariff=self.tariff_prices(response.get('prices'),now,current,reading['attributes'].get('app_nickname'))
+            if tariff:return tariff
+        except (TimeoutError,RuntimeError,OSError,KeyError,ValueError,TypeError,AttributeError,OverflowError):
+            pass
+        return {'current_NOK_per_kWh':round(current,3)}
+
+    async def electricity_use(self,rows,now):
+        """One cumulative import meter. No device attribution or adding nested meters."""
+        meters=[]
+        for row in rows:
+            attrs=row.get('attributes') or {}
+            label=(row['entity_id']+' '+str(attrs.get('friendly_name',''))).casefold()
+            if (row['entity_id'].startswith('sensor.') and attrs.get('device_class')=='energy'
+                    and attrs.get('state_class')=='total_increasing' and attrs.get('unit_of_measurement')=='kWh'
+                    and all(word in label for word in ('tibber','meter','consumption'))):
+                meters.append(row['entity_id'])
+        if len(meters)!=1:return {}
+        client=self.container.home_assistant
+        end=now.replace(minute=0,second=0,microsecond=0)
+        start=end.replace(hour=0)
+        utc=ZoneInfo('UTC')
+        async def read(day):
+            a,b=((x-timedelta(days=day)).astimezone(utc) for x in (start,end))
+            if not end.hour or b-a!=timedelta(hours=end.hour):return
+            groups=await asyncio.wait_for(client.get_targeted_history(meters,a,b),1.5)
+            if len(groups)!=1 or len(groups[0])<2 or groups[0][0].get('entity_id')!=meters[0]:return
+            series=[]
+            for sample in groups[0]:
+                t=self.instant(sample.get('last_changed') or sample.get('last_updated'))
+                value=float(sample['state'])
+                if (not t or sample.get('entity_id',meters[0])!=meters[0] or not math.isfinite(value)
+                        or value<0 or t>b or t<a-timedelta(minutes=15)
+                        or series and (t<=series[-1][0] or value<series[-1][1])):return
+                series.append((t,value))
+            if series[0][0]-a>timedelta(minutes=15) or b-series[-1][0]>timedelta(minutes=15):return
+            return round(series[-1][1]-series[0][1],2)
+        try:
+            today,yesterday=await asyncio.gather(read(0),read(1))
+        except (OSError,TimeoutError,RuntimeError,ValueError,KeyError,TypeError,AttributeError,OverflowError):
+            return {}
+        if today is None or yesterday is None:return {}
+        return {'approx_from_midnight_until':end.strftime('%H:%M'),'today_kWh':today,
+                'yesterday_kWh':yesterday,'difference_kWh':round(today-yesterday,2)}
+
+    async def forecast_today(self,rows,now):
+        locations=[r['entity_id'] for r in rows if r['entity_id'].startswith('weather.')
+                   and r.get('state') not in ('unknown','unavailable')]
+        if len(locations)!=1:return
+        key=locations[0]
+        try:
+            result=await asyncio.wait_for(self.container.home_assistant.call_service_response(
+                'weather','get_forecasts',{'entity_id':key,'type':'daily'}),1.5)
+            for row in result[key]['forecast'][:3]:
+                stamp=self.instant(row.get('datetime'))
+                if stamp and stamp.astimezone(ZONE).date()==now.date():
+                    condition=row.get('condition','')
+                    if condition in ('clear-night','cloudy','fog','hail','lightning','lightning-rainy',
+                            'partlycloudy','pouring','rainy','snowy','snowy-rainy','sunny','windy',
+                            'windy-variant','exceptional'):
+                        return condition
+        except (OSError,TimeoutError,RuntimeError,ValueError,TypeError,KeyError,AttributeError):
+            return
+
+    async def daily_brief(self,rows,permitted,now,service,mode):
+        data,_=service.household_check(rows,permitted,now,'home_overview',mode)
+        prices,weather,events=await asyncio.gather(self.energy_prices(rows,now),self.forecast_today(rows,now),
+            self.recorded_openings(rows,now,'today_events',''))
+        issues=data['exceptions']
+        mentioned={name for name,_ in issues}
+        changes=[event for event in events['recorded_changes'] if event[1] not in mentioned]
+        best=prices.get('cheapest_remaining_hour_today')
+        return {'current_issues':issues,'limited':bool(data['partial'] or data['exception_count']>len(issues)
+                    or data['unknown_count']),'latest_recorded_change_today':changes[:1],
+                'forecast_today':weather,'current_NOK_per_kWh':prices.get('current_NOK_per_kWh'),
+                'cheapest_hour_today_remaining':best}
+
     async def home_read(self, a, state):
         if state.turn.get('home_check'):
             self.require_household()
@@ -1114,13 +1332,29 @@ class SourceTools:
                 facts={'scope':scope,'single_exception_verified':False}
                 return result(facts,sources=[self.source('home_assistant',digest(facts))])
             service=getattr(self.container,'situational_intelligence',None)
-            if (a!={'entity_handles':[]} or scope not in {'home_overview','recent_changes','bedtime_check','leaving_check','relax_check','routine_advice','lights_on','unknown_devices','exceptions','unfinished_devices'}
+            special={'today_events','away_events','events_since','opening_duration','energy_use','energy_prices','daily_brief'}
+            if (a!={'entity_handles':[]} or scope not in special|{'home_overview','recent_changes','bedtime_check','leaving_check','relax_check','routine_advice','lights_on','unknown_devices','exceptions','unfinished_devices'}
                     or not service or not service.policy.enabled):
                 raise ToolError('home_check_unavailable','No permitted whole-home check is available.',status='unavailable')
             rows=await asyncio.wait_for(self.container.home_assistant.get_states(),10)
             now=self.owner.now().astimezone(ZONE)
             stewardship=getattr(self.container,'stewardship',None)
             mode=stewardship.current_mode(now) if stewardship else None
+            if scope in special:
+                permitted=self.allowed.difference(mode.excluded_entities if mode else ())
+                rows=[r for r in rows if r.get('entity_id') in permitted]
+                query=(state.turn.get('house_context') or {}).get('reference','')
+                if scope=='opening_duration':query=state.turn['text']
+                if scope=='daily_brief':details=await self.daily_brief(rows,permitted,now,service,mode)
+                elif scope=='energy_prices':details=await self.energy_prices(rows,now)
+                elif scope=='energy_use':details=await self.electricity_use(rows,now)
+                else:details=await self.recorded_openings(rows,now,scope,query)
+                self.require_household()
+                latest=stewardship.current_mode(self.owner.now().astimezone(ZONE)) if stewardship else None
+                if not service.policy.enabled or not permitted<=self.allowed.difference(latest.excluded_entities if latest else ()):
+                    raise ToolError('home_forbidden','Household access changed during the check.',status='forbidden')
+                facts={'scope':scope,**details}
+                return result(facts,sources=[self.source('home_assistant',digest(facts))])
             data,snapshot=service.household_check(rows,self.allowed,now,scope,mode)
             if scope=='unfinished_devices':
                 targets=(state.turn.get('house_context') or {}).get('recheck_targets')

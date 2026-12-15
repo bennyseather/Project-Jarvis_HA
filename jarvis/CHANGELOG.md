@@ -1,3 +1,7 @@
+## 0.45.193
+
+- Review recorded changes, compare verified home electricity readings and prices, and request a daily home briefing.
+
 ## 0.45.192
 
 - Explain household plan exclusions, support tonight-only exceptions and ask before adopting revised brightness preferences.

@@ -394,6 +394,91 @@ class OperationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual('keep' in action.personalise_plan(self.state,plan),expected)
             self.assertFalse(self.gate.calls)
 
+    async def test_recorded_changes_require_known_transition_and_current_access(self):
+        from datetime import timedelta
+        home_fixture(self.f.c,self.addCleanup,self.f.a.now,self.f.client)
+        self.state.turn['home_check']='away_events'
+        async def history(keys,start,end):
+            self.assertEqual(keys,['binary_sensor.study'])
+            return [[dict(entity_id=keys[0],state='off',last_changed=start.isoformat())]+[
+                dict(state=value,last_changed=(start+timedelta(minutes=i)).isoformat())
+                for i,value in enumerate(('off','on','unavailable','on'),1)]]
+        self.f.client.get_targeted_history=history
+        with calendar_scope(dict(actor='account',read=True,write=False)):
+            facts=(await self.tools.sources.home_read({'entity_handles':[]},self.state))['data']
+            self.assertEqual(facts['departure_time'],'unknown')
+            self.assertEqual(facts['recorded_changes'],[['00:02','Study window','open']])
+            async def revoke(*args):
+                self.f.c.proactive_allowed_entities=()
+                return await history(*args)
+            self.f.client.get_targeted_history=revoke
+            with self.assertRaises(ToolError):
+                await self.tools.sources.home_read({'entity_handles':[]},self.state)
+        self.f.client.call_service.assert_not_called()
+
+    async def test_opening_clock_and_unique_duration(self):
+        from jarvis.assistant_sources import ZONE
+        rows,_=home_fixture(self.f.c,self.addCleanup,self.f.a.now,self.f.client)
+        now=datetime(2026,10,25,12,tzinfo=ZONE)
+        read=self.tools.sources.recorded_openings
+        for ref in ('02:30','13:00','yesterday',''):
+            self.assertTrue((await read(rows,now,'events_since',ref))['time_unverified'])
+        rows[0]['last_changed']=now.replace(hour=13).isoformat()
+        self.assertIsNone((await read(rows,now,'opening_duration','Study window'))['reported_open_minutes'])
+        rows.append(dict(rows[0],entity_id='binary_sensor.duplicate'))
+        self.assertFalse((await read(rows,now,'opening_duration','Study window'))['unique_sensor'])
+
+    def test_full_tariff_and_matching_rate_required(self):
+        from datetime import timedelta
+        from jarvis.assistant_sources import ZONE
+        now=datetime(2026,12,15,16,1,tzinfo=ZONE)
+        rows=[dict(start_time=(now.replace(hour=0,minute=0)+timedelta(minutes=15*i)).isoformat(),
+                   price=0 if i in (60,64) else 1) for i in range(96)]
+        tariff=self.tools.sources.tariff_prices
+        def read(data,at,current):return tariff(data,at,current,'a')
+        self.assertIsNone(read({'other':rows},now,0))
+        self.assertIsNone(tariff({'a':rows},now,0,None))
+        window=read({'a':rows},now,0)['cheapest_remaining_hour_today']
+        self.assertEqual((window['start'],window['end'],window['mean_NOK_per_kWh']),('16:01','17:01',0.767))
+        hourly=[dict(rows[i],price=0 if i==64 else 4) for i in range(0,96,4)]
+        self.assertEqual(read({'a':hourly},now,0)['cheapest_remaining_hour_today']['mean_NOK_per_kWh'],0.067)
+        for data in ({'a':rows[:-1]},{'a':rows,'b':rows},{'a':rows+[rows[0]]},
+                     {'a':rows[:-1]+[dict(rows[-1],price='nan')]}):
+            self.assertIsNone(read(data,now,0))
+        self.assertIsNone(read({'a':rows},now,1))
+        self.assertNotIn('cheapest_remaining_hour_today',read({'a':rows},now.replace(hour=23),1))
+
+    async def test_meter_comparison_rejects_resets_gaps_and_ambiguous_sources(self):
+        from jarvis.assistant_sources import ZONE
+        from datetime import timedelta
+        now=datetime(2026,12,15,11,30,tzinfo=ZONE)
+        row=dict(entity_id='sensor.tibber_meter_consumption',attributes=dict(device_class='energy',
+            state_class='total_increasing',unit_of_measurement='kWh'))
+        self.f.c.home_assistant=self.f.client
+        async def history(keys,start,end):
+            self.assertEqual(end-start,timedelta(hours=11))
+            return [[dict(entity_id=keys[0],state='100',last_changed=start.isoformat()),
+                     dict(state=str(amount),last_changed=(end-timedelta(minutes=gap)).isoformat())]]
+        self.f.client.get_targeted_history=history
+        read=self.tools.sources.electricity_use
+        gap,amount=0,115
+        self.assertEqual((await read([row],now))['today_kWh'],15)
+        self.assertEqual(await read([row,row],now),{})
+        for gap,amount in ((0,99),(30,110),(0,float('nan'))):
+            self.assertEqual(await read([row],now),{})
+
+    async def test_briefing_omits_inaccessible_sources(self):
+        rows,_=home_fixture(self.f.c,self.addCleanup,self.f.a.now,self.f.client)
+        rows.append(dict(entity_id='weather.other',state='sunny',attributes={}))
+        self.f.client.get_targeted_history=AsyncMock(side_effect=TimeoutError)
+        self.state.turn['home_check']='daily_brief'
+        with calendar_scope(dict(actor='account',read=True,write=False)):
+            facts=(await self.tools.sources.home_read({'entity_handles':[]},self.state))['data']
+            self.assertIsNone(facts['forecast_today'])
+            self.assertIsNone(facts['cheapest_hour_today_remaining'])
+            self.assertNotIn('Private',str(facts))
+        self.f.client.call_service.assert_not_called()
+
     async def test_tonight_does_not_replace_weekends_or_explain_to_another_actor(self):
         from jarvis.household_speaker import speaker_scope
         from zoneinfo import ZoneInfo
