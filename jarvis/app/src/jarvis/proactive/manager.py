@@ -26,6 +26,8 @@ class ProactiveAssistanceManager:
         self._lighting = None
         self._window_samples = {}
         self._window_until = {}
+        self._advice = {}
+        self._retry_after = datetime.min.replace(tzinfo=timezone.utc)
         self._last_scan = None
 
     def set_action_gateway(self, gateway) -> None:
@@ -66,7 +68,7 @@ class ProactiveAssistanceManager:
             samples[w.entity_id]=(w.area_id,w.friendly_name,sensor.entity_id,opened,instant,updated,round(level,2))
         return samples
 
-    async def review_windows(self,container,states):
+    async def _review_cooling(self,container,states):
         """At most one local decision per scan. No queued inference, voice or device operations."""
         from jarvis.models.proactive import ProactiveSuggestionKind
         from jarvis.assistant_single_day import coordinator_for,provider_class,AgendaProvider
@@ -116,7 +118,7 @@ class ProactiveAssistanceManager:
                     owner.background.slot.release()
             question=await coordinator.inference(decide)
             if (not question or owner.foreground or self.policy.is_quiet(self._clock())
-                    or not {key,sample[2]}<=set(container.proactive_allowed_entities)):return
+                    or not {key,sample[2]}<=self._permitted(container,self._clock())):return True
             candidate=ProactiveCandidate(ProactiveSuggestionKind.ATTENTION,subject,
                 f'{sample[1]} — open. Room temperature fell from {old[-1]:g} to {sample[-1]:g} °C. {question}',
                 'The window remained open across two readings in the same room.',0.9,(key,sample[2]))
@@ -126,7 +128,164 @@ class ProactiveAssistanceManager:
                 self._store.upsert(replace(self._suggestion(candidate,None,now),
                     expires_at=max(until,now+timedelta(minutes=self.policy.cooldown_minutes))))
                 self._bound_pending()
-            return
+            return True
+
+    def _permitted(self,container,now):
+        home=getattr(container,'situational_intelligence',None)
+        guard=getattr(container,'stewardship',None)
+        if (not self.policy.enabled or not home or not home.policy.enabled or not guard
+                or not guard.policy.enabled or self.policy.is_quiet(now)):return frozenset()
+        mode=guard.current_mode(now)
+        if mode and mode.name!='home':return frozenset()
+        return frozenset(container.proactive_allowed_entities).difference(mode.excluded_entities if mode else ())
+
+    async def _opportunities(self,reader,rows,now):
+        """Bounded evidence only. The assistant chooses among supported suggestions."""
+        import asyncio
+        from jarvis.assistant_sources import ZONE
+        names=reader.opening_rows(rows)
+        contacts={}
+        for row in rows:
+            key=row['entity_id']
+            if not (key in names and key.startswith('binary_sensor.') and row.get('state')=='on'
+                    and (row.get('attributes') or {}).get('device_class') in ('window','opening')
+                    and list(names.values()).count(names[key])==1 and 'cooling-window:'+key not in self._window_until
+                    and not self._store.is_suppressed('insight:'+key)):continue
+            start=reader.instant(row.get('last_changed'))
+            if start and timedelta(minutes=10)<=now-start<=timedelta(hours=24):
+                contacts[key]=start
+        long_open=[k for k,t in contacts.items() if now-t>=timedelta(minutes=90)]
+        async def bounded(coro):
+            try:return await asyncio.wait_for(coro,2)
+            except (TimeoutError,OSError,RuntimeError,AttributeError,ValueError,TypeError):return None
+        local=now.astimezone(ZONE)
+        baseline,rain,prices=await asyncio.gather(
+            bounded(reader.closed_at_this_hour(long_open,local)),
+            bounded(reader.rain_ahead(rows,local)) if contacts else asyncio.sleep(0),
+            bounded(reader.energy_prices(rows,local,compare=True)))
+        options={}
+        # HA withdraws stale notices on the next scan. Allow time for both
+        # reviews and delivery before a recommended start or forecast hour.
+        next_review=now.astimezone(timezone.utc)+timedelta(seconds=self.policy.scan_interval_seconds+120)
+        for key,opened in sorted(contacts.items(),key=lambda item:item[1]):
+            minutes=int((now-opened).total_seconds()//60)
+            if key in (baseline or ()):
+                options.setdefault('unusual',((key,),opened,
+                    dict(open_minutes=minutes,previous_days_closed_this_hour=3),
+                    f'{names[key]} — reported open for at least {minutes} minutes. '
+                    'It was closed this hour on the previous three days.',
+                    'The same contact was closed during this local hour on three consecutive days.'))
+            if rain and rain[1]>next_review:
+                weather,at=rain
+                options.setdefault('rain',((key,weather),opened,
+                    dict(open_minutes=minutes,rain_forecast_in_minutes=int((at-now).total_seconds()//60)),
+                    f'{names[key]} — reported open. Rain forecast for {at.astimezone(ZONE):%H:%M}.',
+                    'Rain is forecast soon. The contact does not establish exposure to rain.'))
+        if prices and 'best_hour_start' in prices:
+            start=prices['best_hour_start']
+            earlier=prices['first_hour_start']
+            first=prices['first_hour_mean']
+            best=prices['cheapest_remaining_hour_today']['mean_NOK_per_kWh']
+            if (earlier>next_review and timedelta(minutes=60)<=start-earlier<=timedelta(hours=6)
+                    and first-best>=max(0.30,abs(first)*0.25)
+                    and not self.policy.is_quiet(start) and not self.policy.is_quiet(start+timedelta(minutes=59))):
+                options['electricity']=((prices['source'],),local.date(),
+                    dict(first_hour_NOK_kWh=first,later_hour_NOK_kWh=best,wait_minutes=int((start-earlier).total_seconds()//60)),
+                    f'One-hour electricity averages today — {earlier.astimezone(ZONE):%H:%M}: {first:g} vs '
+                    f'{start.astimezone(ZONE):%H:%M}: {best:g} NOK/kWh.',
+                    'The later hour has a lower average rate. Actual cost depends on usage.')
+        return options
+
+    async def review_windows(self,container,states):
+        """One background decision per scan, with priority for the existing cooling check."""
+        self._advice={}
+        if await self._review_cooling(container,states):return
+        from jarvis.assistant_single_day import coordinator_for,provider_class,AgendaProvider
+        from jarvis.assistant_sources import SourceTools
+        from jarvis.models.proactive import ProactiveSuggestionKind
+        now=self._clock()
+        allowed=self._permitted(container,now)
+        owner=getattr(container,'companion',None)
+        if (not allowed or not owner or not owner.policy.data.get('enabled')
+                or owner.policy.data.get('conversation_mode')!='qwen_assistant'
+                or not isinstance(owner.provider,AgendaProvider) or provider_class(owner.provider.policy)!=AgendaProvider):return
+        rows=[r for r in states if isinstance(r,dict) and r.get('entity_id') in allowed]
+        def usable(rows,at):
+            facts,_=container.situational_intelligence.household_check(rows,allowed,at,'home_overview')
+            return (len({r['entity_id'] for r in rows})==len(rows) and not facts['partial']
+                    and not any(status.endswith('sensor active') for _,status in facts['exceptions']))
+        if not usable(rows,now):return
+        options=await self._opportunities(SourceTools(owner),rows,now)
+        choices={}
+        for kind,(ids,episode,signals,summary,reason) in options.items():
+            subject='insight:'+ids[0]
+            if self._store.is_suppressed(subject):continue
+            identifier=hashlib.sha256(subject.encode()).hexdigest()[:24]
+            record=self._store.get(identifier)
+            token=hashlib.sha256(str(episode).encode()).hexdigest()
+            if record and record.metadata.get('episode')==token:
+                if (record.metadata.get('kind')==kind and tuple(record.source_ids)==ids and record.expires_at>now
+                        and record.status in (ProactiveSuggestionStatus.PENDING,ProactiveSuggestionStatus.SNOOZED)
+                        and (kind=='unusual' or record.metadata.get('match')==self._signature(summary))):
+                    self._show_advice(record,container,now,summary)
+                continue
+            if record and (record.updated_at+timedelta(minutes=self.policy.cooldown_minutes)>now
+                           or record.snoozed_until and record.snoozed_until>now):continue
+            choices[kind]=signals
+        if (not choices or self._window_until or now<self._retry_after
+                or owner.foreground or owner.clock()-owner.last_activity<10):return
+        if not hasattr(owner,'coordinator'):owner.coordinator=coordinator_for(owner)
+        coordinator=owner.coordinator
+        if coordinator.inferences or coordinator.inference_slots.locked():return
+        def decide():
+            if not owner.background.slot.acquire(blocking=False):return
+            try:
+                if not owner.foreground and owner.clock()-owner.last_activity>=10:
+                    return owner.provider.household_advice(choices)
+            finally:owner.background.slot.release()
+        self._retry_after=now+timedelta(minutes=15)
+        answer=await coordinator.inference(decide)
+        if not answer:return
+        kind,question=answer
+        ids,episode,_,summary,reason=options[kind]
+        subject='insight:'+ids[0]
+        if self._permitted(container,self._clock())!=allowed:return
+        latest=await container.home_assistant.get_states_isolated()
+        current=[r for r in latest if r.get('entity_id') in allowed]
+        at=self._clock()
+        if (owner.foreground or owner.clock()-owner.last_activity<10 or not timedelta(0)<=at-now<=timedelta(seconds=15)
+                or self._permitted(container,at)!=allowed or not usable(current,at)):return
+        def snapshot(items):
+            return {r['entity_id']:(r.get('state'),r.get('last_changed'),r.get('attributes')) for r in items if r['entity_id'] in ids}
+        if snapshot(current)!=snapshot(rows):return
+        candidate=ProactiveCandidate(ProactiveSuggestionKind.ATTENTION,subject,question,reason,0.9,ids)
+        if not self.policy.permits_candidate(candidate,suppressed=self._store.is_suppressed(subject)):return
+        record=replace(self._suggestion(candidate,None,at),
+            metadata={'episode':hashlib.sha256(str(episode).encode()).hexdigest(),'kind':kind,
+                      'match':self._signature(summary)})
+        self._store.upsert(record)
+        self._show_advice(record,container,now,summary)
+        self._bound_pending()
+
+    @staticmethod
+    def _signature(summary):
+        return hashlib.sha256(summary.encode()).hexdigest()
+
+    def _show_advice(self,record,container,now,summary):
+        self._advice[record.subject]=(container,now+timedelta(seconds=self.policy.scan_interval_seconds),
+                                      summary+' '+record.message)
+
+    def _visible(self,record,now):
+        if not record.subject.startswith('insight:'):return True
+        info=self._advice.get(record.subject)
+        return bool(info and now<info[1] and set(record.source_ids)<=self._permitted(info[0],now)
+                    and not self._store.is_suppressed(record.subject))
+
+    def _display(self,record):
+        if record.subject.startswith('insight:'):
+            return replace(record,message=self._advice[record.subject][2])
+        return record
+
 
     def lighting_notices(self):
         return self._store.lighting_notices()
@@ -203,8 +362,8 @@ class ProactiveAssistanceManager:
         now = self._clock()
         return tuple(sorted(
             (
-                record for record in self._store.list_records()
-                if record.expires_at > now
+                self._display(record) for record in self._store.list_records()
+                if record.expires_at > now and self._visible(record,now)
                 and (not record.subject.startswith('cooling-window:') or
                      (self._window_until.get(record.subject,now)>now and not self.policy.is_quiet(now)))
                 and (not record.subject.startswith("lighting:") or (
@@ -258,8 +417,8 @@ class ProactiveAssistanceManager:
         now = self._clock()
         return tuple(r for r in self.pending() if not r.sensitive and r.expires_at > now
                      and not self._store.is_suppressed(r.subject)
-                     and r.subject.partition(":")[0] in {"low-battery", "routine", "lighting","cooling-window"}
-                     and (not r.subject.startswith(("lighting:","cooling-window:")) or set(r.source_ids)<=set(allowed))
+                     and r.subject.partition(":")[0] in {"low-battery", "routine", "lighting","cooling-window","insight"}
+                     and (not r.subject.startswith(("lighting:","cooling-window:","insight:")) or set(r.source_ids)<=set(allowed))
                      and r.subject.partition(":")[2].split(":",1)[0] in allowed)
 
     def feedback(self, record, operation, allowed):
@@ -284,6 +443,8 @@ class ProactiveAssistanceManager:
 
     def _snooze(self, record):
         now = self._clock()
+        if record.subject.startswith('insight:'):
+            record=self._store.get(record.suggestion_id)
         self._store.upsert(replace(
             record,
             status=ProactiveSuggestionStatus.SNOOZED,
@@ -462,6 +623,8 @@ class ProactiveAssistanceManager:
         identifier = self._current_by_conversation.get(conversation_id)
         if identifier is not None:
             record = self._store.get(identifier)
+            if record is not None and record.subject.startswith('insight:'):
+                return next((r for r in self.pending() if r.suggestion_id==identifier),None)
             if record is not None:
                 return record
         records = self.pending()

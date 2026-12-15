@@ -1176,8 +1176,62 @@ class SourceTools:
             pass
         return facts
 
+    async def closed_at_this_hour(self,keys,now):
+        """Require three complete, comparable local hours. Missing history is not a closed contact."""
+        utc=ZoneInfo('UTC')
+        hour=now.astimezone(ZONE).replace(minute=0,second=0,microsecond=0)
+        if not keys or len(keys)>8 or hour.replace(fold=0).utcoffset()!=hour.replace(fold=1).utcoffset():return set()
+        closed=set(keys)
+        try:
+            for day in (1,2,3):
+                start=hour-timedelta(days=day)
+                if start.replace(fold=0).utcoffset()!=start.replace(fold=1).utcoffset():return set()
+                begin=start.astimezone(utc)
+                end=begin+timedelta(hours=1)
+                groups=await self.container.home_assistant.get_targeted_history(sorted(closed),begin,end)
+                seen=set()
+                received=set()
+                for group in groups:
+                    if not group:continue
+                    key=group[0].get('entity_id')
+                    if key not in closed or key in received:return set()
+                    received.add(key)
+                    seen.add(key)
+                    stamps=[self.instant(r.get('last_changed') or r.get('last_updated')) for r in group]
+                    if (not all(stamps) or stamps[0]>begin or stamps[-1]>end or stamps!=sorted(stamps)
+                            or any(r.get('entity_id',key)!=key or r.get('state')!='off' for r in group)):
+                        seen.remove(key)
+                closed.intersection_update(seen)
+                if not closed:break
+        except (OSError,RuntimeError,ValueError,TypeError,AttributeError,KeyError):
+            return set()
+        return closed
+
+    async def rain_ahead(self,rows,now):
+        forecasts=[r for r in rows if r['entity_id'].startswith('weather.')]
+        if len(forecasts)!=1 or forecasts[0].get('state') in (None,'unknown','unavailable'):return
+        key=forecasts[0]['entity_id']
+        try:
+            data=await self.container.home_assistant.call_service_response(
+                'weather','get_forecasts',{'entity_id':key,'type':'hourly'})
+            utc=now.astimezone(ZoneInfo('UTC'))
+            times=[]
+            for item in data[key]['forecast'][:4]:
+                at=self.instant(item.get('datetime'))
+                if not at or times and at-times[-1]!=timedelta(hours=1):return
+                times.append(at)
+            if not times or abs(times[0]-utc)>timedelta(hours=1):return
+            for at,item in zip(times,data[key]['forecast']):
+                if not timedelta(minutes=15)<=at-utc<=timedelta(hours=2):continue
+                if item.get('condition') not in ('rainy','pouring','lightning-rainy'):continue
+                if isinstance(item.get('precipitation'),bool) or not 60<=float(item['precipitation_probability'])<=100:continue
+                if not 0<float(item['precipitation'])<=500:continue
+                if at.astimezone(ZONE).date()==now.astimezone(ZONE).date():return key,at
+        except (OSError,RuntimeError,ValueError,TypeError,AttributeError,KeyError,OverflowError):
+            return
+
     @staticmethod
-    def tariff_prices(prices,now,current,home):
+    def tariff_prices(prices,now,current,home,*,compare=False):
         """Compare complete, equally spaced hours in today's verified tariff."""
         if not isinstance(home,str) or not home.strip() or not isinstance(prices,dict) or set(prices)!={home}:return
         rows=prices[home]
@@ -1220,14 +1274,20 @@ class SourceTools:
             cost=sum(slots[t] for t in times[i:i+span])+fraction*(slots[times[i+span]]-active)
             costs.append((cost/span,first))
         facts={'current_NOK_per_kWh':round(current,3),'today_mean_NOK_per_kWh':round(sum(slots.values())/len(times),3)}
+        # Passive notices need time to be read. Use future tariff boundaries
+        # with at least ten minutes of lead time. Direct queries still include now.
+        if compare:costs=[pair for pair in costs if pair[1]>=moment+timedelta(minutes=10)]
         if costs:
             price,at=min(costs)
+            if compare:
+                initial,beginning=min(costs,key=lambda pair:pair[1])
+                facts.update(first_hour_mean=round(initial,3),first_hour_start=beginning,best_hour_start=at)
             facts['cheapest_remaining_hour_today']={'start':at.astimezone(ZONE).strftime('%H:%M'),
                 'end':(at+timedelta(hours=1)).astimezone(ZONE).strftime('%H:%M'),
                 'window_minutes':60,'mean_NOK_per_kWh':round(price,3)}
         return facts
 
-    async def energy_prices(self,rows,now):
+    async def energy_prices(self,rows,now,*,compare=False):
         # Only use the response-only feed with one permitted matching home and rate.
         rates=[r for r in rows if r['entity_id'].startswith('sensor.')
                and str((r.get('attributes') or {}).get('unit_of_measurement','')).casefold()=='nok/kwh'
@@ -1243,8 +1303,10 @@ class SourceTools:
         try:
             client=self.container.home_assistant
             response=await asyncio.wait_for(client.call_service_response('tibber','get_prices',{}),1.5)
-            tariff=self.tariff_prices(response.get('prices'),now,current,reading['attributes'].get('app_nickname'))
-            if tariff:return tariff
+            tariff=self.tariff_prices(response.get('prices'),now,current,reading['attributes'].get('app_nickname'),compare=compare)
+            if tariff:
+                if compare:tariff['source']=reading['entity_id']
+                return tariff
         except (TimeoutError,RuntimeError,OSError,KeyError,ValueError,TypeError,AttributeError,OverflowError):
             pass
         return {'current_NOK_per_kWh':round(current,3)}

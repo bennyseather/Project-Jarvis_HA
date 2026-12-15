@@ -576,8 +576,11 @@ def home_writer_request(state):
     elif facts['scope']=='recent_changes':
         rule=('Say the departure time is unknown. Limit the answer to recorded events in the past hour. '
               'Explicitly mention the past hour. Never infer who left, present state or unusual activity. ')
-        rule+=('Describe the supplied events in past tense.' if facts.get('recent_events') else
-               'Say no matching events were recorded. Do not conclude that nothing happened.')
+        if facts.get('recent_events'):
+            rule+='Describe the supplied events in past tense.'
+        else:
+            rule=('One short sentence only. Say departure time is unknown and no matching events were '
+                  'recorded in the past hour. Do not infer that nothing happened.')
     elif facts['scope']=='routine_advice':
         if facts.get('optional_suggestion'):
             rule=''
@@ -1344,6 +1347,34 @@ class AgendaProvider(LocalFirstReasoningProvider):
         if (value['decision']=='manual_check' and re.fullmatch(r"[A-Za-z ,’'-]{10,90}\?",question)
                 and 'window' in question.casefold() and not re.search(r"\b(I|we|Jarvis|automatically)\b",question,re.I)):
             return question
+
+    @staticmethod
+    def invitations(kind):
+        if kind=='electricity':
+            return ('Would it be worth waiting to run the dishwasher?', 'Would it be worth waiting until later to run the dishwasher?')
+        if kind in ('rain','unusual'):
+            return ('Would it be worth checking the opening?', 'Would it be worth checking the opening now?')
+        return ()
+
+    def household_advice(self,options):
+        """Choose whether to interrupt. Only anonymous measurements reach local Qwen."""
+        options={key:options[key] for key in ('rain','unusual','electricity') if key in options}
+        questions=dict.fromkeys(q for kind in options for q in self.invitations(kind))
+        shape=object_schema({'choice':choice(*options,'quiet'),'question':choice(*questions,'')})
+        guidance={'rain':'Rain is forecast soon with an open contact. Select rain to suggest checking the opening before the weather changes.',
+                  'unusual':'For a sustained opening that differs from the previous days, select unusual to suggest checking the opening.',
+                  'electricity':'Choose electricity if the later hour is substantially cheaper. The task is waiting to run the dishwasher.'}
+        frames=[{'role':'system','content':(
+            'You are Jarvis. Choose one useful suggestion. A short-term rain forecast is more urgent than a historical comparison or saving money. '+
+            ' '.join(guidance[k] for k in ('rain','unusual','electricity') if k in options)+
+            ' Use the matching short question for the selected suggestion. '
+            'Choose quiet with an empty question only when no suggestion is applicable.')},
+            {'role':'user','content':json.dumps(options)}]
+        value,_,_=invoke(self,frames,shape,seconds=3,tokens=56,context_tokens=16384)
+        validate(value,shape)
+        picked=value['choice']
+        question=value['question'].strip()
+        if question in self.invitations(picked):return picked,question
 
     def activity_review(self,*,goal,request,remaining,protected):
         shape=object_schema({'tool':choice('review_other_devices','status_only')})

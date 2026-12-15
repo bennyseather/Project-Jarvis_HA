@@ -16,12 +16,14 @@ class HomeAssistantProactiveDelivery:
     async def deliver(self, client) -> None:
         now = self._clock()
         pending=self._manager.pending()
-        ephemeral=("lighting:","cooling-window:")
+        ephemeral=("lighting:","cooling-window:","insight:")
         current={s.suggestion_id for s in pending if s.subject.startswith(ephemeral)}
         for old in self._manager.lighting_notices()-current:
             await client.call_service("persistent_notification","dismiss",{"notification_id":f"jarvis_{old}"})
             self._manager.track_lighting(old,False)
         for suggestion in pending:
+            if suggestion.subject.startswith("insight:") and suggestion not in self._manager.pending():
+                continue
             if (
                 self._policy.notification_enabled
                 and self._policy.delivery_due(suggestion, "notification", now)

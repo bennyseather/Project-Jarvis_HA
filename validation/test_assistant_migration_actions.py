@@ -394,6 +394,90 @@ class OperationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual('keep' in action.personalise_plan(self.state,plan),expected)
             self.assertFalse(self.gate.calls)
 
+    async def test_unusual_opening_requires_three_closed_hours(self):
+        from jarvis.assistant_sources import ZONE
+        from datetime import timedelta
+        now=datetime(2026,12,15,11,30,tzinfo=ZONE)
+        self.f.c.home_assistant=self.f.client
+        sensor='binary_sensor.study'
+        calls=[]
+        async def history(keys,start,end):
+            self.assertEqual(keys,[sensor])
+            self.assertEqual(end-start,timedelta(hours=1))
+            self.assertEqual(start.astimezone(ZONE).hour,11)
+            calls.append(start.date())
+            row=dict(entity_id=sensor,state='off',last_changed=start.isoformat())
+            if len(calls)==3:return invalid(row,start)
+            return [[row]]
+        self.f.client.get_targeted_history=history
+        read=self.tools.sources.closed_at_this_hour
+        invalid=lambda row,t:[[row]]
+        self.assertEqual(await read([sensor],now),{sensor})
+        self.assertEqual(len(set(calls)),3)
+        for invalid in (lambda r,t:[],lambda r,t:[[r],[r]],lambda r,t:[[dict(r,entity_id='binary_sensor.other')]],
+                        lambda r,t:[[dict(r,last_changed=(t+timedelta(minutes=1)).isoformat())]],
+                        lambda r,t:[[r,dict(r,state='on')]],lambda r,t:[[dict(r,state='unknown')]]):
+            calls.clear()
+            self.assertFalse(await read([sensor],now))
+        self.assertFalse(await read([sensor],datetime(2026,10,26,2,30,tzinfo=ZONE)))
+
+    async def test_rain_advice_requires_one_nearby_hourly_forecast(self):
+        from jarvis.assistant_sources import ZONE
+        from datetime import timedelta
+        now=datetime(2026,12,15,11,30,tzinfo=ZONE)
+        self.f.c.home_assistant=self.f.client
+        weather=dict(entity_id='weather.home',state='cloudy')
+        at=now+timedelta(minutes=30)
+        row=dict(datetime=at.isoformat(),precipitation_probability=75,condition='rainy',precipitation=0.5)
+        forecast=[row]
+        client=self.f.client
+        client.call_service_response=AsyncMock(return_value={'weather.home':dict(forecast=forecast)})
+        read=self.tools.sources.rain_ahead
+        self.assertIsNone(await read([weather,weather],now))
+        client.call_service_response.assert_not_called()
+        self.assertEqual(await read([weather],now),('weather.home',at))
+        client.call_service_response.assert_awaited_once_with('weather','get_forecasts',dict(entity_id='weather.home',type='hourly'))
+        for change in (dict(condition='sunny'),dict(precipitation=0),dict(precipitation_probability=20),
+                       dict(datetime=now.isoformat()),dict(datetime=(now+timedelta(hours=3)).isoformat())):
+            forecast[0]=dict(row,**change)
+            self.assertIsNone(await read([weather],now))
+
+    async def test_advice_compares_equivalent_hours_not_instantaneous_spikes(self):
+        from jarvis.assistant_sources import ZONE
+        from jarvis.proactive.manager import ProactiveAssistanceManager
+        from jarvis.proactive.policy import ProactiveAssistancePolicy
+        from datetime import timedelta
+        now=datetime(2026,12,15,11,tzinfo=ZONE)
+        manager=ProactiveAssistanceManager(None,ProactiveAssistancePolicy(),None)
+        self.f.c.home_assistant=self.f.client
+        tariff=dict(entity_id='sensor.rate',state='2',last_updated=now.isoformat(),
+                    attributes=dict(app_nickname='test',unit_of_measurement='NOK/kWh',intraday_price_ranking=3))
+        slots=[dict(start_time=(now.replace(hour=0)+timedelta(minutes=15*i)).isoformat(),
+                    price=1 if i in (45,46,47,52,53,54,55) else 2) for i in range(96)]
+        self.f.client.call_service_response=AsyncMock(return_value={'prices':{'test':slots}})
+        async def offers():return await manager._opportunities(self.tools.sources,[tariff],now)
+        self.assertFalse(await offers())
+        for i in (45,46,47):slots[i]['price']=2
+        self.assertEqual((await offers())['electricity'][2]['wait_minutes'],105)
+        manager.policy=ProactiveAssistancePolicy(scan_interval_seconds=3600)
+        self.assertFalse(await offers())
+        manager.policy=ProactiveAssistancePolicy()
+        tariff['attributes']['app_nickname']='other'
+        self.assertFalse(await offers())
+
+    def test_advice_cannot_invent_rain_damage_or_switch_tasks(self):
+        from jarvis.assistant_single_day import AgendaProvider
+        def safe(kind,question):return question in AgendaProvider.invitations(kind)
+        check='Would it be worth checking the opening?'
+        wait='Would it be worth waiting to run the dishwasher?'
+        self.assertTrue(safe('electricity',wait))
+        self.assertFalse(safe('electricity',check))
+        for kind in ('rain','unusual'):
+            self.assertTrue(safe(kind,check))
+            self.assertFalse(safe(kind,wait))
+            self.assertFalse(safe(kind,check[:-1]+' because rain is getting inside?'))
+            self.assertFalse(safe(kind,check[:-1]+' and unlocking the door?'))
+
     async def test_recorded_changes_require_known_transition_and_current_access(self):
         from datetime import timedelta
         home_fixture(self.f.c,self.addCleanup,self.f.a.now,self.f.client)

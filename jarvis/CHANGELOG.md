@@ -1,3 +1,7 @@
+## 0.45.194
+
+- Offer quiet-hours-aware suggestions for unusual openings, forecast rain and cheaper electricity hours without operating devices.
+
 ## 0.45.193
 
 - Review recorded changes, compare verified home electricity readings and prices, and request a daily home briefing.
