@@ -354,6 +354,28 @@ class OperationTests(unittest.IsolatedAsyncioTestCase):
         sensor['last_updated']=(now-timedelta(minutes=11)).isoformat()
         self.assertFalse(samples())
 
+    async def test_aggregate_prediction_rejects_wrong_units_resets_gaps_and_single_days(self):
+        from datetime import timedelta
+        start=datetime(2026,12,15,18,tzinfo=timezone.utc)
+        meter='sensor.house'
+        async def history(keys,a,b):
+            self.assertEqual(keys,[meter])
+            first=dict(entity_id=meter,state='100',last_changed=a.isoformat(),attributes={'unit_of_measurement':'kWh'})
+            last=dict(state='102',last_changed=b.isoformat())
+            if start-a==timedelta(days=2):
+                if problem=='unit':first['attributes']={}
+                if problem=='reset':last['state']='3'
+                if problem=='gap':last['last_changed']=(b-timedelta(minutes=20)).isoformat()
+                if problem=='low':last['state']='100.1'
+                if problem=='mix':last['entity_id']='sensor.other'
+                if problem=='before':
+                    first['last_changed']=(a-timedelta(minutes=5)).isoformat()
+                    return [[first,dict(state='101.9',last_changed=a.isoformat()),last]]
+            return [[first,last]]
+        self.f.client.get_targeted_history=history
+        for problem in ('unit','reset','gap','low','mix','before',None):
+            self.assertEqual(await self.tools.sources.recurring_load(meter,start),not problem)
+
     async def test_appliance_pattern_needs_three_starts_in_exact_local_window(self):
         from datetime import timedelta
         from zoneinfo import ZoneInfo

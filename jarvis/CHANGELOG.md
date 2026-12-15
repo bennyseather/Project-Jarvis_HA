@@ -1,3 +1,7 @@
+## 0.45.199
+
+- Use verified opening contacts to check for cooling, revisit cold rooms without assuming a thermostat and compare repeated household demand against cheaper hours.
+
 ## 0.45.198
 
 - Compare competing cooling, weather and price suggestions, recheck cold rooms after closure and anticipate recurring dishwasher starts from permitted activity and tariffs.

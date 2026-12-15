@@ -1568,22 +1568,34 @@ class AgendaProvider(LocalFirstReasoningProvider):
     def household_advice(self,options):
         """Choose whether to interrupt. Only anonymous measurements reach local Qwen."""
         cooling=tuple(key for key in options if key.startswith('cooling_'))
-        options={key:options[key] for key in ('rain',*cooling,'heating','unusual','routine','electricity') if key in options}
-        questions=dict.fromkeys(q for kind in options for q in self.invitations(kind))
+        options={key:options[key] for key in ('rain',*cooling,'heating','still_cool','unusual','routine','electricity') if key in options}
+        def invitations(kind):
+            if kind=='electricity' and options[kind].get('individual_devices_unknown'):
+                return ('Could any flexible electricity use wait until then?', 'Would it help to shift some usage to the cheaper hour?')
+            if kind=='still_cool':
+                return ('Would it be worth checking the room?', 'Could you check how the room feels?')
+            if kind in cooling and not options[kind].get('window_open'):
+                return self.invitations('unusual')
+            return self.invitations(kind)
+        questions=dict.fromkeys(q for kind in options for q in invitations(kind))
         shape=object_schema({'choice':choice(*options,'quiet'),'question':choice(*questions,'')})
-        if cooling or 'heating' in options or 'routine' in options:
-            shape={'oneOf':[object_schema({'choice':choice(k),'question':choice(*self.invitations(k))})
+        if cooling or 'heating' in options or 'still_cool' in options or 'routine' in options:
+            shape={'oneOf':[object_schema({'choice':choice(k),'question':choice(*invitations(k))})
                             for k in options]+[object_schema({'choice':choice('quiet'),'question':choice('')})]}
         guidance={'rain':'Rain is forecast soon with an open contact. Select rain to suggest checking the opening before the weather changes.',
                   'unusual':'For a sustained opening that differs from the previous days, select unusual to suggest checking the opening.',
                   'routine':'Choose routine if rain is forecast during a recurring opening. Suggest waiting only if they plan to open it.',
                   'electricity':'Choose electricity if the later hour is substantially cheaper. The task is waiting to run the dishwasher.'}
-        guidance['heating']='A cold room remains below target after the window closed. Suggest checking idle heating.'
+        guidance['heating']='A cold room remains below target after the contact reported closed. Suggest checking idle heating.'
+        guidance['still_cool']='The room is still cool after closure. Suggest checking it without guessing the cause.'
+        if options.get('electricity',{}).get('individual_devices_unknown'):
+            guidance['electricity']='Household use repeated at this time. Offer shifting flexible use, never infer an appliance.'
         for name in cooling:
-            guidance[name]='Compare the actual drop and current temperature at this open window.'
+            source='window' if options[name].get('window_open') else 'contact'
+            guidance[name]=f'Compare the actual drop and current temperature at this open {source}.'
         priority=('Weigh all issues. Prioritise a rapidly cooling cold room over routine advice and savings. '
                   'Prefer the more severe drop for similar temperatures. Account for imminent rain. '
-                  'Avoid interrupting if nothing warrants it. ' if cooling or 'heating' in options else
+                  'Avoid interrupting if nothing warrants it. ' if cooling or 'heating' in options or 'still_cool' in options else
                   'A short-term rain forecast is more urgent than a historical comparison or saving money. ')
         frames=[{'role':'system','content':(
             'You are Jarvis. Choose one useful suggestion. '+priority+
@@ -1595,7 +1607,7 @@ class AgendaProvider(LocalFirstReasoningProvider):
         validate(value,shape)
         picked=value['choice']
         question=value['question'].strip()
-        if question in self.invitations(picked):return picked,question
+        if picked in options and question in invitations(picked):return picked,question
 
     def activity_review(self,*,goal,request,remaining,protected):
         shape=object_schema({'tool':choice('review_other_devices','status_only')})

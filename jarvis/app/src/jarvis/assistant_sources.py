@@ -1321,8 +1321,8 @@ class SourceTools:
             pass
         return {'current_NOK_per_kWh':round(current,3)}
 
-    async def electricity_use(self,rows,now):
-        """One cumulative import meter. No device attribution or adding nested meters."""
+    @staticmethod
+    def import_meters(rows):
         meters=[]
         for row in rows:
             attrs=row.get('attributes') or {}
@@ -1331,26 +1331,55 @@ class SourceTools:
                     and attrs.get('state_class')=='total_increasing' and attrs.get('unit_of_measurement')=='kWh'
                     and all(word in label for word in ('tibber','meter','consumption'))):
                 meters.append(row['entity_id'])
+        return meters
+
+    async def _import_kwh(self,meters,a,b,*,verify_units=False):
+        groups=await asyncio.wait_for(self.container.home_assistant.get_targeted_history(meters,a,b),1.5)
+        if len(groups)!=1 or len(groups[0])<2 or groups[0][0].get('entity_id')!=meters[0]:return
+        series=[]
+        for sample in groups[0]:
+            if verify_units and (not series or 'attributes' in sample):
+                if sample.get('attributes',{}).get('unit_of_measurement')!='kWh':return
+            t=self.instant(sample.get('last_changed') or sample.get('last_updated'))
+            value=float(sample['state'])
+            if (not t or sample.get('entity_id',meters[0])!=meters[0] or not math.isfinite(value)
+                    or value<0 or t>b or t<a-timedelta(minutes=15)
+                    or series and (t<=series[-1][0] or value<series[-1][1])):return
+            series.append((t,value))
+        if series[0][0]-a>timedelta(minutes=15) or b-series[-1][0]>timedelta(minutes=15):return
+        if verify_units:
+            # Exclude the recorder's pre-period state. Only observed increases
+            # wholly inside the hour count towards the recurring-load threshold.
+            observed=[value for stamp,value in series if a<=stamp<=b]
+            if len(observed)<2:return
+            return observed[-1]-observed[0]
+        return round(series[-1][1]-series[0][1],2)
+
+    async def recurring_load(self,meter,start):
+        """A repeated level of household import says nothing about particular devices."""
+        utc=ZoneInfo('UTC')
+        local=start.astimezone(ZONE)
+        for day in (1,2,3):
+            hour=local-timedelta(days=day)
+            if hour.replace(fold=0).utcoffset()!=hour.replace(fold=1).utcoffset():return False
+            a=hour.astimezone(utc)
+            b=a+timedelta(hours=1)
+            if b.astimezone(ZONE).utcoffset()!=hour.utcoffset():return False
+            kwh=await self._import_kwh([meter],a,b,verify_units=True)
+            if kwh is None or kwh<1:return False
+        return True
+
+    async def electricity_use(self,rows,now):
+        """One cumulative import meter. No device attribution or adding nested meters."""
+        meters=self.import_meters(rows)
         if len(meters)!=1:return {}
-        client=self.container.home_assistant
         end=now.replace(minute=0,second=0,microsecond=0)
         start=end.replace(hour=0)
         utc=ZoneInfo('UTC')
         async def read(day):
             a,b=((x-timedelta(days=day)).astimezone(utc) for x in (start,end))
             if not end.hour or b-a!=timedelta(hours=end.hour):return
-            groups=await asyncio.wait_for(client.get_targeted_history(meters,a,b),1.5)
-            if len(groups)!=1 or len(groups[0])<2 or groups[0][0].get('entity_id')!=meters[0]:return
-            series=[]
-            for sample in groups[0]:
-                t=self.instant(sample.get('last_changed') or sample.get('last_updated'))
-                value=float(sample['state'])
-                if (not t or sample.get('entity_id',meters[0])!=meters[0] or not math.isfinite(value)
-                        or value<0 or t>b or t<a-timedelta(minutes=15)
-                        or series and (t<=series[-1][0] or value<series[-1][1])):return
-                series.append((t,value))
-            if series[0][0]-a>timedelta(minutes=15) or b-series[-1][0]>timedelta(minutes=15):return
-            return round(series[-1][1]-series[0][1],2)
+            return await self._import_kwh(meters,a,b)
         try:
             today,yesterday=await asyncio.gather(read(0),read(1))
         except (OSError,TimeoutError,RuntimeError,ValueError,KeyError,TypeError,AttributeError,OverflowError):
