@@ -1,7 +1,9 @@
 """Durable, policy-controlled whole-home stewardship modes."""
 from __future__ import annotations
 
+import asyncio
 import json
+import math
 import re
 import sqlite3
 import calendar
@@ -73,6 +75,17 @@ class SQLiteStewardshipStore:
             self._connection.execute("CREATE TABLE IF NOT EXISTS stewardship_state (slot INTEGER PRIMARY KEY CHECK(slot=1), payload TEXT NOT NULL)")
             self._connection.execute("CREATE TABLE IF NOT EXISTS stewardship_audit (occurred_at TEXT NOT NULL, event TEXT NOT NULL, payload TEXT NOT NULL)")
             self._connection.execute("CREATE TABLE IF NOT EXISTS stewardship_alerts (fingerprint TEXT PRIMARY KEY, occurred_at TEXT NOT NULL)")
+            self._connection.execute("CREATE TABLE IF NOT EXISTS stewardship_manual (entity_id TEXT PRIMARY KEY, until_epoch REAL NOT NULL)")
+
+    def overrides(self, now):
+        with self._connection:
+            self._connection.execute("DELETE FROM stewardship_manual WHERE until_epoch<=?", (now.timestamp(),))
+            return {key:datetime.fromtimestamp(until,timezone.utc) for key,until in
+                    self._connection.execute("SELECT entity_id,until_epoch FROM stewardship_manual")}
+
+    def protect(self, key, until):
+        with self._connection:
+            self._connection.execute("INSERT OR REPLACE INTO stewardship_manual VALUES (?,?)", (key,until.timestamp()))
 
     def active(self):
         row = self._connection.execute("SELECT payload FROM stewardship_state WHERE slot=1").fetchone()
@@ -132,10 +145,15 @@ class StewardshipController:
         self.store, self.policy = store, policy
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._pending = {}
-        self._manual = {}
-        self._expected = {}
+        self._manual = store.overrides(self._clock())
+        self._operation = asyncio.Lock()
 
-    async def handle(self, text, conversation_id):
+    def _protect(self, key):
+        until = self._clock() + timedelta(minutes=self.policy.manual_override_minutes)
+        self._manual[key] = until
+        self.store.protect(key,until)
+
+    async def handle(self, text, conversation_id, *, review=False):
         if not self.policy.enabled: return None
         normalized = " ".join(text.casefold().strip(" .?!").split())
         if normalized in {"show stewardship mode", "stewardship status", "show house mode", "what mode is the house in"}:
@@ -145,35 +163,76 @@ class StewardshipController:
         if self._is_morning_return(normalized):
             active = self.store.active()
             if active is not None and active.name == "sleep":
-                return await self._end_sleep_and_start_morning(active)
+                return self.review_end(conversation_id)
             return None
         if self._is_return_home(normalized):
-            return await self.cancel()
+            return self.review_end(conversation_id)
         if not self._is_mode_request(normalized): return None
         mode = self._parse(normalized)
-        try: snapshot = self._assembler.assemble(await self._client.get_states(), captured_at=self._clock())
+        if review and "temperature" not in normalized:
+            mode = replace(mode, climate_temperature=None)
+        try: snapshot, revisions = await self._snapshot()
         except Exception: return {"status": "unavailable", "message": "Home Assistant data is unavailable."}
-        mode = replace(mode, restore_states=self._capture_restore_states(snapshot))
+        if self.store.active():
+            return {"status": "forbidden", "message": "End the current household mode before starting another."}
+        mode = replace(mode, restore_states=self._capture_restore_states(snapshot, mode, revisions))
         plan = self._plan(mode, snapshot)
         if isinstance(plan, dict): return plan
-        if not self.policy.require_confirmation:
-            return await self._activate(mode)
+        if not (review or self.policy.require_confirmation or mode.restore_states):
+            async with self._operation:
+                return await self._activate(mode)
+        return self._review(mode, conversation_id, plan, "start")
+
+    def review_end(self, conversation_id):
+        mode = self.store.active()
+        if not mode or not self.policy.enabled:
+            return {"status":"unavailable","message":"No active mode to end."}
+        count = sum("expected" in item for item in mode.restore_states)
+        return self._review(mode, conversation_id,
+            f"End {mode.name} mode and restore up to {count} verified changes. Leave manual changes alone.", "end")
+
+    def _review(self, mode, conversation_id, plan, operation):
+        now = self._clock()
+        self._pending = {k:v for k,v in self._pending.items() if v[0]>now and v[2]!=conversation_id}
         token = token_urlsafe(24)
-        self._pending[token] = (self._clock() + timedelta(seconds=self.policy.confirmation_ttl_seconds), mode)
+        self._pending[token] = (now + timedelta(seconds=self.policy.confirmation_ttl_seconds), mode, conversation_id, operation)
         return {"status": "requires_confirmation", "token": token, "summary": plan, "risk": "stewardship_confirmation_required", "action_payload": {"kind": "stewardship_mode", "conversation_id": conversation_id}}
 
     async def confirm(self, token, payload):
         pending = self._pending.pop(token, None)
-        if pending is None or pending[0] < self._clock() or payload.get("kind") != "stewardship_mode":
+        if (not self.policy.enabled or pending is None or pending[0] <= self._clock()
+                or payload.get("kind") != "stewardship_mode" or payload.get("conversation_id") != pending[2]):
             return {"status": "forbidden", "message": "Stewardship confirmation is invalid or expired."}
-        return await self._activate(pending[1])
+        async with self._operation:
+            mode = pending[1]
+            if pending[0] <= self._clock():
+                return {"status":"forbidden","message":"The plan expired."}
+            if pending[3] == "end":
+                if self.store.active() != mode:
+                    return {"status":"forbidden","message":"The plan changed. Review it again."}
+                return await self._finish(mode, "cancelled")
+            try:
+                snapshot, revisions = await self._snapshot()
+            except Exception:
+                return {"status":"unavailable","message":"Household state could not be verified."}
+            if self._capture_restore_states(snapshot, mode, revisions) != mode.restore_states or pending[0] <= self._clock():
+                return {"status":"forbidden","message":"Review a fresh household plan before activation."}
+            return await self._activate(mode)
 
     async def _activate(self, mode):
+        if self.store.active():
+            return {"status":"forbidden","message":"Another mode is active."}
+        now = self._clock()
+        if mode.expires_at:
+            duration = datetime.fromisoformat(mode.expires_at) - datetime.fromisoformat(mode.activated_at)
+            mode = replace(mode, expires_at=(now + duration).isoformat())
+        mode = replace(mode, activated_at=now.isoformat())
         self.store.save(mode)
         self.store.clear_alerts()
         self.store.audit("activated", {"mode": mode.name, "mode_id": mode.mode_id}, self._clock())
-        result = await self.reconcile()
-        return {"status": result["status"], "message": f"{mode.name.title()} stewardship mode is active. {result['message']}"}
+        result = await self._reconcile()
+        return {"status": result["status"], "active_mode":mode.name,
+                "message": f"{mode.name.title()} stewardship mode is active. {result['message']}"}
 
     def current_mode(self, now):
         if not self.policy.enabled:
@@ -300,61 +359,26 @@ class StewardshipController:
         return {"status": "success", "message": "Recent stewardship activity: " + "; ".join(f"{event} at {occurred_at}" for occurred_at, event, _payload in events) + "."}
 
     async def cancel(self):
-        mode = self.store.active()
-        if mode is None: return {"status": "success", "message": "No stewardship mode is active."}
-        restoration = await self._restore(mode)
-        self.store.clear(); self.store.clear_alerts(); self.store.audit("cancelled", {"mode": mode.name, "mode_id": mode.mode_id, "restored": restoration[0], "failed": restoration[1]}, self._clock())
-        return {"status": "success" if not restoration[1] else "unavailable", "message": f"{mode.name.title()} stewardship mode has ended. Restored {restoration[0]} prior Home Assistant states; {restoration[1]} were unavailable."}
-
-    async def _end_sleep_and_start_morning(self, mode):
-        restored, failed = await self._restore(mode)
-        self.store.clear(); self.store.clear_alerts()
-        try:
-            snapshot = self._assembler.assemble(await self._client.get_states(), captured_at=self._clock())
-        except Exception:
-            self.store.audit("morning_started", {"mode": mode.name, "restored": restored, "failed": failed, "lights_on": 0, "snapshot_unavailable": True}, self._clock())
-            return {"status": "unavailable", "message": f"Good morning. Sleep stewardship has ended and {restored} prior states were restored, but Home Assistant state was unavailable for the interior lights."}
-        targets = tuple(
-            entity.entity_id for entity in snapshot.entities
-            if entity.domain == "light" and entity.action_allowed
-            and entity.state not in {"on", "unavailable", "unknown"}
-            and self._is_interior_light(entity)
-        )
-        lights_on = 0
-        for chunk in self._chunks(targets):
-            proposal = HomeAssistantActionProposal("light", "turn_on", chunk, {}, "Stewardship: morning interior lights")
-            if self._gateway.request(proposal).get("status") != "immediate_action":
-                failed += len(chunk)
-                continue
-            result = await self._gateway.execute_immediate(proposal)
-            lights_on += len(result.get("succeeded", ())); failed += len(result.get("failed", ()))
-        self.store.audit("morning_started", {"mode": mode.name, "restored": restored, "failed": failed, "lights_on": lights_on}, self._clock())
-        return {
-            "status": "success" if not failed else "unavailable",
-            "message": f"Good morning. Sleep stewardship has ended, {restored} prior states were restored, and {lights_on} interior lights were switched on; {failed} actions were unavailable.",
-        }
+        async with self._operation:
+            mode = self.store.active()
+            if mode is None: return {"status":"success","message":"No stewardship mode is active."}
+            return await self._finish(mode, "cancelled")
 
     async def reconcile(self):
+        async with self._operation:
+            return await self._reconcile()
+
+    async def _reconcile(self):
         mode = self.store.active()
         if mode is None: return {"status": "success", "message": "No reconciliation was required."}
         if mode.expires_at and datetime.fromisoformat(mode.expires_at) <= self._clock():
-            restored, failed = await self._restore(mode)
-            self.store.clear(); self.store.clear_alerts(); self.store.audit("expired", {"mode": mode.name, "restored": restored, "failed": failed}, self._clock())
-            return {"status": "success" if not failed else "unavailable", "message": f"{mode.name.title()} mode expired safely. Restored {restored} prior states; {failed} were unavailable."}
-        try: snapshot = self._assembler.assemble(await self._client.get_states(), captured_at=self._clock())
+            return await self._finish(mode, "expired")
+        try:
+            snapshot, revisions = await self._snapshot()
+            succeeded, failed, skipped = await self._supervise(mode, snapshot, revisions)
         except Exception:
             self.store.audit("reconcile_unavailable", {"mode": mode.name}, self._clock())
             return {"status": "unavailable", "message": "Home Assistant state was unavailable; no action was taken."}
-        proposals = self._proposals(mode, snapshot)
-        succeeded = failed = skipped = 0
-        for proposal in proposals:
-            decision = self._gateway.request(proposal)
-            if decision.get("status") != "immediate_action": skipped += len(proposal.entity_ids); continue
-            result = await self._gateway.execute_immediate(proposal)
-            succeeded += len(result.get("succeeded", ())); failed += len(result.get("failed", ()))
-            expected = "off" if proposal.service == "turn_off" else mode.climate_temperature
-            for entity_id in result.get("succeeded", ()):
-                self._expected[entity_id] = expected
         exceptions = self._exceptions(mode, snapshot)
         if mode.monitor_exceptions:
             outstanding = {key for key, _ in exceptions}
@@ -372,46 +396,147 @@ class StewardshipController:
         return {"status": status, "message": f"Reconciliation complete: {succeeded} corrected, {skipped} policy-skipped, {failed} unavailable.{exception_text}"}
 
     def _plan(self, mode, snapshot):
-        proposals = self._proposals(mode, snapshot)
-        count = sum(len(item.entity_ids) for item in proposals)
+        count = len(mode.restore_states)
         if count > self.policy.maximum_targets:
             return {"status": "clarification_required", "message": f"That mode affects {count} entities; narrow it to {self.policy.maximum_targets} or fewer."}
-        details = []
-        if mode.lights_off: details.append("keep authorized lights off")
-        if mode.climate_temperature is not None: details.append(f"keep authorized climate entities at {mode.climate_temperature:.1f} degrees")
+        duration = "until cancelled"
+        if mode.expires_at:
+            minutes = (datetime.fromisoformat(mode.expires_at)-datetime.fromisoformat(mode.activated_at)).total_seconds()/60
+            duration = f"for {minutes:g} minutes from approval"
+        details = [duration]
+        domains = {item["domain"] for item in mode.restore_states}
+        if mode.lights_off: details.append("keep listed lights off" if "light" in domains else "no eligible lights")
+        if mode.climate_temperature is not None:
+            details.append(f"keep listed thermostats at {mode.climate_temperature:.1f} degrees" if "climate" in domains else "no eligible thermostats")
         if mode.presence_simulation: details.append("simulate evening presence with at most two authorized lights")
         if mode.monitor_exceptions: details.append("monitor safety, perimeter and availability exceptions")
-        details.append(f"restore up to {len(mode.restore_states)} prior states when the mode ends")
+        names = {e.entity_id:e.friendly_name for e in snapshot.entities}
+        if count:
+            details.append("devices " + ", ".join(names[r["entity_id"]] for r in mode.restore_states))
+        details.append("restore only verified changes when the mode ends and respect manual overrides")
         details.append(f"exclude {len(mode.excluded_entities)} entities")
         details.append("leave locks, alarms and cameras unchanged")
-        return f"Activate {mode.name} mode: " + "; ".join(details) + f". Current correction targets: {count}."
+        return f"Activate {mode.name} mode: " + "; ".join(details) + f". Authorized targets: {count}."
 
-    def _proposals(self, mode, snapshot):
-        excluded = set(mode.excluded_entities); entities = snapshot.entities
-        proposals = []
+    async def _snapshot(self):
+        rows = await self._client.get_states()
+        snapshot = self._assembler.assemble(rows, captured_at=self._clock())
+        revisions = {r["entity_id"]:r.get("last_updated") for r in rows if isinstance(r,dict) and "entity_id" in r}
+        return snapshot, revisions
+
+    @staticmethod
+    def _value(entity):
+        if not entity or not entity.action_allowed:
+            return None
+        if entity.domain == "light":
+            return entity.state if entity.state in ("on","off") else None
+        if entity.domain == "climate" and entity.state not in ("off","unavailable","unknown",""):
+            target = entity.attributes.get("temperature")
+            if type(target) in (float,int) and math.isfinite(target) and 5 <= target <= 30:
+                return target
+        return None
+
+    def _capture_restore_states(self, snapshot, mode, revisions):
+        # Freeze the reviewed scope. Only a verified change can earn a restoration receipt.
+        values = []
         now = self._clock()
-        for entity in entities:
-            expected = self._expected.get(entity.entity_id)
-            changed = (
-                expected == "off" and entity.state != "off"
-                or isinstance(expected, float) and self._temperature_differs(entity.attributes, expected)
-            )
-            if expected is not None and changed:
-                self._manual[entity.entity_id] = now + timedelta(minutes=self.policy.manual_override_minutes)
-                self._expected.pop(entity.entity_id, None)
-        self._manual = {entity_id: until for entity_id, until in self._manual.items() if until > now}
-        if mode.lights_off:
-            targets = tuple(e.entity_id for e in entities if e.domain == "light" and e.action_allowed and e.entity_id not in excluded and e.entity_id not in self._manual and e.state not in {"off", "unavailable", "unknown"})
-            for chunk in self._chunks(targets): proposals.append(HomeAssistantActionProposal("light", "turn_off", chunk, {}, "Stewardship: switch off lights"))
-        if mode.climate_temperature is not None:
-            targets = tuple(e.entity_id for e in entities if e.domain == "climate" and e.action_allowed and e.entity_id not in excluded and e.entity_id not in self._manual and e.state not in {"off", "unavailable", "unknown"} and self._temperature_differs(e.attributes, mode.climate_temperature))
-            for chunk in self._chunks(targets): proposals.append(HomeAssistantActionProposal("climate", "set_temperature", chunk, {"temperature": mode.climate_temperature}, "Stewardship: set climate temperature"))
-        if mode.presence_simulation:
-            evening = 18 <= now.astimezone().hour < 23
-            candidates = tuple(e.entity_id for e in entities if e.domain == "light" and e.action_allowed and e.entity_id not in excluded and e.entity_id not in self._manual and e.state not in {"unavailable", "unknown"})[:2]
-            targets = tuple(entity_id for entity_id in candidates if (snapshot.entity_map()[entity_id].state == "on") != evening)
-            if targets: proposals.append(HomeAssistantActionProposal("light", "turn_on" if evening else "turn_off", targets, {}, "Stewardship: bounded presence simulation"))
-        return proposals
+        for entity in sorted(snapshot.entities, key=lambda e:e.entity_id):
+            key = entity.entity_id
+            value = self._value(entity)
+            if (value is None or key in mode.excluded_entities or not revisions.get(key)
+                    or self._manual.get(key,now)>now):
+                continue
+            if entity.domain == "light":
+                if mode.presence_simulation:
+                    if sum(item["domain"]=="light" for item in values) >= 2:
+                        continue
+                elif not mode.lights_off:
+                    continue
+            elif mode.climate_temperature is None:
+                continue
+            values.append(dict(entity_id=key, domain=entity.domain, state=entity.state,
+                               initial=value, revision=revisions[key], label=entity.friendly_name))
+        return tuple(values)
+
+    def _matches(self, item, entity, revisions):
+        now = self._clock()
+        return bool("initial" in item and not item.get("released") and entity
+                    and self._manual.get(item["entity_id"],now)<=now
+                    and entity.domain == item["domain"] and item["revision"] == revisions.get(item["entity_id"])
+                    and (entity.domain != "climate" or entity.state == item["state"])
+                    and self._value(entity) == item.get("expected",item["initial"]))
+
+    @staticmethod
+    def _proposal(domain, keys, target, purpose):
+        climate = domain == "climate"
+        return HomeAssistantActionProposal(domain, "set_temperature" if climate else "turn_"+target,
+            tuple(keys), {"temperature":target} if climate else {}, "Stewardship: "+purpose)
+
+    async def _verified(self, proposal, target, items):
+        # A queued call or a coincidental state match after an error is not a receipt.
+        try:
+            if self._gateway.request(proposal).get("status") != "immediate_action":
+                return {}, True
+            result = await self._gateway.execute_immediate(proposal, require_ack=True)
+            if result.get("status") != "success" or result.get("completion_pending"):
+                return {}, False
+            snapshot, revisions = await self._snapshot()
+            entities = snapshot.entity_map()
+            verified = {}
+            for key in proposal.entity_ids:
+                entity = entities.get(key)
+                if (key in result.get("succeeded",()) and key not in result.get("failed",())
+                        and self._value(entity) == target and revisions.get(key)
+                        and revisions[key] != items[key]["revision"]
+                        and (entity.domain != "climate" or entity.state == items[key]["state"])):
+                    verified[key] = revisions[key]
+            return verified, False
+        except Exception:
+            return {}, False
+
+    async def _supervise(self, mode, snapshot, revisions):
+        entries = {r["entity_id"]:dict(r) for r in mode.restore_states}
+        now = self._clock()
+        self._manual = {key:until for key,until in self._manual.items() if until>now}
+        batches = {}
+        succeeded = failed = skipped = 0
+        for key,item in entries.items():
+            if "initial" not in item or item.get("released"):
+                continue
+            target = mode.climate_temperature
+            if item["domain"] == "light":
+                target = "on" if mode.presence_simulation and 18 <= now.astimezone().hour < 23 else "off"
+            batches.setdefault((item["domain"],target),[]).append(key)
+        for (domain,target),keys in batches.items():
+            for chunk in self._chunks(keys):
+                if mode.expires_at and datetime.fromisoformat(mode.expires_at) <= self._clock():
+                    return succeeded, failed, skipped+len(chunk)
+                snapshot, revisions = await self._snapshot()
+                entities = snapshot.entity_map()
+                targets = []
+                for key in chunk:
+                    item = entries[key]
+                    if not self._matches(item, entities.get(key), revisions):
+                        # A changed or missing revision relinquishes control for the rest of this mode.
+                        item["released"] = True
+                        self._protect(key)
+                        skipped += 1
+                    elif target != item.get("expected",item["initial"]):
+                        targets.append(key)
+                if targets:
+                    proposal = self._proposal(domain, targets, target, "maintain reviewed mode")
+                    verified, denied = await self._verified(proposal, target, entries)
+                    for key in targets:
+                        item = entries[key]
+                        if key in verified:
+                            item.update(expected=target,revision=verified[key])
+                            succeeded += 1
+                        else:
+                            item["released"] = True
+                            if denied: skipped += 1
+                            else: failed += 1
+                self.store.save(replace(mode,restore_states=tuple(entries.values())))
+        return succeeded, failed, skipped
 
     def _parse(self, text):
         name = self._infer_mode(text)
@@ -443,31 +568,47 @@ class StewardshipController:
         if presence: lights_off = False
         return StewardshipMode(token_urlsafe(12), name, self._clock().isoformat(), expires_at, lights_off, temperature, excluded, (), True, presence)
 
-    @staticmethod
-    def _capture_restore_states(snapshot):
-        values = []
-        for entity in snapshot.entities:
-            if not entity.action_allowed or entity.domain not in {"light", "climate"}:
-                continue
-            value = {"entity_id": entity.entity_id, "domain": entity.domain, "state": entity.state}
-            if entity.domain == "climate" and entity.attributes.get("temperature") is not None:
-                value["temperature"] = entity.attributes["temperature"]
-            values.append(value)
-        return tuple(values)
+    async def _finish(self, mode, event):
+        restored, failed, preserved = await self._restore(mode)
+        self.store.clear()
+        self.store.clear_alerts()
+        totals = dict(mode=mode.name, mode_id=mode.mode_id, restored=restored, failed=failed, preserved=preserved)
+        self.store.audit(event, totals, self._clock())
+        return {"status":"success" if not failed else "unavailable",
+                "ended_mode":mode.name, "restored":restored, "preserved":preserved, "unavailable":failed,
+                "message":f"{mode.name.title()} mode ended. Restored {restored} verified changes. "
+                          f"Left {preserved} overrides or unverified targets alone. {failed} unavailable."}
 
     async def _restore(self, mode):
-        succeeded = failed = 0
-        for item in mode.restore_states:
-            domain = str(item.get("domain", "")); entity_id = str(item.get("entity_id", ""))
-            if domain == "light" and item.get("state") in {"on", "off"}:
-                proposal = HomeAssistantActionProposal("light", "turn_on" if item["state"] == "on" else "turn_off", (entity_id,), {}, "Stewardship: restore prior light state")
-            elif domain == "climate" and item.get("temperature") is not None:
-                proposal = HomeAssistantActionProposal("climate", "set_temperature", (entity_id,), {"temperature": item["temperature"]}, "Stewardship: restore prior climate target")
-            else: continue
-            if self._gateway.request(proposal).get("status") != "immediate_action": failed += 1; continue
-            result = await self._gateway.execute_immediate(proposal)
-            succeeded += len(result.get("succeeded", ())); failed += len(result.get("failed", ()))
-        return succeeded, failed
+        restored = failed = preserved = 0
+        entries = {item["entity_id"]:item for item in mode.restore_states}
+        batches = {}
+        for key,item in entries.items():
+            if item.get("released") or "initial" not in item:
+                preserved += 1
+            else:
+                batches.setdefault((item["domain"],item["initial"]),[]).append(key)
+        for (domain,target),keys in batches.items():
+            for chunk in self._chunks(keys):
+                try:
+                    snapshot, revisions = await self._snapshot()
+                    entities = snapshot.entity_map()
+                except Exception:
+                    failed += len(chunk)
+                    continue
+                targets = []
+                for key in chunk:
+                    if not self._matches(entries[key],entities.get(key),revisions):
+                        self._protect(key)
+                        preserved += 1
+                    elif "expected" in entries[key] and entries[key]["expected"] != target:
+                        targets.append(key)
+                if targets:
+                    proposal = self._proposal(domain,targets,target,"restore verified changes")
+                    verified, _ = await self._verified(proposal,target,entries)
+                    restored += len(verified)
+                    failed += len(targets)-len(verified)
+        return restored, failed, preserved
 
     @staticmethod
     def _exceptions(mode, snapshot):
@@ -503,15 +644,6 @@ class StewardshipController:
     def _temperature_differs(attributes, target):
         try: return abs(float(attributes.get("temperature")) - target) >= 0.1
         except (TypeError, ValueError): return True
-
-    @staticmethod
-    def _is_interior_light(entity):
-        description = " ".join(filter(None, (entity.entity_id, entity.friendly_name, entity.area_name))).casefold()
-        exterior_terms = (
-            "exterior", "outdoor", "outside", "garden", "driveway", "terrace",
-            "balcony", "porch", "facade", "carport", "yard",
-        )
-        return not any(term in description for term in exterior_terms)
 
     @staticmethod
     def _is_mode_request(text):

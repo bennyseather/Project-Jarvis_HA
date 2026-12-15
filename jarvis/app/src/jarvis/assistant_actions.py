@@ -1732,7 +1732,7 @@ class ActionTools:
             return result({'mode':service.status(),'audit':service.audit_status()})
         self.write_access()
         if a['operation']=='cancel':
-            done=await service.cancel()
+            done=service.review_end(state.turn['key'])
         else:
             mode=a.get('mode')
             if mode not in ('home','away','sleep','vacation'):
@@ -1752,7 +1752,10 @@ class ActionTools:
                 command+=' and temperature at '+str(value)
             if parameters.get('presence_simulation') is True:
                 command+=' with presence simulation'
-            done=await service.handle(command,state.turn['key'])
+            if state.turn.get('mode_call') or state.turn.get('primary_focus_enabled'):
+                done=await service.handle(command,state.turn['key'],review=True)
+            else:
+                done=await service.handle(command,state.turn['key'])
         if done and done.get('status')=='requires_confirmation':
             return self.pending(state,'stewardship',{'token':done['token'],'action_payload':done['action_payload'],'preview':done},str(done['summary']))
         return self.receipt(state,'stewardship',done,status='confirmed' if done and done.get('status')=='success' else 'uncertain')

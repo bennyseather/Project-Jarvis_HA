@@ -628,8 +628,11 @@ class AssistantCoordinator:
         if name=='action_cancel':
             target=args.get('pending_or_job_handle')
             pending=state.pending.get(target)
-            if pending and pending['kind'] in ('plan_preference','electricity_alerts','household_followup') and (state.last_answer or {}).get('reviewed_pending_handles')==[target]:
-                proposal.update(reviewed_kind=pending['kind'],reviewed_change=pending['summary'])
+            if pending and pending['kind'] in ('plan_preference','electricity_alerts','household_followup','stewardship') and (state.last_answer or {}).get('reviewed_pending_handles')==[target]:
+                if pending['kind']=='stewardship':
+                    proposal={'reviewed_kind':'stewardship','effect':'discard the one displayed pending proposal only'}
+                else:
+                    proposal.update(reviewed_kind=pending['kind'],reviewed_change=pending['summary'])
             if (pending and pending['kind']=='home' and pending['payload'].get('light_review')
                     and (state.last_answer or {}).get('reviewed_pending_handles')==[target]):
                 proposal.update(reviewed_kind='light_review',reviewed_change=pending['summary'])
@@ -643,7 +646,7 @@ class AssistantCoordinator:
             home=pending.get('payload',{}).get('proposal') if pending.get('kind')=='home' else None
             if home and home.domain=='lock':
                 state.turn.setdefault('confirmation_lock_targets',[]).extend(home.entity_ids)
-            if (name=='action_confirm' and (home or pending.get('kind') in ('plan_preference','electricity_alerts','household_followup')
+            if (name=='action_confirm' and (home or pending.get('kind') in ('plan_preference','electricity_alerts','household_followup','stewardship')
                     or pending.get('kind')=='home' and pending['payload'].get('steps')) and reviewed==[handle]
                     and state.turn.get('primary_focus_enabled')):
                 from jarvis.assistant_actions import ActionTools
@@ -679,6 +682,11 @@ class AssistantCoordinator:
                 from jarvis.assistant_actions import ActionTools
                 _,record=ActionTools(self.owner,self.tools.sources).legacy_record(entry['value'])
                 proposal['memory_target']={'quote':record.content}
+        if name=='stewardship' and state.turn.get('mode_call')==args:
+            proposal.update(preview_only=True)
+            if args.get('operation')=='cancel':
+                active=self.owner.container.stewardship.store.active()
+                if active:proposal.update(active_mode=active.name)
         key=digest([name,proposal])
         cached=state.turn.setdefault('admissions',{})
         if key not in cached:
@@ -690,7 +698,8 @@ class AssistantCoordinator:
             cached[key]=await self.inference(checker,request=state.turn['text'],operation='household_suggestion' if plan_preview else 'lighting_suggestion' if preview else name,proposal=proposal,
                 recent_user_statements=[{'text':r['text'],'recorded_at':r['recorded_at']} for r in state.utterances[-5:-1]],
                 trusted_now=self.owner.now().astimezone(ZoneInfo('Europe/Oslo')).isoformat(),
-                operation_description='Review a personal exception for future plans.' if plan_preview and proposal.get('period') else
+                operation_description='Review a possible household mode. No activation, cancellation or device action.' if name=='stewardship' and proposal.get('preview_only') else
+                    'Review a personal exception for future plans.' if plan_preview and proposal.get('period') else
                     'Keep this device on. Leave it out of the shutdown plan.' if plan_preview and proposal.get('leave_on') else
                     'Offer a household plan for review. No device action.' if plan_preview else
                     'Offer one room lighting suggestion. No device action.' if preview else

@@ -518,6 +518,20 @@ def is_retained_replacement(operation,proposal):
 
 def admission_focus(operation,proposal):
     """Give Qwen the criteria for the operation it already selected."""
+    if operation=='stewardship' and proposal.get('preview_only'):
+        if proposal.get('operation')=='cancel':
+            return ('Use requested for an explicit request to end, cancel or stop the named active mode, '
+                    'including when accompanied by a return greeting. Only a proposal. Reject greetings alone, '
+                    'other modes, hypothetical requests, conditions and uncertainty.')
+        return ('A trip or weekend away warrants offering a vacation plan for approval. An explicit request '
+                'for away mode warrants offering an away plan. Lights off and monitoring are suggestions only. '
+                'Use requested for an appropriate offer. No activation. Explicit temperatures or durations '
+                'must match, without a precise duration propose until cancelled. Reject hypothetical, '
+                'negated or conditional instructions, conflicting exceptions or extra tasks.')
+    if operation=='action_cancel' and proposal.get('reviewed_kind')=='stewardship':
+        return ('The user was just asked for approval of the only pending mode plan. A standalone No or '
+                'an explicit rejection means requested for discarding this proposal. This is a refusal of approval, '
+                'not negation of cancellation. No device change. Reject conditions, questions or revisions.')
     if operation=='household_suggestion' and proposal.get('preview_only'):
         if proposal.get('period')=='tonight':
             return ('A temporary exclusion only. Use requested if the user asks for this device to stay on or '

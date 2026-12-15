@@ -504,6 +504,18 @@ def offer_suggestions(draft, shape, frames):
 
 def suggestion_plan(draft, plan, request):
     op=plan['tool']
+    if op in ('review_away','review_vacation','review_end_mode'):
+        call={'operation':'cancel'}
+        if op!='review_end_mode':
+            call={'operation':'activate','mode':op.removeprefix('review_'),'permitted_parameters':{'lights_off':True}}
+            if plan['minutes']:call['duration_minutes']=plan['minutes']
+            if plan['degrees']:call['permitted_parameters']['temperature']=plan['degrees']
+        draft['mode_call']=call
+        goals,trace=scoped_agenda(plan['language'],request,{'kind':'none'})
+        goals['goals'][0].update(work_need='governed_operation',evidence_need='operation_results')
+        trace.update(single_day_agenda=False,mode_call=True,primary_required_input_families=[[]],
+                     primary_governed_choices=['stewardship_change'])
+        return goals,trace
     if op in FOLLOW_TOOLS:
         ref=plan.get('reference','').strip()
         if ref and not re.search(r'(?<!\w)'+re.escape(ref)+r'(?!\w)',request,re.I):
@@ -730,7 +742,10 @@ def home_writer_request(state):
             if facts['scope']=='leaving_check':
                 rule+=' Give one concise checklist, naming each item once. Avoid a preamble.'
         if facts.get('playing_count'):
-            rule+=' Include the playing media devices by name. Suggest what to consider about lights and playback. No changes made.'
+            if facts['scope']=='home_overview':
+                rule+=' Include playing media by name. Current states only. One compact list. Omit all advice.'
+            else:
+                rule+=' Include the playing media devices by name. Suggest what to consider about lights and playback. No changes made.'
         if facts['exception_count']>len(facts['exceptions']):
             rule+=' Give the total issue count and identify the named exceptions as examples.'
         if facts['lights_on_count']>len(facts['lights_on']):
@@ -1000,6 +1015,9 @@ class AgendaCoordinator(AssistantCoordinator):
         home=getattr(self.owner.container,'situational_intelligence',None)
         if eligible and home and home.policy.enabled and access.read:
             draft['offer_home_check']=True
+            service=getattr(self.owner.container,'stewardship',None)
+            if access.write and getattr(getattr(service,'policy',None),'enabled',False):
+                draft['offer_mode']='end' if service.store.active() else 'start'
             if any(k.startswith('climate.') or k.startswith('sensor.') and 'temp' in k
                    for k in self.tools.sources.allowed):
                 names=getattr(getattr(home,'_assembler',None),'_area_names',{})
@@ -1104,7 +1122,7 @@ class AgendaCoordinator(AssistantCoordinator):
         if previous_prep:
             draft['previous_prep'] = previous_prep
         reviewed = self.tools.confirmable_pending(state) if state.pending and current_calendar_access.get().write else []
-        if len(reviewed)==1 and (state.pending[reviewed[0]]['kind'] in ('planning_report','routine_forget','routine_draft','plan_preference','electricity_alerts','household_followup')
+        if len(reviewed)==1 and (state.pending[reviewed[0]]['kind'] in ('planning_report','routine_forget','routine_draft','plan_preference','electricity_alerts','household_followup','stewardship')
                 or (state.pending[reviewed[0]]['kind']=='home' and state.pending[reviewed[0]]['payload'].get('light_review'))):
             draft['reviewed_report']=reviewed[0]
             draft['review_kind']=state.pending[reviewed[0]]['kind']
@@ -1197,7 +1215,7 @@ class AgendaCoordinator(AssistantCoordinator):
                 state.turn['shared_fact_search'] = True
             if resume and 'preference' in resume:
                 state.turn['resumed_preference'] = resume['preference']
-        for key in ('lighting_observation','approved_lighting_area','routine_summary','suggestion_call','suggestion_limits','home_check','house_context'):
+        for key in ('lighting_observation','approved_lighting_area','routine_summary','mode_call','suggestion_call','suggestion_limits','home_check','house_context'):
             if key in draft and any(row.get('primary_outcome_declaration',{}).get(key) for row in state.last_trace):
                 state.turn[key] = draft[key]
         if draft.get('followup_target') and state.turn.get('suggestion_call'):
@@ -1321,6 +1339,12 @@ class AgendaCoordinator(AssistantCoordinator):
             if 'reply_with_sources' in exposed:
                 options['home_writer']=home_writer_request(state)
                 options['suggestion_delivery']=state.turn.setdefault('suggestion_delivery',{})
+        if state.turn.get('mode_call') and current_calendar_access.get().write:
+            if 'stewardship' in exposed and not state.turn.get('outcome_observations') and not state.effects:
+                options['mode_call']=state.turn['mode_call']
+            for key,p in state.pending.items():
+                if p['kind']=='stewardship' and p['created_turn_id']==state.turn['id'] and 'reply_with_sources' in exposed:
+                    options['routine_review']=(key,None,p['summary'],state.turn['request_plan']['reply_language'],'stewardship')
         if call:=state.turn.get('suggestion_call'):
             if 'assistant_settings' in exposed and not state.turn.get('outcome_observations') and not state.effects:
                 options['suggestion_call']=call
@@ -1377,6 +1401,8 @@ class AgendaCoordinator(AssistantCoordinator):
         cancelling=state.turn.get('cancel_routine')
         pending=cancelling or state.turn.get('confirm_report')
         if pending and current_calendar_access.get().write:
+            if state.pending.get(pending,{}).get('kind')=='stewardship':
+                state.turn['mode_decision']=True
             if state.pending.get(pending,{}).get('kind')=='household_followup':
                 state.turn['followup_decision']=state.pending[pending]['payload']['request']['value']
             if state.pending.get(pending,{}).get('kind')=='electricity_alerts':
@@ -1394,6 +1420,11 @@ class AgendaCoordinator(AssistantCoordinator):
             handles=state.turn.get('receipt_handles',[])
             if len(handles)==1 and 'reply_with_sources' in exposed:
                 receipt=state.receipts.get(handles[0],{})
+                if (state.turn.get('mode_decision') and receipt.get('status')=='confirmed'
+                        and receipt.get('effect')==('pending_cancelled' if cancelling else 'stewardship')):
+                    options['routine_receipt']=('mode_declined' if cancelling else 'mode_finished',
+                                                state.turn['request_plan']['reply_language'],receipt['result'])
+                    return options
                 if (state.turn.get('followup_decision') and receipt.get('status')=='confirmed'
                         and (cancelling and receipt.get('effect')=='pending_cancelled' or not cancelling
                              and receipt.get('effect')=='assistant_policy_changed'
@@ -1750,7 +1781,7 @@ class AgendaProvider(LocalFirstReasoningProvider):
         if draft and (draft.get('reviewed_report') or draft.get('reasons')) and not context.get('declaration_validation_feedback'):
             completed=not draft.get('reviewed_report')
             kind=draft.get('review_kind','home')
-            is_draft=kind in ('routine_draft','home','plan_preference','electricity_alerts','household_followup')
+            is_draft=kind in ('routine_draft','home','plan_preference','electricity_alerts','household_followup','stewardship')
             tools=('action_confirm','action_cancel','ordinary') if is_draft else ('action_confirm','ordinary')
             if draft.get('replacement_level'):
                 tools+=('revise_brightness',)
@@ -1763,7 +1794,7 @@ class AgendaProvider(LocalFirstReasoningProvider):
             reasons={'explain_'+str(i):r['device'] for i,r in enumerate(draft.get('reasons',()))}
             if completed:tools=('ordinary',)
             shape=object_schema({'tool':choice(*tools,*reasons),'language':choice('en-GB','nb-NO','nn-NO')})
-            topic={'routine_forget':'routine removal','routine_draft':'disabled automation draft (save only, never enable)',
+            topic={'stewardship':'household mode plan','routine_forget':'routine removal','routine_draft':'disabled automation draft (save only, never enable)',
                    'electricity_alerts':'shared electricity notification threshold change',
                    'household_followup':'shared household notification policy change',
                    'plan_preference':'request to remember a personal exception for future plans (save only)',
@@ -2367,6 +2398,41 @@ class AgendaProvider(LocalFirstReasoningProvider):
         except (ToolError,ValueError,TimeoutError):pass
         return plan
 
+    def _mode_review(self,context,plan,deadline,context_tokens,draft):
+        """Let Qwen refine a broad household selection, without changing the ordinary read menu."""
+        if not draft.get('offer_mode') or plan['tool'] not in ('full_assistant','preview_leaving_plan','home_overview','leaving_check'):
+            return None
+        request=context['current_user_request']
+        try:
+            # Restrict the first choice to a single digit. Only a mode needs arguments.
+            frames=[{'role':'system','content':'Return 1 for a trip away, holiday, weekend away, or starting or ending a household mode. Return 0 for status questions, checklists, greetings, ordinary departures or anything else.'},
+                    {'role':'user','content':request}]
+            if draft['offer_mode']=='start' and draft.get('thermal_available') and plan['tool'] in ('home_overview','leaving_check'):
+                flag,_,_=invoke(self,frames,{'type':'integer','enum':[0,1]},seconds=min(2,remaining(deadline)),tokens=4,context_tokens=context_tokens)
+                if flag!=1:return None
+            language=choice('en-GB','nb-NO','nn-NO')
+            schema={'oneOf':[object_schema({'tool':choice('ordinary')})]}
+            if draft['offer_mode']=='end':
+                schema['oneOf'].append(object_schema({'tool':choice('review_end_mode'),'language':language}))
+                frames[0]['content']='Choose ordinary unless explicitly asked to end the active household mode. For that choose review_end_mode. A greeting is ordinary.'
+            else:
+                schema['oneOf'].append(object_schema({'tool':choice('review_away','review_vacation'),
+                    'minutes':{'type':'integer','minimum':0,'maximum':525600},
+                    'degrees':{'type':'integer','enum':[0,*range(5,31)]},'language':language}))
+                frames[0]['content']=('Choose ordinary for every question about how things are around the house, status checks, information requests, routine departures and all other tasks. Only suggest a mode when the user is explicitly going away on a trip or asks to start or end a mode.'
+                    ' For a trip away for the weekend or a holiday choose review_vacation. '
+                    'For a request for ongoing away mode choose review_away. These only preview lights off and monitoring. '
+                    'Convert an explicit duration to minutes, otherwise 0 until cancelled. Use degrees 0 unless an explicit '
+                    'whole-house target was asked for. For example, a question about whether things are OK at home '
+                    'is ordinary. A request for a departure checklist is ordinary. If uncertain always select ordinary.')
+            fields,_,_=invoke(self,frames,schema,seconds=min(3,remaining(deadline)),tokens=60,context_tokens=context_tokens)
+            validate(fields,schema)
+            if fields['tool']=='ordinary':return None
+            return suggestion_plan(draft,fields,request)
+        except (ToolError,ValueError,TimeoutError):
+            pass
+        return None
+
     def _speaker_preference(self, context, member, draft, deadline, context_tokens):
         if member:
             return self._named_memory_lookup(context, member, draft, deadline, context_tokens)
@@ -2389,6 +2455,8 @@ class AgendaProvider(LocalFirstReasoningProvider):
         if (plan['tool'] in ('home_overview','full_assistant','inspect_routines','find_learned_routine_to_forget')
                 and draft.get('offer_watch') and not draft.get('thermal_available')):
             plan=self._household_choice(context,plan,deadline,context_tokens,draft)
+        if review:=self._mode_review(context,plan,deadline,context_tokens,draft):
+            return review
         if plan['tool'] in ('pending_suggestions','edit_plan_exception','recheck_yesterday','revisit_topic','clarify_topic','thermal_check',*FOLLOW_TOOLS,*RATE_TOOLS,*NOTICE_READS,*HOME_CHECKS,*PLAN_TOOLS):
             return suggestion_plan(draft,plan,context['current_user_request'])
         if plan['tool'] != 'ask_user':
@@ -2456,6 +2524,8 @@ class AgendaProvider(LocalFirstReasoningProvider):
         if (plan['tool'] in ('home_overview','full_assistant','inspect_routines','find_learned_routine_to_forget')
                 and draft.get('offer_watch') and not draft.get('thermal_available')):
             plan=self._household_choice(context,plan,deadline,context_tokens,draft)
+        if review:=self._mode_review(context,plan,deadline,context_tokens,draft):
+            return review
         if plan['tool'] in ('pending_suggestions','edit_plan_exception','recheck_yesterday','revisit_topic','clarify_topic','thermal_check',*FOLLOW_TOOLS,*RATE_TOOLS,*NOTICE_READS,*HOME_CHECKS,*PLAN_TOOLS):
             return suggestion_plan(draft,plan,context['current_user_request'])
         if plan['tool']=='find_learned_routine_to_forget':
@@ -2497,6 +2567,7 @@ class AgendaProvider(LocalFirstReasoningProvider):
         kwargs.pop('lighting_quote',None)
         kwargs.pop('lighting_feedback',None)
         kwargs.pop('inspect_routines',None)
+        kwargs.pop('mode_call',None)
         kwargs.pop('suggestion_call',None)
         kwargs.pop('home_check',None)
         kwargs.pop('light_review',None)
@@ -2580,6 +2651,10 @@ class AgendaProvider(LocalFirstReasoningProvider):
         delivery = kwargs.pop('routine_delivery',None)
         suggestion_delivery=kwargs.pop('suggestion_delivery',None)
         suggestion_writer=kwargs.pop('suggestion_writer',None)
+        mode_call=kwargs.pop('mode_call',None)
+        if mode_call and messages[-1].get('role')=='user' and 'stewardship' in offered:
+            validate(mode_call,offered['stewardship'])
+            return self._tool_call('stewardship',mode_call,outcome_ids=[1])
         suggestion_call=kwargs.pop('suggestion_call',None)
         home_writer=kwargs.pop('home_writer',None)
         light_review=kwargs.pop('light_review',None)
@@ -2646,12 +2721,13 @@ class AgendaProvider(LocalFirstReasoningProvider):
             validate(report_args,offered['preparation_report_preview'])
             return self._tool_call('preparation_report_preview',report_args,outcome_ids=[1])
         if ((review and messages[-1].get('tool_name')=='preparation_report_preview')
-                or (routine_review and messages[-1].get('tool_name') in ('home_goal_or_routine','home_action','assistant_settings'))):
+                or (routine_review and messages[-1].get('tool_name') in ('home_goal_or_routine','home_action','assistant_settings','stewardship'))):
             shape=object_schema({'reply':{'type':'string','maxLength':320}})
             if routine_review:
                 handle,evidence,summary,language,kind=routine_review
                 action=('create a disabled automation draft for the pattern' if kind=='routine_draft' else 'forget the learned pattern')
                 if kind=='home':action='turn off the lights in the exact list'
+                if kind=='stewardship':action='apply this plan'
                 if kind=='room':action='apply the proposed brightness to the listed lights'
                 if kind=='plan':action='switch off only the listed devices (windows are manual checks)'
                 if kind=='period':action='save the personal preference change'
@@ -2714,6 +2790,13 @@ class AgendaProvider(LocalFirstReasoningProvider):
             facts={'receipt':result,'saved_object':saved_object,'language':language}
             if routine_done and result=='pending_cancelled':
                 facts={'receipt':result,'cancelled_request':'pending automation draft','language':language}
+            if routine_done and result in ('mode_declined','mode_finished'):
+                report=routine_receipt[2]
+                facts={'receipt':{k:v for k,v in report.items() if k!='message'},'language':language}
+                rules=('Acknowledge the proposal was declined. Nothing changed.' if result=='mode_declined' else
+                       'Report the end of this mode. Include the exact number of changes restored and the number '
+                       'left untouched. One short sentence with numerals. No device names or separate claims.'
+                       if report.get('ended_mode') else 'Say only which mode is now active in one sentence.')
             if routine_done and result in FOLLOW_TOOLS:
                 facts={'receipt':'assistant_policy_changed','setting':result,'language':language}
                 rules=('Confirm you updated the Jarvis notification policy for the window closure watch. No other claims.'

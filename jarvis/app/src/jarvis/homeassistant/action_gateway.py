@@ -14,7 +14,7 @@ class ConfirmedHomeAssistantActionGateway:
   if decision.risk is HomeAssistantRisk.FORBIDDEN:return {"status":"forbidden","reason_code":decision.reason_code}
   if decision.risk is HomeAssistantRisk.IMMEDIATE:return {"status":"immediate_action","summary":p.summary}
   return {"status":"requires_confirmation","token":self._pending.create(p,decision.risk),"summary":p.summary,"risk":decision.risk.value}
- async def execute_immediate(self,p):
+ async def execute_immediate(self,p,*,require_ack=False):
   valid,reason=self._cap.validate(p)
   if not valid:return {"status":"forbidden","reason_code":reason}
   decision=self._risk.evaluate(p)
@@ -38,12 +38,15 @@ class ConfirmedHomeAssistantActionGateway:
      "completion_pending":True,
     }
    try:task.result()
-   except Exception:succeeded,failed=await self._reconcile(p)
+   except Exception:
+    if require_ack:return {"status":"unavailable","failed":tuple(p.entity_ids)}
+    succeeded,failed=await self._reconcile(p)
    else:succeeded=list(p.entity_ids);acknowledged=p.entity_ids
   else:
    try:
     await self._client.call_service(p.domain,p.service,{"entity_id":target,**p.service_data})
    except Exception:
+    if require_ack:return {"status":"unavailable","failed":tuple(p.entity_ids)}
     succeeded,failed=await self._reconcile(p)
    else:
     succeeded=list(p.entity_ids);acknowledged=p.entity_ids

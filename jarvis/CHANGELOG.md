@@ -1,3 +1,7 @@
+## 0.45.200
+
+- Preview a household mode before approval. Respect manual overrides and restore only verified changes.
+
 ## 0.45.199
 
 - Use verified opening contacts to check for cooling, revisit cold rooms without assuming a thermostat and compare repeated household demand against cheaper hours.

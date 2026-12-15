@@ -127,6 +127,147 @@ class OperationTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(scan(89))
         self.assertFalse(scan(15))
 
+    async def test_stewardship_gateway_needs_actual_acknowledgement(self):
+        import asyncio
+        from jarvis.homeassistant.action_gateway import ConfirmedHomeAssistantActionGateway
+        from jarvis.models.home_assistant_gateway import HomeAssistantActionProposal, HomeAssistantRisk
+        proposal=HomeAssistantActionProposal('light','turn_off',('light.hall',),{},'Synthetic rehearsal')
+        for dispatch in (False,True):
+            call=AsyncMock(side_effect=OSError('synthetic lost service response'))
+            client=SimpleNamespace(call_service=call,get_states=AsyncMock(return_value=[
+                dict(entity_id='light.hall',state='off')]))
+            if dispatch:
+                async def send(*args):
+                    return asyncio.create_task(call(*args))
+                client.dispatch_service=send
+            gateway=ConfirmedHomeAssistantActionGateway(
+                SimpleNamespace(validate=lambda p:(True,None)),
+                SimpleNamespace(evaluate=lambda p:SimpleNamespace(risk=HomeAssistantRisk.IMMEDIATE)),
+                None,client)
+            result=await gateway.execute_immediate(proposal,require_ack=True)
+            self.assertEqual(result['status'],'unavailable')
+            self.assertFalse(result.get('succeeded'))
+            client.get_states.assert_not_called()
+
+    async def test_stewardship_review_and_verified_return(self):
+        from datetime import timedelta
+        from jarvis.homeassistant.stewardship import StewardshipController
+        now = datetime(2026,12,8,12,tzinfo=timezone.utc)
+        c = self.f.c
+        states,_ = home_fixture(c,self.addCleanup,lambda:now,self.f.client)
+        states[0]['state']='off'
+        states.append(dict(entity_id='climate.study',state='heat',attributes=dict(temperature=21,friendly_name='Study heating')))
+        for row in states:row['last_updated']='1'
+        service=c.stewardship
+        topology=service._assembler
+        topology._reads=topology._reads|{'climate.study'}
+        topology._actions=frozenset({'light.hall','light.bookcase','climate.study'})
+        class Local(Gateway):
+            async def execute_immediate(self,p,*,require_ack):
+                assert require_ack
+                self.calls.append(p)
+                for row in states:
+                    if row['entity_id'] in p.entity_ids:
+                        if p.domain=='light':row['state']=p.service[5:]
+                        else:row['attributes'].update(p.service_data)
+                        row['last_updated']=str(int(row['last_updated'])+1)
+                return dict(status='success',succeeded=p.entity_ids,failed=())
+        gateway=service._gateway=Local()
+        async def approve(plan):
+            return await service.confirm(plan['token'],plan['action_payload'])
+        command='activate away mode for 60 minutes and temperature at 18'
+        plan=await service.handle(command,'one')
+        self.assertEqual(plan['status'],'requires_confirmation')
+        self.assertIn('60 minutes',plan['summary'])
+        self.assertIn('Hall light',plan['summary'])
+        self.assertNotIn('Private',plan['summary'])
+        self.assertIsNone(service.store.active())
+        states[1]['last_updated']='2'
+        self.assertEqual((await approve(plan))['status'],'forbidden')
+        self.assertFalse(gateway.calls)
+        plan=await service.handle(command,'one')
+        now+=timedelta(minutes=1)
+        self.assertEqual((await approve(plan))['status'],'success')
+        self.assertEqual(service.store.active().expires_at,(now+timedelta(hours=1)).isoformat())
+        self.assertEqual(len(gateway.calls),2)
+        self.assertEqual(states[-1]['attributes']['temperature'],18)
+        self.assertEqual(states[1]['state'],'off')
+        self.assertEqual((await approve(plan))['status'],'forbidden')
+        states[1].update(state='on',last_updated='4')
+        states[3].update(state='on',last_updated='2')
+        await service.reconcile()
+        service=StewardshipController(self.f.client,topology,gateway,service.store,service.policy,clock=lambda:now)
+        now+=timedelta(minutes=40)
+        await service.reconcile()
+        self.assertEqual(len(gateway.calls),2)
+        plan=service.review_end('one')
+        self.assertTrue(service.store.active())
+        self.assertEqual((await approve(plan))['status'],'success')
+        self.assertIsNone(service.store.active())
+        self.assertEqual(len(gateway.calls),3)
+        self.assertEqual(states[-1]['attributes']['temperature'],21)
+        self.assertEqual([states[i]['state'] for i in (1,3)],['on','on'])
+        self.assertEqual(json.loads(service.store.recent(1)[0][2])['preserved'],2)
+        plan=await service.handle('activate away mode for 10 minutes','two')
+        await approve(plan)
+        before=len(gateway.calls)
+        states[1]['last_updated']='7'
+        now+=timedelta(minutes=11)
+        await service.reconcile()
+        self.assertIsNone(service.store.active())
+        self.assertEqual(len(gateway.calls),before+1)
+        self.assertEqual(gateway.calls[-1].entity_ids,('light.bookcase',))
+        self.assertEqual(states[1]['state'],'off')
+        states[1].update(state='on',last_updated='8')
+        service=StewardshipController(self.f.client,topology,gateway,service.store,service.policy,clock=lambda:now)
+        plan=await service.handle('activate away mode for 10 minutes','three')
+        self.assertNotIn('Hall light',plan['summary'])
+        await approve(plan)
+        self.assertEqual(states[1]['state'],'on')
+        self.assertEqual(gateway.calls[-1].entity_ids,('light.bookcase',))
+        await service.cancel()
+        now+=timedelta(minutes=31)
+        self.assertIn('Hall light',(await service.handle('activate away mode','four'))['summary'])
+
+    async def test_stewardship_return_phrases_never_execute(self):
+        c=self.f.c
+        now=datetime(2026,12,7,19).astimezone()
+        states,_=home_fixture(c,self.addCleanup,lambda:now,self.f.client)
+        service=c.stewardship
+        service._gateway=Gateway()
+        for name,phrase in [('sleep','good morning'),('vacation',"I'm back home")]:
+            mode=service._parse('activate '+name+' mode')
+            service.store.save(mode)
+            plan=await service.handle(phrase,'one',review=True)
+            self.assertEqual(plan['status'],'requires_confirmation')
+            self.assertEqual(service.store.active(),mode)
+            self.assertFalse(service._gateway.calls)
+            self.assertFalse(self.f.client.call_service.called)
+
+    async def test_stewardship_uncertain_and_legacy_never_restore(self):
+        c=self.f.c
+        now=datetime(2026,12,7,19).astimezone()
+        states,_=home_fixture(c,self.addCleanup,lambda:now,self.f.client)
+        states[0]['state']='off'
+        states[1]['last_updated']='1'
+        service=c.stewardship
+        service._assembler._actions=frozenset({'light.hall'})
+        service._gateway=Gateway()
+        send=service._gateway.execute_immediate=AsyncMock(return_value=dict(
+            status='success',succeeded=['light.hall'],completion_pending=True))
+        plan=await service.handle('activate away mode','one')
+        result=await service.confirm(plan['token'],plan['action_payload'])
+        self.assertEqual(result['status'],'unavailable')
+        states[1].update(state='off',last_updated='2')
+        await service.reconcile()
+        await service.cancel()
+        send.assert_awaited_once()
+        from dataclasses import replace
+        service.store.save(replace(service._parse('activate away mode'),restore_states=(
+            dict(entity_id='light.hall',domain='light',state='on'),)))
+        await service.cancel()
+        send.assert_awaited_once()
+
     async def test_stewardship_rearms_only_after_verified_recovery(self):
         c=self.f.c
         now=datetime(2026,12,7,19).astimezone()
