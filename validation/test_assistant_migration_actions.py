@@ -344,11 +344,70 @@ class OperationTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(samples())
         topology._registry['sensor.temp']={'area_id':'study'}
         self.assertEqual(samples()['binary_sensor.study'][-1],20)
+        for label in ('Fridge temperature','Freezer','GPU','Outdoor temperature','Water pipe','Kjøleskap'):
+            sensor['attributes']['friendly_name']=label
+            self.assertFalse(samples())
+        sensor['attributes']['friendly_name']='Temperature'
         allowed.remove('sensor.temp')
         self.assertFalse(samples())
         allowed.add('sensor.temp')
         sensor['last_updated']=(now-timedelta(minutes=11)).isoformat()
         self.assertFalse(samples())
+
+    async def test_appliance_pattern_needs_three_starts_in_exact_local_window(self):
+        from datetime import timedelta
+        from zoneinfo import ZoneInfo
+        now=datetime(2026,12,15,19,15,tzinfo=ZoneInfo('Europe/Oslo'))
+        key='binary_sensor.dishwasher'
+        calls=[]
+        async def history(keys,a,b):
+            self.assertEqual(keys,[key])
+            self.assertEqual(a.minute,15)
+            self.assertEqual(b-a,timedelta(hours=1))
+            calls.append(a)
+            return [[dict(entity_id=key,state='off',last_changed=a.isoformat()),
+                     dict(state='on',last_changed=(b if len(calls)==missing else a+timedelta(minutes=2)).isoformat())]]
+        self.f.client.get_targeted_history=history
+        for missing in (3,0):
+            calls.clear()
+            found=await self.tools.sources._contact_history([key],now,opened=True,exact_start=True)
+            self.assertEqual(len(calls),3)
+            self.assertEqual(found,set() if missing else {key})
+
+    def test_predictive_price_advice_needs_same_area_and_fresh_activity(self):
+        from datetime import timedelta
+        from jarvis.proactive.manager import ProactiveAssistanceManager
+        now=self.f.a.now()
+        c=self.f.c
+        rows,_=home_fixture(c,self.addCleanup,self.f.a.now,self.f.client)
+        c.companion=self.f.a
+        manager=ProactiveAssistanceManager(None,None,None)
+        topology=c.situational_intelligence._assembler
+        for key,kind,state in [('binary_sensor.dishwasher','running','off'),('binary_sensor.motion','motion','on')]:
+            rows.append(dict(entity_id=key,state=state,last_updated=now.isoformat(),attributes=dict(device_class=kind)))
+            topology._reads=topology._reads|{key}
+            topology._registry[key]={'area_id':'study'}
+        def context():return manager._appliance_context(self.tools.sources,rows,now)
+        self.assertEqual(context(),('binary_sensor.dishwasher','binary_sensor.motion'))
+        topology._registry[key]['area_id']='hall'
+        self.assertFalse(context())
+        topology._registry[key]['area_id']='study'
+        rows[-1]['last_updated']=(now-timedelta(minutes=11)).isoformat()
+        self.assertFalse(context())
+        rows[-1]['last_updated']=now.isoformat()
+        rows[-2]['state']='unknown'
+        self.assertFalse(context())
+
+    def test_proactive_followup_requires_actual_delivery(self):
+        from jarvis.proactive.manager import ProactiveAssistanceManager
+        from jarvis.models.proactive import ProactiveSuggestionStatus
+        c=self.f.c
+        now=self.f.a.now()
+        rows,_=home_fixture(c,self.addCleanup,self.f.a.now,self.f.client)
+        parent=SimpleNamespace(subject='cooling-window:binary_sensor.study',status=ProactiveSuggestionStatus.PENDING,
+                               delivered_channels=())
+        manager=ProactiveAssistanceManager(SimpleNamespace(list_records=lambda:[parent]),Mock(is_quiet=lambda at:False),None)
+        self.assertIsNone(manager._heating_review(self.tools.sources,rows,now))
 
     async def test_change_exception_preserves_prior_choice_until_review(self):
         from datetime import datetime

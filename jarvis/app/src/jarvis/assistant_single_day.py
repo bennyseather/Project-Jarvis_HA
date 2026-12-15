@@ -1553,6 +1553,10 @@ class AgendaProvider(LocalFirstReasoningProvider):
 
     @staticmethod
     def invitations(kind):
+        if kind=='heating':
+            return ('Would it be worth checking the heating?', 'Could you check the heating?')
+        if kind.startswith('cooling_'):
+            return ('Would it be worth checking the open window?', 'Would you consider closing the window?')
         if kind=='routine':
             return ('If you plan to open it, would it be worth waiting?', 'Planning to open it? Would it be worth waiting until later?')
         if kind=='electricity':
@@ -1563,18 +1567,26 @@ class AgendaProvider(LocalFirstReasoningProvider):
 
     def household_advice(self,options):
         """Choose whether to interrupt. Only anonymous measurements reach local Qwen."""
-        options={key:options[key] for key in ('rain','unusual','routine','electricity') if key in options}
+        cooling=tuple(key for key in options if key.startswith('cooling_'))
+        options={key:options[key] for key in ('rain',*cooling,'heating','unusual','routine','electricity') if key in options}
         questions=dict.fromkeys(q for kind in options for q in self.invitations(kind))
         shape=object_schema({'choice':choice(*options,'quiet'),'question':choice(*questions,'')})
-        if 'routine' in options:
+        if cooling or 'heating' in options or 'routine' in options:
             shape={'oneOf':[object_schema({'choice':choice(k),'question':choice(*self.invitations(k))})
                             for k in options]+[object_schema({'choice':choice('quiet'),'question':choice('')})]}
         guidance={'rain':'Rain is forecast soon with an open contact. Select rain to suggest checking the opening before the weather changes.',
                   'unusual':'For a sustained opening that differs from the previous days, select unusual to suggest checking the opening.',
                   'routine':'Choose routine if rain is forecast during a recurring opening. Suggest waiting only if they plan to open it.',
                   'electricity':'Choose electricity if the later hour is substantially cheaper. The task is waiting to run the dishwasher.'}
+        guidance['heating']='A cold room remains below target after the window closed. Suggest checking idle heating.'
+        for name in cooling:
+            guidance[name]='Compare the actual drop and current temperature at this open window.'
+        priority=('Weigh all issues. Prioritise a rapidly cooling cold room over routine advice and savings. '
+                  'Prefer the more severe drop for similar temperatures. Account for imminent rain. '
+                  'Avoid interrupting if nothing warrants it. ' if cooling or 'heating' in options else
+                  'A short-term rain forecast is more urgent than a historical comparison or saving money. ')
         frames=[{'role':'system','content':(
-            'You are Jarvis. Choose one useful suggestion. A short-term rain forecast is more urgent than a historical comparison or saving money. '+
+            'You are Jarvis. Choose one useful suggestion. '+priority+
             ' '.join(guidance[k] for k in options)+
             ' Use the matching short question for the selected suggestion. '
             'Choose quiet with an empty question only when no suggestion is applicable.')},

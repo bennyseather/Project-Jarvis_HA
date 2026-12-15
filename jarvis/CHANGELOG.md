@@ -1,3 +1,7 @@
+## 0.45.198
+
+- Compare competing cooling, weather and price suggestions, recheck cold rooms after closure and anticipate recurring dishwasher starts from permitted activity and tariffs.
+
 ## 0.45.197
 
 - Investigate temperature changes across permitted sources, revisit checks for a week and compare measured results after window advice.

@@ -1182,10 +1182,11 @@ class SourceTools:
     async def opened_at_this_hour(self,keys,now):
         return await self._contact_history(keys,now,opened=True)
 
-    async def _contact_history(self,keys,now,*,opened):
+    async def _contact_history(self,keys,now,*,opened,exact_start=False):
         """Match the same local hour on all three days. An initial state isn't an event."""
         utc=ZoneInfo('UTC')
-        hour=now.astimezone(ZONE).replace(minute=0,second=0,microsecond=0)
+        hour=now.astimezone(ZONE).replace(second=0,microsecond=0)
+        if not exact_start:hour=hour.replace(minute=0)
         if not keys or len(keys)>8 or hour.replace(fold=0).utcoffset()!=hour.replace(fold=1).utcoffset():return set()
         candidates=set(keys)
         try:
@@ -1194,6 +1195,7 @@ class SourceTools:
                 if start.replace(fold=0).utcoffset()!=start.replace(fold=1).utcoffset():return set()
                 begin=start.astimezone(utc)
                 end=begin+timedelta(hours=1)
+                if exact_start and end.astimezone(ZONE).utcoffset()!=start.utcoffset():return set()
                 groups=await self.container.home_assistant.get_targeted_history(sorted(candidates),begin,end)
                 seen=set()
                 received=set()
@@ -1479,6 +1481,16 @@ class SourceTools:
         except (StopIteration,KeyError,TypeError,IndexError,ValueError,AttributeError,OSError,RuntimeError):
             return None
 
+    @staticmethod
+    def room_temperature_sensor(entity):
+        if (entity.domain!='sensor' or entity.device_class!='temperature' or not entity.area_id
+                or re.search(r'\b(outdoors?|outside|garden|patio|balcony|terrace|ute|hage|terrasse|balkong)\b',
+                             entity.area_name or '',re.I)):return False
+        label=' '.join(str(v or '') for v in (entity.entity_id,entity.friendly_name,entity.device_name))
+        return not re.search(r'gpu|cpu|battery|batteri|water|pipe|floor|outdoor|outside|boiler|fridge|freezer|'
+                             r'gulv|ute.temp|utetemp|vann|kjøle|kjole|frys|refriger|radiator|oven|stekeovn|'
+                             r'probe|chipset|processor|exhaust|nvme|heatsink|hotend',label,re.I)
+
     async def thermal_facts(self,rows,now,service,state):
         """Compare a single measured room. Never join unrelated sensors by name."""
         utc=now.astimezone(ZoneInfo('UTC'))
@@ -1502,9 +1514,7 @@ class SourceTools:
             if e.domain=='climate' and a.get('temperature_unit',a.get('unit_of_measurement'))=='°C':
                 room['heat'].append((key,self.degrees(a.get('current_temperature')),self.degrees(a.get('temperature')),
                                      a.get('hvac_action')))
-            if (e.domain=='sensor' and a.get('device_class')=='temperature' and a.get('unit_of_measurement')=='°C'
-                    and not re.search(r'gpu|cpu|battery|water|pipe|floor|outdoor|outside|boiler|fridge|freezer|gulv|ute.temp|vann',
-                                      key+' '+e.friendly_name,re.I)
+            if (self.room_temperature_sensor(e) and a.get('unit_of_measurement')=='°C'
                     and (v:=self.degrees(e.state)) is not None):
                 room['temps'].append((key,v))
             if (key in openings and e.domain=='binary_sensor' and e.state in ('on','off')
