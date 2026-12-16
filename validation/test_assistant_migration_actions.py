@@ -149,6 +149,79 @@ class OperationTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(result.get('succeeded'))
             client.get_states.assert_not_called()
 
+    async def test_stewardship_return_history_and_feedback(self):
+        import tempfile
+        from pathlib import Path
+        from datetime import timedelta
+        from jarvis.homeassistant.stewardship import SQLiteStewardshipStore
+        from jarvis.assistant_sources import SourceTools
+        now=datetime(2026,12,7,12,tzinfo=timezone.utc)
+        states,_=home_fixture(self.f.c,self.addCleanup,lambda:now,self.f.client)
+        service=self.f.c.stewardship
+        with tempfile.TemporaryDirectory() as folder:
+            path=Path(folder)/'isolated.db'
+            db=service.store=SQLiteStewardshipStore(path)
+            def report(rows):
+                return service.return_facts(rows,SourceTools.opening_rows(rows),now)
+            try:
+                self.assertIsNone(report(states))
+                for i in range(2):
+                    plan=await service.handle('activate away mode for 3 days','one',review=True)
+                    self.assertEqual(plan['status'],'requires_confirmation')
+                    await service.confirm(plan['token'],plan['action_payload'])
+                    await service.reconcile()
+                    self.assertIsNone(report(states)[1])
+                    now+=timedelta(days=1)
+                    if not i:
+                        db.close()
+                        db=service.store=SQLiteStewardshipStore(path)
+                    await service.reconcile()
+                    now+=timedelta(days=2,minutes=1)
+                    await service.reconcile()
+                    self.assertIsNone(db.active())
+                    facts,token=report(states)
+                    reading,=facts['sampled_openings']
+                    self.assertEqual(reading['name'],'Study window')
+                    self.assertEqual(reading.get('modes_seen_open'),2 if i else None)
+                    self.assertNotIn('study',str(db._history(now)).lower())
+                    missing=report(states[1:])[0]
+                    self.assertTrue(missing['partial'])
+                    self.assertFalse(missing['sampled_openings'])
+                    states[0]['attributes']['friendly_name']='Another window'
+                    self.assertFalse(report(states)[0]['sampled_openings'])
+                    states[0]['attributes']['friendly_name']='Study window'
+                    service._assembler._registry['binary_sensor.study']={'device_id':'replacement'}
+                    self.assertFalse(report(states)[0]['sampled_openings'])
+                    del service._assembler._registry['binary_sensor.study']
+                    if i:self.assertFalse(db.update_tips(old,now))
+                    old=db.review_tips(token,False,now)
+                    self.assertTrue(old)
+                states[0]['state']='off'
+                self.assertTrue(db.update_tips(old,now))
+                self.assertFalse(db.update_tips(old,now))
+                reading,=report(states)[0]['sampled_openings']
+                self.assertEqual(reading['now'],'closed')
+                self.assertNotIn('modes_seen_open',reading)
+                self.assertTrue(db.update_tips(db.review_tips(token,True,now),now))
+                self.assertFalse(db.update_tips(old,now))
+                self.assertEqual(report(states)[0]['sampled_openings'][0]['modes_seen_open'],2)
+                now+=timedelta(days=31)
+                self.assertIsNone(report(states))
+            finally:
+                db.close()
+
+    async def test_stewardship_hidden_outcome_is_not_zero(self):
+        from jarvis.homeassistant.stewardship import StewardshipMode
+        now=datetime(2026,12,7,12,tzinfo=timezone.utc)
+        states,_=home_fixture(self.f.c,self.addCleanup,lambda:now,self.f.client)
+        service=self.f.c.stewardship
+        mode=StewardshipMode('test','away',now.isoformat(),None,True,None,())
+        service.store.finish_visit(mode,{'light.hall':'unverified'},now)
+        self.assertEqual(service.return_facts(states,{},now)[0]['return_results']['unverified'],1)
+        hidden=service.return_facts(states[2:],{},now)[0]
+        self.assertTrue(hidden['partial'])
+        self.assertNotIn('return_results',hidden)
+
     async def test_stewardship_review_and_verified_return(self):
         from datetime import timedelta
         from jarvis.homeassistant.stewardship import StewardshipController

@@ -1,3 +1,7 @@
+## 0.45.201
+
+- Review sampled openings and verified outcomes from away and vacation modes. Get advice on recurring observations and choose whether to include tips in future briefings.
+
 ## 0.45.200
 
 - Preview a household mode before approval. Respect manual overrides and restore only verified changes.

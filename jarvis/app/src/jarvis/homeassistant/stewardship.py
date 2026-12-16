@@ -1,6 +1,8 @@
 """Durable, policy-controlled whole-home stewardship modes."""
 from __future__ import annotations
 
+from collections import Counter
+from hashlib import sha256
 import asyncio
 import json
 import math
@@ -76,6 +78,137 @@ class SQLiteStewardshipStore:
             self._connection.execute("CREATE TABLE IF NOT EXISTS stewardship_audit (occurred_at TEXT NOT NULL, event TEXT NOT NULL, payload TEXT NOT NULL)")
             self._connection.execute("CREATE TABLE IF NOT EXISTS stewardship_alerts (fingerprint TEXT PRIMARY KEY, occurred_at TEXT NOT NULL)")
             self._connection.execute("CREATE TABLE IF NOT EXISTS stewardship_manual (entity_id TEXT PRIMARY KEY, until_epoch REAL NOT NULL)")
+
+            self._connection.execute("CREATE TABLE IF NOT EXISTS stewardship_visits (id TEXT PRIMARY KEY, updated REAL NOT NULL, payload TEXT NOT NULL)")
+            self._connection.execute("CREATE TABLE IF NOT EXISTS stewardship_tips (slot INTEGER PRIMARY KEY CHECK(slot=1), enabled INTEGER NOT NULL, revision INTEGER NOT NULL)")
+
+    @staticmethod
+    def device_key(key):
+        return sha256(key.encode()).hexdigest()
+
+    def contact_key(self, entity):
+        return self.device_key(json.dumps([entity.entity_id, entity.device_id, entity.device_class,
+                                           entity.friendly_name, entity.area_id]))
+
+    def _history(self, now):
+        cutoff = (now - timedelta(days=30)).timestamp()
+        return [json.loads(data) for data, in self._connection.execute(
+            "SELECT payload FROM stewardship_visits WHERE updated BETWEEN ? AND ? ORDER BY updated DESC,rowid DESC LIMIT 8",
+            (cutoff, now.timestamp()))]
+
+    def _visit(self, mode):
+        row = self._connection.execute("SELECT payload FROM stewardship_visits WHERE id=?", (mode.mode_id,)).fetchone()
+        return json.loads(row[0]) if row else dict(id=mode.mode_id, mode=mode.name, start=mode.activated_at,
+                                                  openings={}, gaps=False, results={})
+
+    def _write_visit(self, visit, now):
+        self._connection.execute("INSERT OR REPLACE INTO stewardship_visits VALUES (?,?,?)",
+                                 (visit['id'], now.timestamp(), json.dumps(visit, separators=(',', ':'))))
+        self._connection.execute("DELETE FROM stewardship_visits WHERE updated<? OR rowid NOT IN "
+                                 "(SELECT rowid FROM stewardship_visits ORDER BY updated DESC,rowid DESC LIMIT 8)",
+                                 ((now - timedelta(days=30)).timestamp(),))
+
+    def sample(self, mode, snapshot, now):
+        if mode.name not in ('away', 'vacation') or not mode.monitor_exceptions:
+            return
+        visit = self._visit(mode)
+        if snapshot is None:
+            visit['gaps'] = True
+        else:
+            for entity in snapshot.entities:
+                if (entity.domain != 'binary_sensor' or entity.entity_id in mode.excluded_entities
+                        or entity.device_class not in ('door','window','garage_door','opening')):
+                    continue
+                if entity.state not in ('on','off'):
+                    visit['gaps'] = True
+                if entity.state != 'on':
+                    continue
+                key = self.contact_key(entity)
+                if len(visit['openings']) >= 100 and key not in visit['openings']:
+                    visit['gaps'] = True
+                    continue
+                visit['openings'][key] = now.isoformat()
+        with self._connection:
+            self._write_visit(visit, now)
+
+    def finish_visit(self, mode, results, now):
+        with self._connection:
+            if mode.name in ('away','vacation'):
+                visit = self._visit(mode)
+                visit.update(end=now.isoformat(), results={self.device_key(k):v for k,v in results.items()})
+                self._write_visit(visit, now)
+            self._connection.execute("DELETE FROM stewardship_state")
+
+    def tips(self):
+        row = self._connection.execute("SELECT enabled,revision FROM stewardship_tips WHERE slot=1").fetchone()
+        return (bool(row[0]), row[1]) if row else (True, 0)
+
+    def review_tips(self, token, enabled, now):
+        recent = self._history(now)
+        current, revision = self.tips()
+        if (not recent or not recent[0].get('end') or recent[0]['id'] != token
+                or self.active() or current == enabled):
+            return None
+        return dict(visit=token, enabled=enabled, revision=revision)
+
+    def update_tips(self, details, now):
+        with self._connection:
+            if self.review_tips(details['visit'], details['enabled'], now) != details:
+                return False
+            return self._connection.execute(
+                "INSERT INTO stewardship_tips VALUES (1,?,?) ON CONFLICT(slot) DO UPDATE SET "
+                "enabled=excluded.enabled,revision=excluded.revision WHERE revision=?",
+                (details['enabled'], details['revision']+1, details['revision'])).rowcount == 1
+
+    def return_facts(self, snapshot, names, now):
+        """Only current, permitted, unambiguous sources may ground a return read."""
+        history = self._history(now)
+        active = self.active()
+        if not history or (active and active.mode_id != history[0]['id']):
+            return None
+        recent = history[0]
+        if not active and not recent.get('end'):
+            return None
+        counts = dict(restored=0, left_alone=0, unverified=0)
+        opened = []
+        partial = recent['gaps']
+        keys = Counter(e.entity_id for e in snapshot.entities)
+        learning = not active and self.tips()[0]
+        labels = Counter(v.casefold() for v in names.values())
+        for entity in snapshot.entities:
+            key = entity.entity_id
+            token = self.device_key(key)
+            if keys[key] != 1:
+                partial = True
+                continue
+            if outcome := recent['results'].get(token):
+                counts[outcome] += 1
+            token = self.contact_key(entity)
+            if token not in recent['openings']:
+                continue
+            if key not in names or labels[names[key].casefold()] != 1:
+                partial = True
+                continue
+            last = datetime.fromisoformat(recent['openings'][token]).astimezone(now.tzinfo)
+            current = {'on':'open','off':'closed'}.get(entity.state,'unknown')
+            reading = dict(name=names[key], seen_open=last.strftime('%d %b %H:%M'), now=current)
+            if learning:
+                repeats = sum(1 for old in history if old.get('end') and token in old['openings'])
+                if repeats > 1:
+                    reading['modes_seen_open'] = repeats
+            opened.append(reading)
+        opened.sort(key=lambda r: ('open','unknown','closed').index(r['now']))
+        def local(stamp):
+            return datetime.fromisoformat(stamp).astimezone(now.tzinfo).strftime('%d %b %H:%M')
+        totals_available = len(recent['results']) == sum(counts.values())
+        partial = partial or not totals_available or len(opened) != len(recent['openings'])
+        facts = dict(monitored_mode=recent['mode'], since=local(recent['start']),
+                     until=local(recent['end']) if recent.get('end') else 'active',
+                     sampled_openings=opened[:4], partial=partial or len(opened)>4,
+                     open_now=sum(r['now']=='open' for r in opened))
+        if recent.get('end') and totals_available:
+            facts['return_results'] = counts
+        return facts, recent['id'] if not active else None
 
     def overrides(self, now):
         with self._connection:
@@ -234,6 +367,11 @@ class StewardshipController:
         return {"status": result["status"], "active_mode":mode.name,
                 "message": f"{mode.name.title()} stewardship mode is active. {result['message']}"}
 
+    def return_facts(self, rows, names, now):
+        if not self.policy.enabled:
+            return None
+        return self.store.return_facts(self._assembler.assemble(rows,captured_at=now),names,now)
+
     def current_mode(self, now):
         if not self.policy.enabled:
             return None
@@ -377,8 +515,10 @@ class StewardshipController:
             snapshot, revisions = await self._snapshot()
             succeeded, failed, skipped = await self._supervise(mode, snapshot, revisions)
         except Exception:
+            self.store.sample(mode, None, self._clock())
             self.store.audit("reconcile_unavailable", {"mode": mode.name}, self._clock())
             return {"status": "unavailable", "message": "Home Assistant state was unavailable; no action was taken."}
+        self.store.sample(mode, snapshot, self._clock())
         exceptions = self._exceptions(mode, snapshot)
         if mode.monitor_exceptions:
             outstanding = {key for key, _ in exceptions}
@@ -533,6 +673,7 @@ class StewardshipController:
                             succeeded += 1
                         else:
                             item["released"] = True
+                            item["unverified"] = not denied
                             if denied: skipped += 1
                             else: failed += 1
                 self.store.save(replace(mode,restore_states=tuple(entries.values())))
@@ -569,8 +710,9 @@ class StewardshipController:
         return StewardshipMode(token_urlsafe(12), name, self._clock().isoformat(), expires_at, lights_off, temperature, excluded, (), True, presence)
 
     async def _finish(self, mode, event):
-        restored, failed, preserved = await self._restore(mode)
-        self.store.clear()
+        results = {}
+        restored, failed, preserved = await self._restore(mode, results)
+        self.store.finish_visit(mode, results, self._clock())
         self.store.clear_alerts()
         totals = dict(mode=mode.name, mode_id=mode.mode_id, restored=restored, failed=failed, preserved=preserved)
         self.store.audit(event, totals, self._clock())
@@ -579,12 +721,13 @@ class StewardshipController:
                 "message":f"{mode.name.title()} mode ended. Restored {restored} verified changes. "
                           f"Left {preserved} overrides or unverified targets alone. {failed} unavailable."}
 
-    async def _restore(self, mode):
+    async def _restore(self, mode, results):
         restored = failed = preserved = 0
         entries = {item["entity_id"]:item for item in mode.restore_states}
         batches = {}
         for key,item in entries.items():
             if item.get("released") or "initial" not in item:
+                results[key] = "unverified" if item.get("unverified") else "left_alone"
                 preserved += 1
             else:
                 batches.setdefault((item["domain"],item["initial"]),[]).append(key)
@@ -594,18 +737,21 @@ class StewardshipController:
                     snapshot, revisions = await self._snapshot()
                     entities = snapshot.entity_map()
                 except Exception:
+                    results.update(dict.fromkeys(chunk, "unverified"))
                     failed += len(chunk)
                     continue
                 targets = []
                 for key in chunk:
                     if not self._matches(entries[key],entities.get(key),revisions):
                         self._protect(key)
+                        results[key] = "left_alone"
                         preserved += 1
                     elif "expected" in entries[key] and entries[key]["expected"] != target:
                         targets.append(key)
                 if targets:
                     proposal = self._proposal(domain,targets,target,"restore verified changes")
                     verified, _ = await self._verified(proposal,target,entries)
+                    results.update({k:"restored" if k in verified else "unverified" for k in targets})
                     restored += len(verified)
                     failed += len(targets)-len(verified)
         return restored, failed, preserved

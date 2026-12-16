@@ -1332,7 +1332,10 @@ class ActionTools:
             out=self.receipt(state,'reminder_saved',{'owner':payload['row']['owner'],'text':payload['row']['text'],'due':payload['row']['due']})
         elif kind=='household_followup':
             manager=self.container.proactive_manager
-            if 'notice' in details:
+            if 'visit' in details:
+                service=self.container.stewardship
+                saved=service.policy.enabled and service.store.update_tips(details,service._clock())
+            elif 'notice' in details:
                 saved=manager._store.save_rating(**details,now=manager._clock().timestamp())
             else:saved=manager.update_watch(**details)
             if not saved:raise ToolError('setting_changed','The notification setting changed. Please review again.')
@@ -1582,6 +1585,14 @@ class ActionTools:
     async def followup_review(self,request):
         self.write_access()
         manager=self.container.proactive_manager
+        if request['value'] in ('skip_return_tips','include_return_tips'):
+            self.sources.require_household()
+            service=self.container.stewardship
+            enabled=request['value']=='include_return_tips'
+            details=service.policy.enabled and service.store.review_tips(request['token'],enabled,service._clock())
+            if not details:raise ToolError('review_required','Check the latest return briefing and preference again.')
+            action='Include' if enabled else 'Omit'
+            return details,f'{action} optional tips in future shared return briefings. Keep all issue reports and alerts unchanged.'
         if request['value'] in ('useful_notice','unhelpful_notice'):
             preview=manager.rating_preview(self.container,request['token'],request['value']=='useful_notice')
             if not preview:raise ToolError('notice_unavailable','Choose a recent unrated household suggestion.')

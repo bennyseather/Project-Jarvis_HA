@@ -1654,6 +1654,10 @@ class SourceTools:
                 elif scope=='energy_prices':details=await self.energy_prices(rows,now)
                 elif scope=='thermal_check':details=await self.thermal_facts(rows,now,service,state)
                 elif scope=='energy_use':details=await self.electricity_use(rows,now)
+                elif (scope=='away_events' and stewardship and stewardship.policy.enabled and
+                      (report:=stewardship.return_facts(rows,self.opening_rows(rows),now))):
+                    details,token=report
+                    if token:state.turn['return_ref']=token
                 else:details=await self.recorded_openings(rows,now,scope,query)
                 self.require_household()
                 latest=stewardship.current_mode(self.owner.now().astimezone(ZONE)) if stewardship else None

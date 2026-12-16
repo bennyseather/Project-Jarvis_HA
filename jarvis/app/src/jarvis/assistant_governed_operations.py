@@ -620,6 +620,10 @@ def admission_focus(operation,proposal):
             'the wording of a single reply does not request a saved change.')
     if operation=='assistant_settings' and proposal.get('operation')=='preview_change':
         if proposal.get('setting')=='household_followup':
+            if proposal.get('value') in ('skip_return_tips','include_return_tips'):
+                return ('Preview only. Require an explicit request to omit future return briefing tips for '
+                        'skip_return_tips or to include them for include_return_tips. Reject temporary requests, '
+                        'opinions alone, questions, opposite polarity, alert changes and mixed requests.')
             if proposal.get('value') in ('useful_notice','unhelpful_notice'):
                 return ('Only a proposal to record feedback on a recent notification. Allow explicit feedback '
                         'that the suggestion was useful for useful_notice, or NOT helpful for unhelpful_notice. '
