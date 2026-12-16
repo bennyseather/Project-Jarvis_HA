@@ -283,6 +283,8 @@ class JarvisConversationBridge:
             "status": result.get("status", "unavailable"),
             "message": self._application._user_message(result),
         }
+        if result.get('assistant_detached') and qwen_owned and not voice_mode:
+            response['assistant_detached']=True
         self._remember_activation(activation_key, response)
         return response
 

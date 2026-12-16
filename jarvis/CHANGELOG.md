@@ -1,3 +1,7 @@
+## 0.45.205
+
+- Deliver delayed household checks privately in Home Assistant. Retry a temporary read failure once and list, resume or cancel outstanding checks.
+
 ## 0.45.204
 
 - Ask a separate question during a slow read, prioritise short requests and resume interrupted household checks in a fresh chat.

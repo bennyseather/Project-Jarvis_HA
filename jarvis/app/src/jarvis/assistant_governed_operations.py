@@ -589,6 +589,11 @@ def admission_focus(operation,proposal):
         return ('The user just saw one pending automation draft request. Explicit rejection or a request '
                 'to cancel it asks to discard that pending request. Nothing is run, removed or changed in the home. '
                 'Reject questions, different targets and hypothetical or conditional instructions.')
+    if operation=='action_confirm' and proposal.get('reviewed_kind')=='routine_forget':
+        return ('The last review offered to forget one learned sequence. Compare the prior removal request '
+                'with the displayed sequence. An explicit, unconditional approval refers to that exact review. '
+                'For a match choose requested. No new device or automation changes are involved. Reject a '
+                'different target, uncertainty, conditions, quotation, refusal or a request for information.')
     if operation=='action_confirm' and proposal.get('reviewed_kind')=='routine_draft':
         return ('The user just reviewed a disabled automation draft. An unconditional yes approves saving '
                 'only that exact draft for review. Reject requests to enable it, other changes, questions, '

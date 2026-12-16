@@ -28,6 +28,33 @@ class ConversationBridgeServer:
             payload['planner']=get_planner(container).project()
         return payload
 
+    async def _results(self,payload):
+        from jarvis.calendar_context import calendar_scope
+        if not isinstance(payload,dict) or set(payload)!={'calendar_context','ack'}:
+            raise ValueError('Invalid delivery request')
+        ack=payload['ack']
+        if ack is not None and (not isinstance(ack,str) or len(ack)!=32 or not ack.isascii()):
+            raise ValueError('Invalid receipt')
+        with calendar_scope(payload['calendar_context']):
+            companion=getattr(self._bridge._application.container,'companion',None)
+            coordinator=getattr(companion,'coordinator',None)
+            return coordinator.next_result(ack) if coordinator else {}
+
+    async def _conversation(self,payload):
+        from jarvis.assistant_runtime import private_results
+        enabled=(payload.get('private_results') is True and payload.get('voice_mode') is False
+                 and not payload.get('speaker_context') and not payload.get('proactive_voice_route'))
+        token=private_results.set(enabled)
+        try:
+            return await self._bridge.process(
+                payload.get("text", ""), payload.get("confirmation_token"),
+                payload.get("conversation_id"), bool(payload.get("voice_mode", False)),
+                payload.get("proactive_voice_route"), payload.get("source_id"),
+                payload.get("activation_id"), speaker_context=payload.get("speaker_context"),
+                calendar_context=payload.get("calendar_context"))
+        finally:
+            private_results.reset(token)
+
     async def _planner_request(self,payload):
         from jarvis.household_planner import get_planner
         if not isinstance(payload,dict) or set(payload)!={'action','payload','owner'}:raise ValueError('Invalid planner request')
@@ -71,14 +98,15 @@ class ConversationBridgeServer:
                 except Exception:
                     self.send_response(503); self.end_headers()
             def do_POST(self):
-                if self.path=='/v1/planner':
+                if self.path in ('/v1/planner','/v1/assistant-results'):
                     if self.headers.get('Authorization')!=f'Bearer {outer._api_key}':self.send_response(401);self.end_headers();return
                     try:
                         length=int(self.headers.get('Content-Length','0'))
                         if not 0<length<=8192:raise ValueError('Invalid request size')
                         from jarvis.calendar_membership import unique_json
                         payload=unique_json(self.rfile.read(length).decode('utf-8'))
-                        future=asyncio.run_coroutine_threadsafe(outer._planner_request(payload),outer._loop)
+                        handler=outer._results if self.path=='/v1/assistant-results' else outer._planner_request
+                        future=asyncio.run_coroutine_threadsafe(handler(payload),outer._loop)
                         try:result=future.result(timeout=32)
                         except TimeoutError:future.cancel();raise
                         body=json.dumps(result).encode()
@@ -90,17 +118,7 @@ class ConversationBridgeServer:
                 try:
                     payload = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
                     result = asyncio.run_coroutine_threadsafe(
-                        outer._bridge.process(
-                            payload.get("text", ""),
-                            payload.get("confirmation_token"),
-                            payload.get("conversation_id"),
-                            bool(payload.get("voice_mode", False)),
-                            payload.get("proactive_voice_route"),
-                            payload.get("source_id"),
-                            payload.get("activation_id"),
-                            speaker_context=payload.get("speaker_context"),
-                            calendar_context=payload.get("calendar_context"),
-                        ),
+                        outer._conversation(payload),
                         outer._loop,
                     ).result(timeout=60)
                     body = json.dumps(result).encode()

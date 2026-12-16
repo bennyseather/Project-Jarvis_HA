@@ -1610,6 +1610,35 @@ class SourceTools:
                     raise ToolError('topic_expired','Prior advice is no longer available.')
         return details
 
+    async def checked_states(self,state):
+        """Retry just an idempotent state read, never the surrounding turn."""
+        client=self.container.home_assistant
+        transient=(ConnectionError,TimeoutError)
+        if callable(getattr(type(client),'get_states_isolated',None)):
+            from websockets.exceptions import ConnectionClosed
+            transient+=(ConnectionClosed,)
+        read=client.get_states_isolated if callable(getattr(type(client),'get_states_isolated',None)) else client.get_states
+        allowed=self.allowed
+        stamp=(state.generation,state.context_revision,current_calendar_access.get())
+        for attempt in range(2):
+            self.require_household()
+            if allowed!=self.allowed or stamp!=(state.generation,state.context_revision,current_calendar_access.get()):
+                raise ToolError('home_access_changed','Home access changed. Please ask again.',status='forbidden')
+            try:
+                rows=await asyncio.wait_for(read(),5)
+            except PermissionError:
+                raise ToolError('home_access_changed','Home Assistant refused the read. Check the account permissions.',status='forbidden') from None
+            except transient:
+                if attempt:
+                    raise ToolError('home_read_exhausted','Home Assistant did not respond after two attempts. Check its connection, then resume the check.',status='unavailable') from None
+                state.turn['home_read_retry']=True
+                await asyncio.sleep(.25)
+                continue
+            self.require_household()
+            if allowed!=self.allowed or stamp!=(state.generation,state.context_revision,current_calendar_access.get()):
+                raise ToolError('home_access_changed','Home access changed. Please ask again.',status='forbidden')
+            return rows
+
     async def home_read(self, a, state):
         if state.turn.get('home_check'):
             self.require_household()
@@ -1628,7 +1657,7 @@ class SourceTools:
             if (a!={'entity_handles':[]} or scope not in special|{'home_overview','recent_changes','bedtime_check','leaving_check','relax_check','routine_advice','lights_on','unknown_devices','exceptions','unfinished_devices'}
                     or not service or not service.policy.enabled):
                 raise ToolError('home_check_unavailable','No permitted whole-home check is available.',status='unavailable')
-            rows=await asyncio.wait_for(self.container.home_assistant.get_states(),10)
+            rows=await self.checked_states(state)
             now=self.owner.now().astimezone(ZONE)
             stewardship=getattr(self.container,'stewardship',None)
             mode=stewardship.current_mode(now) if stewardship else None

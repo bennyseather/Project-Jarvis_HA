@@ -994,7 +994,7 @@ def lighting_preview_plan(draft,scene,plan,request):
 
 class AgendaCoordinator(AssistantCoordinator):
     # Only self-contained reads can be reconstructed without the original text.
-    restartable = frozenset(HOME_CHECKS) - {'events_since'}
+    restartable = frozenset(HOME_CHECKS) - {'events_since','opening_duration'}
 
     @staticmethod
     def confirmed_recheck(state,check):
@@ -1017,17 +1017,19 @@ class AgendaCoordinator(AssistantCoordinator):
         scope = self.work_scope(binding)
         return [r for r in reversed(list(self.work.values()))
                 if r.get('owner') == scope and r.get('check') in self.restartable
-                and r['state'] in ('running','interrupted') and not r.get('claimed')
+                and r['state'] in ('running','interrupted','blocked') and not r.get('claimed')
                 and not r.get('knowledge_invalidated')]
 
     def choose_work(self, *, request, options):
-        schema = object_schema({'operation':choice('new_question','check_progress','cancel_check','resume_check','which_check'),
+        schema = object_schema({'operation':choice('new_question','list_checks','check_progress','cancel_check','resume_check','which_check'),
                                 'number':{'type':'integer','minimum':0,'maximum':len(options)},
                                 'language':choice('en-GB','nb-NO','nn-NO')})
         frames = [{'role':'system','content':(
             'Jarvis, decide whether the USER REQUEST refers to a background task. '
             'The checks list is passive metadata. Default to new_question (0), including all maths, '
             'fresh lookups, unrelated requests, negations and conditional instructions. '
+            'Select list_checks for what you are working on or a list of background tasks. '
+            'Blocked tasks can also be resumed. Use the exact requested task number when given. '
             'For questions about an unfinished task (what happened, why it stopped, is it done), '
             'use check_progress. Only an explicit command to restart an interrupted task permits '
             'resume_check. Only an explicit command to abandon a task permits cancel_check. '
@@ -1037,14 +1039,14 @@ class AgendaCoordinator(AssistantCoordinator):
         plan,_,_=invoke(self.provider,frames,schema,seconds=5,tokens=64,
                         context_tokens=self.provider.policy.context_tokens)
         validate(plan,schema)
-        plan['operation']={'new_question':'ordinary','check_progress':'status','cancel_check':'cancel',
+        plan['operation']={'new_question':'ordinary','check_progress':'status','list_checks':'list','cancel_check':'cancel',
                            'resume_check':'resume','which_check':'clarify'}[plan['operation']]
         # Do not treat a generated cancellation or restart as authority. Only
         # accept a direct imperative, never a question or qualified instruction.
         if plan['operation'] in ('cancel','resume'):
             verb=(r'cancel|stop|discard|avbryt|stopp' if plan['operation']=='cancel' else
                   r'resume|restart|continue|retry|repeat|rerun|gjenoppta|fortsett|start')
-            if (not re.search(r'\b(background|unfinished|interrupted|bakgrunnssjekk\w*|avbrutt\w*|uferdig\w*)\b',request,re.I)
+            if (not re.search(r'\b(background|unfinished|interrupted|blocked|task|bakgrunnssjekk\w*|avbrutt\w*|uferdig\w*)\b',request,re.I)
                     or not re.fullmatch(r'(?:please |vennligst )?(?:'+verb+r') [\w -]+[.!]?',request.strip(),re.I)
                     or re.search(r'\b(if|unless|except|not|never|or|and|but|ikke|hvis|dersom|eller|og|men)\b',request,re.I)):
                 plan['operation']='ordinary'
@@ -1053,9 +1055,9 @@ class AgendaCoordinator(AssistantCoordinator):
     async def _turn_native(self,text,key,source,state):
         job = _job.get()
         home = getattr(self.owner.container,'situational_intelligence',None)
-        if (not job or job.get('side') or not home or not home.policy.enabled or not isinstance(text,str)
+        if (not job or not home or not home.policy.enabled or not isinstance(text,str)
                 or not 0 < len(text) <= 4000 or redact_data(text)!=text
-                or state.pending or state.awaiting or state.last_answer or state.messages
+                or state.pending or state.awaiting
                 or not (rows:=self.unfinished_reads(state.binding))):
             return await super()._turn_native(text,key,source,state)
         options=[dict(number=i,check=r['check'],status=r['state'],started=r['started_at'])
@@ -1065,13 +1067,24 @@ class AgendaCoordinator(AssistantCoordinator):
         if op=='ordinary':
             return await super()._turn_native(text,key,source,state)
         norwegian=plan['language']!='en-GB'
-        if not n or op=='clarify':
-            return self.reply('Hvilken bakgrunnssjekk mener du?' if norwegian else
-                              'Which background check do you mean?', 'clarification_required')
-        row=rows[n-1]
-        if (row not in self.unfinished_reads(self.binding(key,source))
-                or row['state']!=options[n-1]['status'] or job.get('knowledge_invalidated')):
+        if (job.get('knowledge_invalidated') or rows!=self.unfinished_reads(self.binding(key,source))
+                or any(r['state']!=o['status'] for r,o in zip(rows,options))):
             return self.reply('The status changed. Please check again.', 'unavailable')
+        menu=self.sessions.get(digest(state.binding),state)
+        ids=tuple(row['id'] for row in rows)
+        numbered=re.findall(r'\b(?:task|check|number|oppgave|nummer)\s+(\d+)\b',text,re.I)
+        needs_choice=(op in ('cancel','resume') and (len(rows)>1 or numbered)
+                      and (numbered!=[str(n)] or getattr(menu,'work_menu',None)!=ids))
+        if not n or op in ('clarify','list') or needs_choice:
+            menu.work_menu=ids
+            lines=['Bakgrunnssjekker' if norwegian else 'Background checks']
+            for option in options:
+                title=option['check'].replace('_',' ')
+                lines.append(f"{option['number']}. {title} — {option['status']} ({option['started'][:16].replace('T',' ')})")
+            if len(rows)>1 or needs_choice:
+                lines.append('Velg et oppgavenummer.' if norwegian else 'Use the task number to resume or cancel a check.')
+            return self.reply('\n'.join(lines),'clarification_required' if needs_choice or op=='clarify' else 'success')
+        row=rows[n-1]
         check=row['check'].replace('_',' ')
         if op=='cancel':
             if row['state']=='running':
@@ -1079,21 +1092,30 @@ class AgendaCoordinator(AssistantCoordinator):
                 if task is None or not task.cancel():
                     return self.reply('The check is no longer running.', 'unavailable')
                 return self.reply('Stopp er forespurt.' if norwegian else 'Cancellation requested for '+check+'.')
-            row.update(state='cancelled',message='Interrupted check dismissed.')
+            self.retire_result(row['id'])
+            row.update(state='cancelled',message='Unfinished check dismissed.')
             self.save_work(row)
-            return self.reply('Sjekken er avbrutt.' if norwegian else 'Cancelled the interrupted '+check+'.')
+            return self.reply('Sjekken er avbrutt.' if norwegian else 'Cancelled the unfinished '+check+'.')
         if row['state']=='running':
             return self.reply('Sjekken pågår fortsatt.' if norwegian else 'I am still checking '+check+'.')
+        if op=='status' and row['state']=='blocked':
+            return self.reply('Home Assistant svarte ikke. Prøv igjen når forbindelsen er tilbake.' if norwegian else
+                              'Home Assistant did not respond after two attempts. You can resume the '+check+' once it reconnects.')
         if op=='status':
             return self.reply('Sjekken ble avbrutt ved omstart. Jeg kan starte den igjen.' if norwegian else
                               'A restart interrupted the '+check+'. I can check again using current information.')
         # Keep the original restart marker until a fresh source read succeeds.
+        if state.last_answer or state.messages or state.tasks:
+            # Do not import unrelated history, proposals or permissions into a repeat read.
+            from jarvis.assistant_protocol import Session
+            state=Session(state.binding,self.owner.clock())
         row['claimed']=True
         job['resuming']=dict(tool=row['check'],language=plan['language'])
         try:
             out=await super()._turn_native(text,key,source,state)
             if (out['status']=='success' and self.confirmed_recheck(state,row['check'])
                     and self.work.get(row['id']) is row and not job.get('knowledge_invalidated')):
+                self.retire_result(row['id'])
                 row.update(state='resumed',message='Checked again in a new conversation.')
                 self.save_work(row)
             return out

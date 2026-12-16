@@ -13,6 +13,107 @@ from jarvis.calendar_context import calendar_scope
 
 
 class JobTests(unittest.IsolatedAsyncioTestCase):
+    def test_source_scope_change_blocks_outstanding_result(self):
+        runtime=AssistantCoordinator(self.owner)
+        with calendar_scope(dict(actor='a',read=True,write=True)):
+            owner=runtime.work_scope(runtime.binding('','a'))
+            runtime.work['job']=dict(id='job',owner=owner,deliver_until=time.monotonic()+60,
+                                     message='synthetic',question='')
+            self.owner.container.proactive_allowed_entities=()
+            self.assertNotIn('message',runtime.next_result())
+
+    def test_in_flight_delivery_cannot_be_acknowledged_by_switched_account(self):
+        runtime=AssistantCoordinator(self.owner)
+        with calendar_scope(dict(actor='a',read=True,write=True)):
+            owner=runtime.work_scope(runtime.binding('','a'))
+            runtime.work['job']=dict(id='job',owner=owner,deliver_until=time.monotonic()+60,
+                                     message='synthetic',question='')
+            card=runtime.next_result()
+        with calendar_scope(dict(actor='b',read=True,write=True)):
+            self.assertEqual(runtime.next_result(card['receipt']),{'pending':False})
+            self.assertEqual(runtime.work['job']['ticket'],card['receipt'])
+        with calendar_scope(dict(actor='a',read=True,write=True)):
+            runtime.next_result(card['receipt'])
+            self.assertNotIn('ticket',runtime.work['job'])
+
+    def test_acknowledge_before_collecting_an_earlier_result(self):
+        runtime=AssistantCoordinator(self.owner)
+        with calendar_scope(dict(actor='a',read=True,write=True)):
+            owner=runtime.work_scope(runtime.binding('','a'))
+            for key in ('first','second'):
+                runtime.work[key]=dict(id=key,owner=owner,deliver_until=time.monotonic()+60,
+                                       ticket=key,message=key,question='private')
+            self.assertEqual(runtime.next_result('second')['message'],'first')
+            self.assertNotIn('ticket',runtime.work['second'])
+            self.assertFalse(runtime.work['second']['question'])
+            runtime.work['first']['deliver_until']=time.monotonic()-1
+            self.assertFalse(runtime.next_result()['pending'])
+            self.assertNotIn('ticket',runtime.work['first'])
+            self.assertNotIn('first',runtime.work['first']['message'])
+
+    async def test_private_result_delivered_once_only_with_original_authority(self):
+        from jarvis.assistant_runtime import _job,private_results
+        from jarvis.homeassistant.bridge_server import ConversationBridgeServer
+        from types import SimpleNamespace
+        runtime=AssistantCoordinator(self.owner)
+        runtime.background_after=.01
+        runtime.restartable={'home_overview'}
+        bridge=SimpleNamespace(_application=SimpleNamespace(container=SimpleNamespace(companion=SimpleNamespace(coordinator=runtime))))
+        server=ConversationBridgeServer(bridge,'synthetic',asyncio.get_running_loop())
+        release=asyncio.Event()
+        async def turn(text,key,source,state):
+            state.turn={'home_check':'home_overview','primary_outcomes':[dict(work_need='none',evidence_need='new_sources')]}
+            _job.get()['planned']=True
+            await release.wait()
+            return runtime.reply('synthetic-private-answer')
+        runtime.turn=turn
+        user=dict(actor='a',read=True,write=True)
+        async def get(ack=None,**changes):
+            return await server._results(dict(calendar_context=dict(user,**changes),ack=ack))
+        with calendar_scope(user):
+            token=private_results.set(True)
+            try:
+                result=await asyncio.wait_for(runtime.process(None,'details','chat','a'),1)
+                self.assertTrue(result['assistant_detached'])
+                self.assertEqual(await get(),{'pending':True})
+                release.set()
+                await next(iter(runtime.active.values()))[0]
+            finally:
+                private_results.reset(token)
+                await runtime.close()
+        self.assertNotIn('message',await get(actor='b'))
+        self.assertNotIn('message',await get(write=False))
+        self.assertNotIn('message',await get(read=False,write=False))
+        card=await get()
+        self.assertEqual(card['message'],'synthetic-private-answer')
+        self.assertNotIn('message',await get())
+        self.assertTrue((await get(card['receipt'],actor='b')).get('pending') is False)
+        self.assertEqual(await get(card['receipt']),{'pending':False})
+        self.assertNotIn('message',await get())
+        saved,=self.owner.store.db.execute("SELECT value FROM assistant_state WHERE key LIKE 'assistant_work:%'").fetchone()
+        self.assertFalse(any(x in saved for x in ('synthetic-private-answer','details',card['receipt'])))
+
+    async def test_retry_only_transient_household_reads_once(self):
+        from unittest.mock import AsyncMock
+        runtime=AssistantCoordinator(self.owner)
+        sources=runtime.tools.sources
+        original=getattr(sources.container.home_assistant,'get_states',None)
+        state=Session((),0)
+        with calendar_scope(dict(actor='a',read=True,write=True)):
+            try:
+                for failure,code,count in [(TimeoutError(),None,2),(ConnectionError(),'home_read_exhausted',2),
+                                           (PermissionError(),'home_access_changed',1)]:
+                    read=AsyncMock(side_effect=[failure,ConnectionError() if code else []])
+                    sources.container.home_assistant.get_states=read
+                    if code:
+                        with self.assertRaises(ToolError) as error:await sources.checked_states(state)
+                        self.assertEqual(error.exception.code,code)
+                    else:
+                        self.assertEqual(await sources.checked_states(state),[])
+                    self.assertEqual(read.await_count,count)
+            finally:
+                sources.container.home_assistant.get_states=original
+
     async def test_cancel_before_grant_does_not_duplicate_capacity(self):
         from jarvis.assistant_runtime import ModelSlots
         gate=ModelSlots(1)

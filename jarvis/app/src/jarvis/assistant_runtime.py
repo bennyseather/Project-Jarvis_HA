@@ -46,6 +46,7 @@ class UnprovenRetainedChange(ToolError):
 
 
 _job = ContextVar('assistant_job', default=None)
+private_results = ContextVar('assistant_private_results', default=False)
 
 
 class ModelSlots:
@@ -512,9 +513,45 @@ class AssistantCoordinator:
             row['check'] = check
         self.work[row['id']] = row
         self.save_work(row)
+        if (row.get('signal') and not row['signal'].done() and
+                (row.get('check') or row.get('resuming'))):
+            row['signal'].set_result(True)
         # The model gate and global job cap still apply to the detached read.
         if row.pop('has_slot', False):
             self.slots.release()
+
+    def retire_result(self,key):
+        row=self.work.get(key)
+        if row and row.pop('deliver_until',None) is not None:
+            row.pop('ticket',None)
+            row.pop('reserved_until',None)
+            row.pop('result_status',None)
+            row['question']=''
+            row['message']='No stored result. Ask again for current information.'
+
+    def next_result(self, ack=None):
+        """Scoped, expiring RAM delivery. Never persist an answer or receipt."""
+        access=current_calendar_access.get()
+        if not access.read or not access.actor or access.actor=='anonymous' or current_speaker.get().member_id:
+            return {}
+        owner=self.work_scope(self.binding('',access.actor))
+        now=time.monotonic()
+        pending=any(r.get('owner')==owner and r.get('inbox') for _,r in self.active.values())
+        for row in self.work.values():
+            if 'deliver_until' in row and (row['deliver_until']<=now
+                    or (ack and row.get('owner')==owner and secrets.compare_digest(row.get('ticket',''),ack))):
+                self.retire_result(row['id'])
+        for row in self.work.values():
+            if (row.get('owner')!=owner or row.get('knowledge_invalidated')
+                    or 'deliver_until' not in row):
+                continue
+            if row.get('reserved_until',0)>now:
+                pending=True
+                continue
+            row['ticket']=secrets.token_hex(16)
+            row['reserved_until']=now+20
+            return {'receipt':row['ticket'],'message':row['message'],'pending':True}
+        return {'pending':pending}
 
     async def process(self, operation, text, key, source):
         try:
@@ -555,11 +592,24 @@ class AssistantCoordinator:
                  'actor_scope':digest(state.binding[0]),'read_scope':state.binding[-1],
                  'request_binding':digest(state.binding),
                  'started_at':self.owner.now().isoformat(),'question':redact_data(text)[:250],'message':'Checking available information.'}
+            signal=None
+            if (private_results.get() and not independent and source==state.binding[0]
+                    and source!='anonymous' and state.binding[3] and not current_speaker.get().member_id):
+                signal=asyncio.get_running_loop().create_future()
+                row.update(inbox=True,signal=signal)
             task=asyncio.create_task(self.execute_work(token,state,text,key,source,lock,row))
             self.active[token]=(task,row)
-            completed,_=await asyncio.wait({task},timeout=self.soft_deadline)
-            if completed or task.done():
+            try:
+                completed,_=await asyncio.wait({task,signal} if signal else {task},
+                                               timeout=self.soft_deadline,return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                row.pop('signal',None)
+            if task.done():
                 return task.result()
+            if signal and signal in completed:
+                row['detached']=True
+                return self.reply('I am checking in the background. You can close Assist. The result will appear in Home Assistant.',
+                                  assistant_detached=True)
             row['announced']=True;self.work[row['id']]=row;self.save_work(row)
             return self.reply('Household check in progress. Keep Assist open for the result.','success',assistant_work=True,assistant_work_id=row['id'])
         finally:
@@ -597,12 +647,18 @@ class AssistantCoordinator:
             # A failed intervening turn does not deliver the earlier review again.
             state.last_answer['reviewed_pending_handles']=[]
         row['state']='ready' if out['status'] in ('success','clarification_required') else out['status']
+        if row.get('blocked_check') and out['status']=='unavailable' and not row.get('resuming'):
+            row.update(check=row['blocked_check'],state='blocked',announced=True,background=True)
         if row.get('shutdown') and row.get('check') and out['status']=='cancelled':
             row['state']='interrupted'
         row['message']=out['message'];row['result_status']=out['status'];row['finished_at']=self.owner.now().isoformat()
         if row.get('knowledge_invalidated'):
             row['question']='';row['message']='Household knowledge changed during this work. Recheck current information.'
             row['state']='stale';row['result_status']='unavailable'
+        elif (row.get('detached') and not row.get('shutdown') and not state.effects
+              and not state.pending and row['owner']==self.work_scope(self.binding(key,source))):
+            row['deliver_until']=time.monotonic()+600
+            asyncio.get_running_loop().call_later(600,self.retire_result,row['id'])
         if row['announced']:
             self.work[row['id']]=row;self.save_work(row)
         self.active.pop(token,None)
@@ -773,6 +829,13 @@ class AssistantCoordinator:
                     'basis':'current_review','seconds':round(time.monotonic()-started,4)})
                 return
             proposal['reviewed_change']=pending['summary']
+            if name=='action_confirm' and pending['kind']=='routine_forget' and reviewed==[handle]:
+                from jarvis.assistant_actions import ActionTools
+                ActionTools(self.owner,self.tools.sources).confirmation_preflight(args,state)
+                # The handle is a random host reference. Ground Qwen's independent
+                # intent check in the exact change shown to the user instead.
+                proposal={'reviewed_kind':'routine_forget','reviewed_change':redact_data(pending['summary']),
+                          'confirmation':args['user_confirmation_quote']}
             if name=='action_confirm' and pending['kind'] in ('planning_report','routine_draft'):
                 proposal['reviewed_kind']=pending['kind']
         if args.get('goal_handle'):
@@ -816,6 +879,7 @@ class AssistantCoordinator:
                 recent_user_statements=[{'text':r['text'],'recorded_at':r['recorded_at']} for r in state.utterances[-5:-1]],
                 trusted_now=self.owner.now().astimezone(ZoneInfo('Europe/Oslo')).isoformat(),
                 operation_description='Review a possible household mode. No activation, cancellation or device action.' if name=='stewardship' and proposal.get('preview_only') else
+                    'One learned routine was shown for removal. Require a matching prior removal request and an unconditional current confirmation. Reject changed targets, conditions, doubts or questions. No device or automation changes.' if proposal.get('reviewed_kind')=='routine_forget' else
                     'Review a personal exception for future plans.' if plan_preview and proposal.get('period') else
                     'Keep this device on. Leave it out of the shutdown plan.' if plan_preview and proposal.get('leave_on') else
                     'Offer a household plan for review. No device action.' if plan_preview else
@@ -1587,6 +1651,15 @@ class AssistantCoordinator:
                 except asyncio.CancelledError:
                     raise
                 except ToolError as exc:
+                    if name=='home_read' and exc.code in ('home_read_exhausted','home_access_changed','household_read_forbidden'):
+                        job=_job.get()
+                        scope=state.turn.get('home_check')
+                        if (exc.code=='home_read_exhausted' and job and not job.get('guarded')
+                                and scope in self.restartable and not state.pending and not state.effects
+                                and len(state.turn.get('primary_outcomes',()))==1
+                                and state.turn['primary_outcomes'][0]['work_need']=='none'):
+                            job['blocked_check']=scope
+                        return self.reply(exc.message,exc.status)
                     value=self.error(exc)
                     if exc.code=='retained_operation_mismatch' and len(outcome_ids)==1:
                         from jarvis.assistant_governed_operations import retire_retained_proposal
@@ -2535,7 +2608,7 @@ class AssistantCoordinator:
         args['receipt_handles']=list(dict.fromkeys(args['receipt_handles']+current))
 
     def persist(self,state):
-        if (_job.get() or {}).get('side'):
+        if (_job.get() or {}).get('side') or (_job.get() or {}).get('resuming'):
             return
         # Retained task decisions, not raw utterances/transcripts, pending consent
         # or cached source facts. On restart all live facts must be read again.

@@ -24,7 +24,11 @@ LOGGER = logging.getLogger(__name__)
 
 
 async def async_setup_entry(hass, entry, async_add_entities):
-    async_add_entities([JarvisConversationEntity(hass, entry)])
+    agent=JarvisConversationEntity(hass, entry)
+    access=hass.data.setdefault('jarvis_result_access',{})
+    access[entry.entry_id]=agent._calendar_access
+    entry.async_on_unload(lambda: access.pop(entry.entry_id,None))
+    async_add_entities([agent])
 
 
 class JarvisConversationEntity(conversation.ConversationEntity):
@@ -144,6 +148,18 @@ class JarvisConversationEntity(conversation.ConversationEntity):
         timer = None
         if callable(listener) and not voice_mode:
             timer = asyncio.get_running_loop().call_later(3.0, show_progress)
+        actor = calendar_context.get('actor')
+        subscribers = getattr(self.hass,'data',{}).get('jarvis_result_subscribers',{})
+        private = bool(not voice_mode and actor and source_id==actor and calendar_context.get('read')
+                       and not speaker_reference and subscribers.get(actor))
+
+        def wake_results():
+            for wake in tuple(subscribers.get(actor,())):
+                try:
+                    wake()
+                except Exception:
+                    continue
+
         try:
             async with session.post(
                 self.entry.data["bridge_url"] + "/v1/conversation",
@@ -152,6 +168,7 @@ class JarvisConversationEntity(conversation.ConversationEntity):
                     "conversation_id": request_conversation,
                     "speaker_context": speaker_reference,
                     "calendar_context": calendar_context,
+                    "private_results": private,
                     "source_id": source_id,
                     "voice_mode": voice_mode,
                     "device_id": user_input.device_id,
@@ -164,6 +181,13 @@ class JarvisConversationEntity(conversation.ConversationEntity):
             ) as response:
                 response.raise_for_status()
                 payload = await response.json()
+                if private and payload.get("assistant_detached"):
+                    wake_results()
+        except asyncio.CancelledError:
+            if private:
+                # The authenticated bridge continues even if Assist was closed.
+                asyncio.get_running_loop().call_later(5.5,wake_results)
+            raise
         finally:
             if timer is not None:
                 timer.cancel()
@@ -223,7 +247,7 @@ class JarvisConversationEntity(conversation.ConversationEntity):
         from homeassistant.auth.permissions.const import POLICY_CONTROL, POLICY_READ
         identifier = getattr(user_input.context, 'user_id', None)
         user = await self.hass.auth.async_get_user(identifier) if identifier else None
-        if user is None:
+        if user is None or not getattr(user,"is_active",True):
             return {'actor': 'anonymous', 'read': False, 'write': False}
         read = user.permissions.check_entity('calendar.familiekalender', POLICY_READ)
         write = read and user.permissions.check_entity('calendar.familiekalender', POLICY_CONTROL)
