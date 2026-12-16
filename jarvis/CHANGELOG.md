@@ -1,3 +1,7 @@
+## 0.45.204
+
+- Ask a separate question during a slow read, prioritise short requests and resume interrupted household checks in a fresh chat.
+
 ## 0.45.203
 
 - Ask a new calculation or household question after an empty agenda or a completed answer without reusing old calendar facts.

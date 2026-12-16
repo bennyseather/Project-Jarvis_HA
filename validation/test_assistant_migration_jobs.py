@@ -13,6 +13,125 @@ from jarvis.calendar_context import calendar_scope
 
 
 class JobTests(unittest.IsolatedAsyncioTestCase):
+    async def test_cancel_before_grant_does_not_duplicate_capacity(self):
+        from jarvis.assistant_runtime import ModelSlots
+        gate=ModelSlots(1)
+        await gate.acquire()
+        b,c=[asyncio.create_task(gate.acquire()) for _ in range(2)]
+        await asyncio.sleep(0)
+        b.cancel()
+        gate.release()
+        await asyncio.gather(b,c,return_exceptions=True)
+        self.assertTrue(c.result())
+        self.assertTrue(gate.locked())
+        gate.release()
+        self.assertEqual(gate._value,1)
+
+    async def test_stop_original_during_parallel_question_and_hide_both_cards(self):
+        runtime=AssistantCoordinator(self.owner)
+        runtime.background_after=.005
+        runtime.soft_deadline=.04
+        async def turn(text,key,source,state):
+            from jarvis.assistant_runtime import _job
+            state.turn={'primary_outcomes':[dict(work_need='none',evidence_need='new_sources')]}
+            _job.get()['planned']=True
+            await asyncio.Event().wait()
+        runtime.turn=turn
+        try:
+            first=await self.request(runtime,'first')
+            second=await self.request(runtime,'second')
+            self.assertNotEqual(first['assistant_work_id'],second['assistant_work_id'])
+            self.assertFalse(runtime.project(actor='account'))
+            self.assertEqual((await self.request(runtime,'stop'))['status'],'cancelled')
+            await next(iter(runtime.active.values()))[0]
+            self.assertEqual(runtime.work[first['assistant_work_id']]['state'],'cancelled')
+            self.assertEqual(runtime.work[second['assistant_work_id']]['state'],'running')
+        finally:
+            await runtime.close()
+
+    def test_resume_requires_fresh_successful_cited_evidence(self):
+        from jarvis.assistant_single_day import AgendaCoordinator
+        state=Session((),0)
+        read=dict(tool='home_read',status='ok',data=dict(scope='home_overview'),evidence_handle='new')
+        state.turn=dict(home_check='home_overview',outcome_observations=[read],evidence_handles=['new'])
+        state.last_answer=dict(evidence_handles=['new'])
+        self.assertTrue(AgendaCoordinator.confirmed_recheck(state,'home_overview'))
+        for change in [dict(error='failed'),dict(status='partial'),dict(data=dict(scope='energy_use')),dict(evidence_handle='old')]:
+            state.turn['outcome_observations']=[dict(read,**change)]
+            self.assertFalse(AgendaCoordinator.confirmed_recheck(state,'home_overview'))
+
+    async def test_parallel_read_isolates_handles_limits_writes_and_delivers_original(self):
+        runtime=AssistantCoordinator(self.owner)
+        runtime.background_after=.01
+        unblock=asyncio.Event()
+        async def turn(text,key,source,state):
+            from jarvis.assistant_runtime import _job
+            if text=='first':
+                state.turn={'primary_outcomes':[dict(work_need='none',evidence_need='new_sources')]}
+                _job.get()['planned']=True
+                state.introduced='test-first'
+                await unblock.wait()
+                return runtime.reply('private-answer')
+            self.assertFalse(state.introduced)
+            with self.assertRaises(ToolError):
+                await runtime.admit_tool('home_action',{},state)
+            return runtime.reply('second')
+        runtime.turn=turn
+        first=asyncio.create_task(self.request(runtime,'first'))
+        try:
+            for _ in range(100):
+                if runtime.project():break
+                await asyncio.sleep(.005)
+            self.assertEqual(runtime.project()[0]['state'],'running')
+            self.assertEqual(runtime.slots._value,2)
+            self.assertEqual((await self.request(runtime,'new'))['message'],'second')
+            self.assertFalse(first.done())
+        finally:
+            unblock.set()
+            result=await first
+        self.assertEqual(result['message'],'private-answer')
+        saved,=self.owner.store.db.execute("SELECT value FROM assistant_state WHERE key LIKE 'assistant_work:%'").fetchone()
+        self.assertNotIn('private-answer',saved)
+        self.assertNotIn('first',saved)
+        self.assertFalse(runtime.active)
+        self.assertEqual(runtime.slots._value,2)
+
+    async def test_model_queue_fairness_and_cancelled_grant(self):
+        from jarvis.assistant_runtime import _job,ModelSlots
+        gate=ModelSlots(1)
+        await gate.acquire()
+        order=[]
+        async def request(i):
+            _job.set(dict(slow=i==0))
+            await gate.acquire()
+            order.append(i)
+            gate.release()
+        tasks=[asyncio.create_task(request(i)) for i in range(6)]
+        await asyncio.sleep(0)
+        gate.release()
+        tasks[1].cancel()
+        await asyncio.gather(*tasks,return_exceptions=True)
+        self.assertEqual(order,[2,3,0,4,5])
+        self.assertEqual(gate._value,1)
+
+    async def test_interrupted_read_recovery_never_widens_access(self):
+        from jarvis.assistant_single_day import AgendaCoordinator
+        runtime=AgendaCoordinator(self.owner)
+        with calendar_scope({'actor':'a','read':True,'write':True}):
+            scope=runtime.work_scope(runtime.binding('old','phone'))
+        row=dict(id='job',state='running',owner=scope,check='home_overview',started_at='now')
+        runtime.save_work(row)
+        runtime=AgendaCoordinator(self.owner)
+        for actor,read,write,source,expected in [('a',True,True,'phone',1),('a',False,False,'phone',0),
+                ('a',True,False,'phone',0),('b',True,True,'phone',0),('a',True,True,'other',0)]:
+            with calendar_scope(dict(actor=actor,read=read,write=write)):
+                checks=runtime.unfinished_reads(runtime.binding('new',source))
+                self.assertEqual(len(checks),expected)
+                if checks:self.assertEqual(checks[0]['state'],'interrupted')
+        runtime.work['job']['check']='home_action'
+        with calendar_scope({'actor':'a','read':True,'write':True}):
+            self.assertFalse(runtime.unfinished_reads(runtime.binding('new','phone')))
+
     def setUp(self):
         self.f=fixtures.HouseholdFixture();self.f.setUp();self.addCleanup(self.f.doCleanups)
         self.owner=self.f.a

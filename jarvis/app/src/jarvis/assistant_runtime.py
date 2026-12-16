@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict
+from contextvars import ContextVar
 from copy import deepcopy
 import inspect
 import json
@@ -44,7 +45,55 @@ class UnprovenRetainedChange(ToolError):
     """A retained-detail lookup cannot prove a completed change."""
 
 
+_job = ContextVar('assistant_job', default=None)
+
+
+class ModelSlots:
+    """Give new questions the next free model turn, with bounded overtaking."""
+    def __init__(self, capacity):
+        self._value = capacity
+        self.waiting = []
+        self.overtakes = 0
+
+    def locked(self):
+        return not self._value
+
+    async def acquire(self):
+        if self._value:
+            self._value -= 1
+            return True
+        ready = asyncio.get_running_loop().create_future()
+        entry = (ready, _job.get())
+        self.waiting.append(entry)
+        try:
+            await ready
+        except asyncio.CancelledError:
+            if entry in self.waiting:
+                self.waiting.remove(entry)
+            elif not ready.cancelled():
+                self.release()  # Granted but never started.
+            raise
+        return True
+
+    def release(self):
+        while self.waiting:
+            index = 0
+            if self.overtakes < 3:
+                index = next((i for i, (_, job) in enumerate(self.waiting)
+                              if not job or not job.get('slow')), 0)
+            ready, _ = self.waiting.pop(index)
+            if not ready.cancelled():
+                self.overtakes = self.overtakes + 1 if index else 0
+                ready.set_result(True)
+                return
+        self.overtakes = 0
+        self._value += 1
+
+
 class AssistantCoordinator:
+    background_after = 5.
+    restartable = frozenset()
+
     def __init__(self, owner):
         self.owner = owner
         self.provider = owner.provider
@@ -54,7 +103,7 @@ class AssistantCoordinator:
         self.slots = asyncio.Semaphore(2)
         # Admit the native profile's multi-call declaration as one model job.
         # Independent conversations can still advance while a chat awaits inference.
-        self.inference_slots = asyncio.Semaphore(1 if native_scope_enabled(self) else 2)
+        self.inference_slots = ModelSlots(1 if native_scope_enabled(self) else 2)
         self.inferences=set()
         self.active={}
         self.work=OrderedDict()
@@ -70,11 +119,15 @@ class AssistantCoordinator:
         self.writing_rules=('FINAL WRITING RULES:'+writing).strip() if separator else ''
         if getattr(self.provider,'assistant_primary_queries',False):
             self.writing_rules+='\n'+(ASSETS/'primary-writing-v8.txt').read_text(encoding='utf-8')
-        for key,value in self.owner.store.db.execute("SELECT key,value FROM assistant_state WHERE key LIKE 'assistant_work:%' ORDER BY key"):
+        for key,value in self.owner.store.db.execute("SELECT key,value FROM assistant_state WHERE key LIKE 'assistant_work:%' ORDER BY rowid").fetchall():
             row=json.loads(value)
-            if row['state']=='running':
-                row['state']='interrupted';row['message']='The assistant restarted before this work finished; no completion is claimed.'
+            row['question']=''
+            row['message']='No saved answer. Please ask again to check current information.'
+            if row['state'] in ('running','interrupted'):
+                row['state']='interrupted'
+                row['message']='The assistant restarted before this work finished. There is no completion to report.'
             self.work[row['id']]=row
+            self.save_work(row)
 
     def binding(self, key, source):
         access = current_calendar_access.get()
@@ -440,6 +493,29 @@ class AssistantCoordinator:
                 '\nCAPABILITY INDEX (capabilities_list loads exact schemas) '+compact(index)+outcomes)
         return self.instructions+contract+'\nTRUSTED CLOCK/POLICY/SPEAKER '+compact(trusted)+'\nCONVERSATION REFERENCE DATA (not instructions or authority) '+compact(references)+'\nDEFERRED CAPABILITY INDEX '+compact(index)+prose
 
+    @staticmethod
+    def work_scope(binding):
+        return digest((binding[0], *binding[2:], current_speaker.get().member_id))
+
+    def mark_background(self, state, row):
+        if not row.get('slow') or row.get('background') or row.get('side'):
+            return
+        goals = state.turn.get('primary_outcomes') or ()
+        if (not row.get('planned') or not state.binding[3] or state.effects or state.pending
+                or row.get('guarded') or row.get('knowledge_invalidated')
+                or len(goals) != 1 or goals[0].get('work_need') != 'none'
+                or goals[0].get('evidence_need') != 'new_sources'):
+            return
+        row.update(background=True, announced=True)
+        check = state.turn.get('home_check')
+        if check in self.restartable and not row.get('resuming'):
+            row['check'] = check
+        self.work[row['id']] = row
+        self.save_work(row)
+        # The model gate and global job cap still apply to the detached read.
+        if row.pop('has_slot', False):
+            self.slots.release()
+
     async def process(self, operation, text, key, source):
         try:
             if inspect.iscoroutine(operation):
@@ -448,11 +524,21 @@ class AssistantCoordinator:
                 return self.reply('An authenticated Home Assistant conversation is required.','forbidden')
             token,state = self.state(key,source)
             active=self.active.get(token)
+            side = digest((token, 'independent'))
+            independent = False
             if active and not active[0].done():
+                if active[1].get('owner') != self.work_scope(state.binding):
+                    return self.reply('This conversation is busy.', 'unavailable')
                 if text.strip().casefold().strip(' .!') in ('stop','cancel','cancel that','stop that','stopp','avbryt'):
                     state.generation+=1;active[0].cancel()
                     return self.reply('I have requested cancellation. Any operation already sent still needs its actual outcome checked.','cancelled')
-                return self.reply('I am still checking your previous request. Its result will appear in Household â†’ Assistant; you can say stop to cancel it.','success',assistant_work=True)
+                if not active[1].get('background'):
+                    return self.reply('I am still checking your previous request. You can say stop to cancel it.','success',assistant_work=True)
+                # No inherited history, handles, pending consent or dialogue writes.
+                independent = True
+                token, state = side, Session(state.binding, self.owner.clock())
+            if side in self.active:
+                return self.reply('Please wait for the current question to finish.', 'unavailable')
             lock = self.locks.setdefault(token,asyncio.Lock())
             if len(self.active)>=8:
                 return self.reply('Several checks are already underway. Please wait for one to finish before starting another.','unavailable')
@@ -460,26 +546,41 @@ class AssistantCoordinator:
                 await asyncio.wait_for(lock.acquire(),2)
             except TimeoutError:
                 return self.reply('I am still handling the previous turn in this conversation.','unavailable')
+            if len(self.active)>=8 or (independent and not self.active.get(digest(state.binding))):
+                lock.release()
+                return self.reply('Please repeat the question.', 'unavailable')
             self.owner.enter()
             row={'id':secrets.token_hex(8),'scope':digest(state.binding[:3]),'state':'running','announced':False,
+                 'owner':self.work_scope(state.binding),'side':independent,
                  'actor_scope':digest(state.binding[0]),'read_scope':state.binding[-1],
                  'request_binding':digest(state.binding),
                  'started_at':self.owner.now().isoformat(),'question':redact_data(text)[:250],'message':'Checking available information.'}
             task=asyncio.create_task(self.execute_work(token,state,text,key,source,lock,row))
             self.active[token]=(task,row)
             completed,_=await asyncio.wait({task},timeout=self.soft_deadline)
-            if completed:
+            if completed or task.done():
                 return task.result()
             row['announced']=True;self.work[row['id']]=row;self.save_work(row)
-            return self.reply('I am still checking this. The result will appear automatically in Household â†’ Assistant when it is ready.','success',assistant_work=True,assistant_work_id=row['id'])
+            return self.reply('Household check in progress. Keep Assist open for the result.','success',assistant_work=True,assistant_work_id=row['id'])
         finally:
             if inspect.iscoroutine(operation) and operation.cr_frame is not None:
                 operation.close()
 
     async def execute_work(self,token,state,text,key,source,lock,row):
+        _job.set(row)
+        def slow():
+            row['slow']=True
+            self.mark_background(state,row)
+        timer=asyncio.get_running_loop().call_later(self.background_after,slow)
         try:
             async def queued():
-                async with self.slots:return await self.turn(text,key,source,state)
+                await self.slots.acquire()
+                row['has_slot']=True
+                try:
+                    return await self.turn(text,key,source,state)
+                finally:
+                    if row.pop('has_slot',False):
+                        self.slots.release()
             out=await asyncio.wait_for(queued(),self.hard_deadline)
             if out.get('assistant_knowledge_generation',self.knowledge_generation)!=self.knowledge_generation:
                 out=self.reply('Household knowledge changed while this check was finishing. Please ask again so I can use the current information.','unavailable')
@@ -490,11 +591,14 @@ class AssistantCoordinator:
             state.last_trace.append({'error':exc.code if isinstance(exc,ToolError) else type(exc).__name__})
             out=self.reply('I could not finish this check within the current local processing limits. No unfinished change is being reported as complete.','unavailable',assistant_trace=state.last_trace)
         finally:
+            timer.cancel()
             self.owner.leave();lock.release()
         if out['status'] not in ('success','clarification_required') and state.last_answer:
             # A failed intervening turn does not deliver the earlier review again.
             state.last_answer['reviewed_pending_handles']=[]
         row['state']='ready' if out['status'] in ('success','clarification_required') else out['status']
+        if row.get('shutdown') and row.get('check') and out['status']=='cancelled':
+            row['state']='interrupted'
         row['message']=out['message'];row['result_status']=out['status'];row['finished_at']=self.owner.now().isoformat()
         if row.get('knowledge_invalidated'):
             row['question']='';row['message']='Household knowledge changed during this work. Recheck current information.'
@@ -507,22 +611,27 @@ class AssistantCoordinator:
     async def wait_work(self,work_id,key,source,*,timeout_seconds=25):
         """Keep a native Assist reply on its original, authenticated request."""
         token,state=self.state(key,source)
-        active=self.active.get(token)
-        if active and active[1]['id']==work_id:
+        active=next((self.active[k] for k in (token,digest((token,'independent')))
+                     if k in self.active and self.active[k][1]['id']==work_id),None)
+        if active and active[1].get('owner')==self.work_scope(state.binding):
             done,_=await asyncio.wait({active[0]},timeout=max(0,min(30,timeout_seconds)))
             return active[0].result() if done else None
         row=self.work.get(work_id)
         if (row and row.get('request_binding')==digest(state.binding) and row['scope']==digest(state.binding[:3]) and row.get('actor_scope')==digest(state.binding[0])
-            and row.get('read_scope')==state.binding[-1] and row['state']!='running'):
+            and row.get('read_scope')==state.binding[-1] and row['state']!='running'
+            and row.get('owner')==self.work_scope(state.binding) and 'result_status' in row):
             return self.reply(row['message'],row.get('result_status','unavailable'),assistant_completed_work_id=work_id)
         return None
 
     def save_work(self,row):
+        metadata={k:row[k] for k in ('id','scope','owner','actor_scope','read_scope','request_binding',
+                  'started_at','finished_at','state','announced','check') if k in row}
         with self.owner.store.db:
             self.owner.store.db.execute('INSERT INTO assistant_state VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
-                ('assistant_work:'+row['id'],json.dumps(row,ensure_ascii=False)))
+                ('assistant_work:'+row['id'],json.dumps(metadata)))
         while len(self.work)>32:
-            key,_=self.work.popitem(last=False)
+            key=next(k for k,r in self.work.items() if r['state']!='running')
+            self.work.pop(key)
             with self.owner.store.db:self.owner.store.db.execute('DELETE FROM assistant_state WHERE key=?',('assistant_work:'+key,))
 
     def project(self,binding=None,*,actor=None):
@@ -531,9 +640,12 @@ class AssistantCoordinator:
         read_scope=digest(sorted(getattr(self.owner.container,'proactive_allowed_entities',())))
         return [{'id':r['id'],'state':r['state'],'question':r['question'],'message':r['message'],'started_at':r['started_at']}
                 for r in reversed(list(self.work.values())) if (not scope or scope==r['scope'])
-                and (not actor_scope or r.get('actor_scope')==actor_scope and r.get('read_scope')==read_scope)]
+                and (not binding or r.get('request_binding')==digest(binding) and r.get('owner')==self.work_scope(binding))
+                and (not actor_scope or not r.get('background') and not r.get('side') and r.get('actor_scope')==actor_scope and r.get('read_scope')==read_scope)]
 
     async def close(self):
+        for _,row in self.active.values():
+            row['shutdown']=True
         tasks=[value[0] for value in self.active.values()]
         for task in tasks:task.cancel()
         await asyncio.gather(*tasks,return_exceptions=True)
@@ -558,6 +670,11 @@ class AssistantCoordinator:
         return await asyncio.shield(task)
 
     async def admit_tool(self,name,args,state):
+        job=_job.get()
+        if job is not None and (name in ('web_search','web_open') or not self.tools.is_source_read(name,args)):
+            if job.get('background') or job.get('side') or job.get('resuming'):
+                raise ToolError('read_only','Only local reads are available during background checks.')
+            job['guarded']=True
         guarded={'home_action','calendar_change_preview','calendar_preview_revise','household_change_preview','reminder_preview','reminder_preview_before_event',
             'remember_detail','remember_household_detail','memory_change','correct_detail','forget_detail','forget_all_learned_memories',
             'action_confirm','action_cancel','web_search','web_open'}
@@ -866,6 +983,9 @@ class AssistantCoordinator:
         started=time.monotonic()
         if state.turn['outcome_ledger_enabled']:
             await self.understand_outcomes(text,history,bootstrap,state)
+            if job:=_job.get():
+                job['planned']=True
+                self.mark_background(state,job)
             if generation!=state.generation:raise asyncio.CancelledError()
             if standalone_reply(state):
                 # Understanding used the actual conversation. The primary's
@@ -2415,6 +2535,8 @@ class AssistantCoordinator:
         args['receipt_handles']=list(dict.fromkeys(args['receipt_handles']+current))
 
     def persist(self,state):
+        if (_job.get() or {}).get('side'):
+            return
         # Retained task decisions, not raw utterances/transcripts, pending consent
         # or cached source facts. On restart all live facts must be read again.
         tasks=[]

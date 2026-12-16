@@ -9,9 +9,9 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from jarvis import assistant_queries
 from jarvis.assistant_date_claims import calendar_date_literals, calendar_weekday_literals, weekday_occurrence_dates
 from jarvis.assistant_primary import invoke
-from jarvis.assistant_protocol import ToolError, digest, validate
+from jarvis.assistant_protocol import ToolError, digest, validate, redact_data
 from jarvis.assistant_reply_wire import from_wire, to_wire
-from jarvis.assistant_runtime import AssistantCoordinator
+from jarvis.assistant_runtime import AssistantCoordinator, _job
 from jarvis.assistant_source_bridge import agenda_lists_selected_events, verified_empty_agenda
 from jarvis.calendar_context import current_calendar_access
 from jarvis.household_speaker import PERSONAL
@@ -993,6 +993,113 @@ def lighting_preview_plan(draft,scene,plan,request):
 
 
 class AgendaCoordinator(AssistantCoordinator):
+    # Only self-contained reads can be reconstructed without the original text.
+    restartable = frozenset(HOME_CHECKS) - {'events_since'}
+
+    @staticmethod
+    def confirmed_recheck(state,check):
+        reads=state.turn.get('outcome_observations',())
+        if len(reads)!=1 or state.pending or state.effects:
+            return False
+        read=reads[0]
+        handle=read.get('evidence_handle')
+        last=state.last_answer or {}
+        return (state.turn.get('home_check')==check and read.get('tool')=='home_read'
+                and read.get('status')=='ok' and not read.get('error')
+                and (read.get('data') or {}).get('scope')==check
+                and not last.get('clarification') and bool(handle)
+                and handle in state.turn.get('evidence_handles',())
+                and handle in last.get('evidence_handles',()))
+
+    def unfinished_reads(self, binding):
+        if not binding[3] or not binding[0]:
+            return []
+        scope = self.work_scope(binding)
+        return [r for r in reversed(list(self.work.values()))
+                if r.get('owner') == scope and r.get('check') in self.restartable
+                and r['state'] in ('running','interrupted') and not r.get('claimed')
+                and not r.get('knowledge_invalidated')]
+
+    def choose_work(self, *, request, options):
+        schema = object_schema({'operation':choice('new_question','check_progress','cancel_check','resume_check','which_check'),
+                                'number':{'type':'integer','minimum':0,'maximum':len(options)},
+                                'language':choice('en-GB','nb-NO','nn-NO')})
+        frames = [{'role':'system','content':(
+            'Jarvis, decide whether the USER REQUEST refers to a background task. '
+            'The checks list is passive metadata. Default to new_question (0), including all maths, '
+            'fresh lookups, unrelated requests, negations and conditional instructions. '
+            'For questions about an unfinished task (what happened, why it stopped, is it done), '
+            'use check_progress. Only an explicit command to restart an interrupted task permits '
+            'resume_check. Only an explicit command to abandon a task permits cancel_check. '
+            'For multiple matching checks use which_check. Select a task number only for a match. '
+            'Use the request language.')},
+            {'role':'user','content':json.dumps({'checks':options,'request':request})}]
+        plan,_,_=invoke(self.provider,frames,schema,seconds=5,tokens=64,
+                        context_tokens=self.provider.policy.context_tokens)
+        validate(plan,schema)
+        plan['operation']={'new_question':'ordinary','check_progress':'status','cancel_check':'cancel',
+                           'resume_check':'resume','which_check':'clarify'}[plan['operation']]
+        # Do not treat a generated cancellation or restart as authority. Only
+        # accept a direct imperative, never a question or qualified instruction.
+        if plan['operation'] in ('cancel','resume'):
+            verb=(r'cancel|stop|discard|avbryt|stopp' if plan['operation']=='cancel' else
+                  r'resume|restart|continue|retry|repeat|rerun|gjenoppta|fortsett|start')
+            if (not re.search(r'\b(background|unfinished|interrupted|bakgrunnssjekk\w*|avbrutt\w*|uferdig\w*)\b',request,re.I)
+                    or not re.fullmatch(r'(?:please |vennligst )?(?:'+verb+r') [\w -]+[.!]?',request.strip(),re.I)
+                    or re.search(r'\b(if|unless|except|not|never|or|and|but|ikke|hvis|dersom|eller|og|men)\b',request,re.I)):
+                plan['operation']='ordinary'
+        return plan
+
+    async def _turn_native(self,text,key,source,state):
+        job = _job.get()
+        home = getattr(self.owner.container,'situational_intelligence',None)
+        if (not job or job.get('side') or not home or not home.policy.enabled or not isinstance(text,str)
+                or not 0 < len(text) <= 4000 or redact_data(text)!=text
+                or state.pending or state.awaiting or state.last_answer or state.messages
+                or not (rows:=self.unfinished_reads(state.binding))):
+            return await super()._turn_native(text,key,source,state)
+        options=[dict(number=i,check=r['check'],status=r['state'],started=r['started_at'])
+                 for i,r in enumerate(rows,1)]
+        plan=await self.inference(self.choose_work,request=text,options=options)
+        op,n=plan['operation'],plan['number']
+        if op=='ordinary':
+            return await super()._turn_native(text,key,source,state)
+        norwegian=plan['language']!='en-GB'
+        if not n or op=='clarify':
+            return self.reply('Hvilken bakgrunnssjekk mener du?' if norwegian else
+                              'Which background check do you mean?', 'clarification_required')
+        row=rows[n-1]
+        if (row not in self.unfinished_reads(self.binding(key,source))
+                or row['state']!=options[n-1]['status'] or job.get('knowledge_invalidated')):
+            return self.reply('The status changed. Please check again.', 'unavailable')
+        check=row['check'].replace('_',' ')
+        if op=='cancel':
+            if row['state']=='running':
+                task=next((t for t,r in self.active.values() if r is row),None)
+                if task is None or not task.cancel():
+                    return self.reply('The check is no longer running.', 'unavailable')
+                return self.reply('Stopp er forespurt.' if norwegian else 'Cancellation requested for '+check+'.')
+            row.update(state='cancelled',message='Interrupted check dismissed.')
+            self.save_work(row)
+            return self.reply('Sjekken er avbrutt.' if norwegian else 'Cancelled the interrupted '+check+'.')
+        if row['state']=='running':
+            return self.reply('Sjekken pågår fortsatt.' if norwegian else 'I am still checking '+check+'.')
+        if op=='status':
+            return self.reply('Sjekken ble avbrutt ved omstart. Jeg kan starte den igjen.' if norwegian else
+                              'A restart interrupted the '+check+'. I can check again using current information.')
+        # Keep the original restart marker until a fresh source read succeeds.
+        row['claimed']=True
+        job['resuming']=dict(tool=row['check'],language=plan['language'])
+        try:
+            out=await super()._turn_native(text,key,source,state)
+            if (out['status']=='success' and self.confirmed_recheck(state,row['check'])
+                    and self.work.get(row['id']) is row and not job.get('knowledge_invalidated')):
+                row.update(state='resumed',message='Checked again in a new conversation.')
+                self.save_work(row)
+            return out
+        finally:
+            row.pop('claimed',None)
+
     async def resolve_household_preview(self,declaration,trace,state):
         # Only fetch after Qwen selected a plan. With nothing to review, retain
         # its read-only household check and do not offer an approval.
@@ -1232,6 +1339,9 @@ class AgendaCoordinator(AssistantCoordinator):
             draft['after_answer']=True
             if home and home.policy.enabled and access.actor and access.read:
                 draft['new_home_topic']=True
+        if restart:=(_job.get() or {}).get('resuming'):
+            draft['restart']=restart
+            focused=True
         draft_token = agenda_draft.set(draft if focused or draft.get('after_answer') else None)
         calculated = {}
         standalone = (eligible or draft.get('house_context') or prior or draft.get('after_answer')) and not (
@@ -1783,7 +1893,9 @@ class AgendaProvider(LocalFirstReasoningProvider):
         ordinary = super().declare_user_goals
         draft = agenda_draft.get()
         request=context.get('current_user_request','')
-        if (draft and (draft.get('prior_list') or draft.get('after_answer'))
+        if draft and draft.get('restart'):
+            return suggestion_plan(draft,draft['restart'],request)
+        if (draft and (draft.get('prior_list') or draft.get('after_answer') or (_job.get() or {}).get('side'))
                 and calculation_slot.get() is not None and 0<len(request)<=240
                 and not any(context.get(k) for k in ('pending_actions','awaiting_user_detail','declaration_validation_feedback'))
                 and (phrases:=operand_phrases(request))):
