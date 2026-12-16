@@ -118,25 +118,55 @@ class JarvisConversationEntity(conversation.ConversationEntity):
                 speaker_reference = turn.reference
             except Exception:
                 pass
-        async with session.post(
-            self.entry.data["bridge_url"] + "/v1/conversation",
-            json={
-                "text": request_text,
-                "conversation_id": request_conversation,
-                "speaker_context": speaker_reference,
-                "calendar_context": calendar_context,
-                "source_id": source_id,
-                "voice_mode": voice_mode,
-                "device_id": user_input.device_id,
-                "satellite_id": user_input.satellite_id,
-                "activation_id": getattr(user_input.context, "id", None),
-                "proactive_voice_route": proactive_voice_route,
-            },
-            headers={"Authorization": "Bearer " + self.entry.data["api_key"]},
-            timeout=60,
-        ) as response:
-            response.raise_for_status()
-            payload = await response.json()
+        # A transient text update belongs only to this request's Assist stream.
+        # Browser and external playback already have their own delivery paths.
+        listener = getattr(chat_log, "delta_listener", None)
+        sent = False
+
+        def publish(delta):
+            if not callable(listener) or getattr(chat_log, "delta_listener", None) is not listener:
+                return False
+            try:
+                listener(chat_log, delta)
+            except Exception:
+                # An interrupted stream must not suppress the normal final reply.
+                return False
+            return True
+
+        def show_progress():
+            nonlocal sent
+            language = (user_input.language or "").lower()
+            status = "Still working on it."
+            if language.startswith(("nb", "no", "nn")):
+                status = "Jobber fortsatt med saken."
+            sent = publish({"role": "assistant", "content": status + "\n\n"})
+
+        timer = None
+        if callable(listener) and not voice_mode:
+            timer = asyncio.get_running_loop().call_later(3.0, show_progress)
+        try:
+            async with session.post(
+                self.entry.data["bridge_url"] + "/v1/conversation",
+                json={
+                    "text": request_text,
+                    "conversation_id": request_conversation,
+                    "speaker_context": speaker_reference,
+                    "calendar_context": calendar_context,
+                    "source_id": source_id,
+                    "voice_mode": voice_mode,
+                    "device_id": user_input.device_id,
+                    "satellite_id": user_input.satellite_id,
+                    "activation_id": getattr(user_input.context, "id", None),
+                    "proactive_voice_route": proactive_voice_route,
+                },
+                headers={"Authorization": "Bearer " + self.entry.data["api_key"]},
+                timeout=60,
+            ) as response:
+                response.raise_for_status()
+                payload = await response.json()
+        finally:
+            if timer is not None:
+                timer.cancel()
 
         answer = str(payload.get("message", "Jarvis is unavailable."))
         if voice_mode:
@@ -144,6 +174,8 @@ class JarvisConversationEntity(conversation.ConversationEntity):
                 answer, preserve_line_breaks=answer.startswith("Premier League — full table\n")
             )
         if payload.get("status") != "in_progress":
+            if sent:
+                publish({"content": answer})
             chat_log.async_add_assistant_content_without_tools(
                 AssistantContent(agent_id=user_input.agent_id, content=answer)
             )

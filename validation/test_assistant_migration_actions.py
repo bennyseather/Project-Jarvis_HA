@@ -74,6 +74,28 @@ class Gateway:
 
 
 class OperationTests(unittest.IsolatedAsyncioTestCase):
+    def test_responsive_calculator_whole_operands_and_decline(self):
+        from jarvis.assistant_single_day import operand_phrases,operand_value,calculation_slot,calculator_goal
+        request='What is seventeen plus twenty-five?'
+        self.assertEqual(operand_phrases(request),['seventeen','twenty-five'])
+        self.assertEqual(operand_phrases('twenty five plus ninety nine'),['twenty five','ninety nine'])
+        self.assertEqual(operand_value('ninety nine'),99)
+        for value in ('2 plus 3 plus 4','at 10:30 plus 2','one hundred plus two','2.5 plus 3','one plus 2026-12-20'):
+            self.assertEqual(operand_phrases(value),[])
+        slot={}
+        token=calculation_slot.set(slot)
+        try:
+            plan=dict(operation='decline',left_phrase='seventeen',right_phrase='twenty-five',
+                      reply_lead_in='',remaining_request='none')
+            context={'current_user_request':request}
+            self.assertIsNone(calculator_goal(plan,context,'en-GB'))
+            self.assertIsNone(calculator_goal(dict(plan,operation='add',remaining_request='other_work'),context,'en-GB'))
+            self.assertFalse(slot)
+            self.assertTrue(calculator_goal(dict(plan,operation='add'),context,'en-GB')[1]['calculator_selected'])
+            self.assertEqual(slot,{'reply':'42'})
+        finally:
+            calculation_slot.reset(token)
+
     def setUp(self):
         self.f=fixtures.HouseholdFixture();self.f.setUp();self.addCleanup(self.f.doCleanups)
         self.f.c.proactive_allowed_entities=(*self.f.c.proactive_allowed_entities,'light.demo')

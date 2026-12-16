@@ -1,3 +1,7 @@
+## 0.45.202
+
+- Switch from a listed agenda to a standalone calculation or household check. Show progress in supported text chats while retaining one final reply.
+
 ## 0.45.201
 
 - Review sampled openings and verified outcomes from away and vacation modes. Get advice on recurring observations and choose whether to include tips in future briefings.
