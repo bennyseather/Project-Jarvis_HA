@@ -74,6 +74,17 @@ class Gateway:
 
 
 class OperationTests(unittest.IsolatedAsyncioTestCase):
+    def test_responsive_fresh_home_topic_choices_are_read_only(self):
+        from jarvis.assistant_single_day import NEW_HOME_READS,HOME_CHECKS,suggestion_plan
+        self.assertTrue(set(NEW_HOME_READS).issubset(HOME_CHECKS))
+        for tool in NEW_HOME_READS:
+            draft={'after_answer':True}
+            goals,trace=suggestion_plan(draft,{'tool':tool,'language':'en-GB'},'New question')
+            self.assertEqual(draft['home_check'],tool)
+            self.assertEqual(goals['goals'][0]['work_need'],'none')
+            self.assertEqual(trace['primary_required_input_families'],[['live_home_states']])
+            self.assertEqual(trace['primary_governed_choices'],[None])
+
     def test_responsive_calculator_whole_operands_and_decline(self):
         from jarvis.assistant_single_day import operand_phrases,operand_value,calculation_slot,calculator_goal
         request='What is seventeen plus twenty-five?'

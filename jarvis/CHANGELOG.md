@@ -1,3 +1,7 @@
+## 0.45.203
+
+- Ask a new calculation or household question after an empty agenda or a completed answer without reusing old calendar facts.
+
 ## 0.45.202
 
 - Switch from a listed agenda to a standalone calculation or household check. Show progress in supported text chats while retaining one final reply.
