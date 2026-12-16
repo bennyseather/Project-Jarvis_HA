@@ -1,3 +1,7 @@
+## 0.45.206
+
+- Compare hourly electricity import with recent matching hours, investigate possible contributors and follow up when a reported spike clears.
+
 ## 0.45.205
 
 - Deliver delayed household checks privately in Home Assistant. Retry a temporary read failure once and list, resume or cancel outstanding checks.

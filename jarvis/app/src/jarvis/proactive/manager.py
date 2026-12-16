@@ -41,6 +41,7 @@ class ProactiveAssistanceManager:
         self._window_until = {}
         self._cooling_home = None
         self._advice = {}
+        self._import_cache = None
         self._notices = {}
         self._retry_after = datetime.min.replace(tzinfo=timezone.utc)
         self._last_scan = None
@@ -202,6 +203,64 @@ class ProactiveAssistanceManager:
             if (e.area_id==area and e.domain=='binary_sensor' and e.device_class in ('motion','occupancy')
                     and e.state=='on' and fresh(raw[e.entity_id])):return (key,e.entity_id)
         return ()
+
+    def _import_key(self,reader,rows,now):
+        from jarvis.assistant_sources import ZONE
+        if not self._learning(reader.container) or not self.policy.notification_enabled:return
+        meters=reader.import_meters(rows)
+        if len(meters)!=1:return
+        key=meters[0]
+        if self._store.is_suppressed('insight:'+key):return
+        meter=next(r for r in rows if r['entity_id']==key)
+        end=now.astimezone(ZONE).replace(minute=0,second=0,microsecond=0).astimezone(timezone.utc)
+        stamp=reader.instant(meter.get('last_changed'))
+        if not (stamp and end<stamp<=end+timedelta(minutes=4)<=now):return
+        try:value=float(meter.get('state'))
+        except (ValueError,TypeError,OverflowError):return
+        return key,end,value,stamp,self._permitted(reader.container,now)
+
+    async def _import_review(self,reader,rows,now):
+        import asyncio
+        from jarvis.assistant_sources import ZONE
+        identity=self._import_key(reader,rows,now)
+        if not identity:
+            self._import_cache=None
+            return
+        key,end,value,stamp,allowed=identity
+        if key not in allowed:return
+        # Keep only one completed interval in memory, scoped to current access.
+        if not self._import_cache or self._import_cache[0]!=identity:
+            sample=await asyncio.wait_for(reader.hourly_import(key,end),2)
+            if not sample or sample[1]!=value or abs(stamp-sample[3])>timedelta(seconds=2):return
+            used,_,start,stop,usual,peak,count=sample
+            high=used>peak and used-usual>=max(1,usual*0.5)
+            clues={}
+            if high and self._import_key(reader,rows,self._clock())==identity:
+                try:clues=await asyncio.wait_for(reader.import_context(rows,start,stop),1.5)
+                except (OSError,TimeoutError,RuntimeError,ValueError,KeyError,TypeError,AttributeError,OverflowError):pass
+            self._import_cache=(identity,used,usual,count,high,clues)
+        _,used,usual,count,high,clues=self._import_cache
+        if not set(clues.values())<={r['entity_id'] for r in rows}:return
+        parent=self._store.get(self._signature('insight:'+key)[:24])
+        token=self._signature(str(end))
+        if parent and parent.expires_at>now and parent.metadata.get('episode')!=token:
+            if (high or parent.metadata.get('kind')!='high_import'
+                    or parent.status is not ProactiveSuggestionStatus.PENDING
+                    or 'notification' not in parent.delivered_channels
+                    or not set(parent.source_ids)<=allowed
+                    or not timedelta(0)<end-parent.created_at<=timedelta(hours=4)):return
+        elif not high and (not parent or parent.expires_at<=now or parent.metadata.get('episode')!=token
+                           or parent.metadata.get('kind')!='normal_import'):return
+        if not high and abs(used-usual)>max(0.25,usual*0.2):return
+        period=f'{(end-timedelta(hours=1)).astimezone(ZONE):%H:%M}–{end.astimezone(ZONE):%H:%M}'
+        summary=('Unusually high electricity import' if high else 'Electricity import is back in the usual range for this hour')
+        summary+=f' — {period}, about {used:.2f} kWh versus a median of {usual:.2f} kWh across {count} recent days.'
+        signals=dict(hour_kWh=used,same_hour_median_kWh=usual,days=count,**dict.fromkeys(clues,True))
+        reason=('Electricity import was unusually high compared with the same hour on recent days. '
+                if high else 'After an earlier alert, electricity import returned to the usual range for that hour. ')
+        reason+='The meter cannot identify the cause.'
+        kind='high_import' if high else 'normal_import'
+        return kind,((key,*clues.values()),end,signals,summary,reason)
 
     async def _opportunities(self,reader,rows,now):
         """Bounded evidence only. The assistant chooses among supported suggestions."""
@@ -434,6 +493,9 @@ class ProactiveAssistanceManager:
         if rate_revision!=self._store.rate_preference()[1]:options.pop('electricity',None)
         if follow:=self._heating_review(reader,rows,now):
             options['heating' if len(follow[0])==3 else 'still_cool']=follow
+        try:usage=await self._import_review(reader,rows,now)
+        except (OSError,TimeoutError,RuntimeError,ValueError,KeyError,TypeError,AttributeError,OverflowError):usage=None
+        if usage:options[usage[0]]=usage[1]
         options.update(cooling)
         choices={}
         for kind,(ids,episode,signals,summary,reason) in options.items():
@@ -503,6 +565,12 @@ class ProactiveAssistanceManager:
                     expires_at=max(until,at+timedelta(minutes=self.policy.cooldown_minutes))))
                 self._bound_pending()
             return
+        if kind in ('high_import','normal_import'):
+            if self._import_key(reader,current,at)!=self._import_cache[0]:return
+            if await self._import_review(reader,current,at)!=(kind,options[kind]):return
+            parent=self._store.get(self._signature(subject)[:24])
+            if parent and (parent.updated_at+timedelta(minutes=self.policy.cooldown_minutes)>at
+                           or parent.snoozed_until and parent.snoozed_until>at):return
         if kind in ('heating','still_cool'):
             fresh=self._heating_review(reader,current,at)
             if not fresh or fresh!=options[kind]:return
@@ -546,6 +614,10 @@ class ProactiveAssistanceManager:
                          and not self._store.is_suppressed('insight:'+record.source_ids[0]))
                     and (info[3] is None or info[3]==self._store.rate_preference()[1])
                     and (info[3] is None or len(record.source_ids)==1 or self._learning(info[0]))
+                    and (record.metadata.get('kind') not in ('high_import','normal_import')
+                         or self.policy.notification_enabled and self._learning(info[0])
+                         and info[1]-timedelta(seconds=self.policy.scan_interval_seconds)<=now
+                         and self._signature(str(now.astimezone(timezone.utc).replace(minute=0,second=0,microsecond=0)))==record.metadata['episode'])
                     and (record.metadata.get('kind')!='routine' or self._routine_enabled(info[0]))
                     and not self._store.is_suppressed(record.subject))
 
@@ -831,6 +903,8 @@ class ProactiveAssistanceManager:
                 continue
             r=self._store.get(identifier)
             if (r and r.created_at==created and 'notification' in r.delivered_channels
+                    and (r.metadata.get('kind') not in ('high_import','normal_import')
+                         or self._learning(container) and self.policy.notification_enabled)
                     and (r.metadata.get('kind')!='routine' or self._routine_enabled(container))
                     and (r.metadata.get('kind')!='electricity' or len(r.source_ids)==1 or self._learning(container))
                     and r.status is ProactiveSuggestionStatus.PENDING and r.expires_at>now

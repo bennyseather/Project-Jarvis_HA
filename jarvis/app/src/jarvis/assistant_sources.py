@@ -1355,6 +1355,72 @@ class SourceTools:
             return observed[-1]-observed[0]
         return round(series[-1][1]-series[0][1],2)
 
+    async def hourly_import(self,meter,end):
+        """Compare actual hourly updates. HA can insert a synthetic state at the query start."""
+        from statistics import median
+        utc=ZoneInfo('UTC')
+        local=end.astimezone(ZONE)
+        async def read(day):
+            stop=local-timedelta(days=day)
+            start=stop-timedelta(hours=1)
+            if (start.utcoffset()!=stop.utcoffset() or any(
+                    t.replace(fold=0).utcoffset()!=t.replace(fold=1).utcoffset() for t in (start,stop))):return
+            a,b=start.astimezone(utc),stop.astimezone(utc)
+            try:
+                groups=await self.container.home_assistant.get_targeted_history([meter],a,b+timedelta(minutes=4))
+                if len(groups)!=1 or not groups[0] or groups[0][0].get('entity_id')!=meter:return
+                points=[]
+                for row in groups[0]:
+                    if row.get('entity_id',meter)!=meter:return
+                    if ('attributes' in row or row is groups[0][0]) and row['attributes'].get('unit_of_measurement')!='kWh':return
+                    stamp=self.instant(row.get('last_changed') or row.get('last_updated'))
+                    value=float(row['state'])
+                    if not stamp or stamp<a or not math.isfinite(value) or value<0:return
+                    if stamp==a:continue
+                    points.append((stamp,value))
+                if len(points)!=2:return
+                (t,x),(u,y)=points
+                if not (t<=a+timedelta(minutes=4) and b<u<=b+timedelta(minutes=4)
+                        and abs((u-t).total_seconds()-3600)<=60 and x<=y):return
+                return round(y-x,3),y,t,u
+            except (OSError,TimeoutError,RuntimeError,ValueError,KeyError,TypeError,AttributeError,OverflowError):
+                return
+        current=await read(0)
+        if not current:return
+        samples=await asyncio.gather(*(read(day) for day in (1,2,3,4,7)))
+        past=[s[0] for s in samples if s]
+        if len(past)>=3:return (*current,median(past),max(past),len(past))
+
+    async def import_context(self,rows,start,end):
+        """Only observations within the metered interval. No names or device-level kWh estimates."""
+        systems=[r['entity_id'] for r in rows if r['entity_id'].startswith('climate.')]
+        machines=[r['entity_id'] for r in rows if r['entity_id'].startswith('binary_sensor.')
+                  and (r.get('attributes') or {}).get('device_class')=='running']
+        weather=[r['entity_id'] for r in rows if r['entity_id'].startswith('weather.')]
+        keys=systems+machines+(weather if len(weather)==1 else [])
+        found={}
+        for offset in range(0,min(len(keys),16),8):
+            batch=keys[offset:offset+8]
+            groups=await self.container.home_assistant.get_targeted_history(batch,start,end,include_attributes=True)
+            for group in groups:
+                if not group:continue
+                key=group[0]['entity_id']
+                if key not in batch:return {}
+                for sample in group:
+                    if sample.get('entity_id',key)!=key:return {}
+                    stamp=self.instant(sample.get('last_updated') or sample.get('last_changed'))
+                    if not stamp or not start<stamp<=end or sample['state'] in ('unknown','unavailable'):continue
+                    attrs=sample.get('attributes') or {}
+                    if key in systems and sample['state'] in ('heat','auto','heat_cool') and attrs.get('hvac_action')=='heating':
+                        found['heating_active']=key
+                    if key in machines and sample['state']=='on' and attrs.get('device_class')=='running':
+                        found['equipment_running']=key
+                    if key in weather and attrs.get('temperature_unit')=='°C':
+                        temp=self.degrees(attrs.get('temperature'),outside=True)
+                        if temp is not None and temp<=0:found['freezing_outside']=key
+        if 'heating_active' not in found:found.pop('freezing_outside',None)
+        return found
+
     async def recurring_load(self,meter,start):
         """A repeated level of household import says nothing about particular devices."""
         utc=ZoneInfo('UTC')
@@ -1431,6 +1497,11 @@ class SourceTools:
         for token in tokens:
             record=records[token]
             key=record.source_ids[0]
+            if record.metadata['kind'] in ('high_import','normal_import'):
+                if scope=='notice_reason' and not ref:
+                    if self.import_meters(rows)!=[key]:return {'unavailable':True}
+                    matches.append({'reason':record.reason,'hourly_import':True})
+                continue
             if record.metadata['kind']=='electricity':
                 if scope=='notice_reason' and not ref:
                     matches.append({'reason':record.reason})

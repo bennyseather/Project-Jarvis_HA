@@ -215,7 +215,7 @@ class HomeAssistantClient:
                 return found
         finally:await reader.disconnect()
 
-    async def get_targeted_history(self,entities,start,end):
+    async def get_targeted_history(self,entities,start,end,*,include_attributes=False):
         """One read-only bounded history window; callers enforce entity access."""
         import re
         if not entities or len(entities)>8 or any(not re.fullmatch(r'[a-z_]+\.[a-z0-9_]+',e) for e in entities):
@@ -223,7 +223,8 @@ class HomeAssistantClient:
         if not start.tzinfo or not end.tzinfo or not 0<(end-start).total_seconds()<=86400:
             raise ValueError('Invalid targeted history interval')
         url=self.url.rstrip('/')+'/api/history/period/'+quote(start.isoformat(),safe='')+'?'+urlencode({
-            'end_time':end.isoformat(),'filter_entity_id':','.join(entities),'minimal_response':'true'})
+            'end_time':end.isoformat(),'filter_entity_id':','.join(entities),
+            **({} if include_attributes else {'minimal_response':'true'})})
         def fetch():
             with urlopen(Request(url,headers={'Authorization':'Bearer '+self.token}),timeout=8) as response:
                 raw=response.read(2000001)

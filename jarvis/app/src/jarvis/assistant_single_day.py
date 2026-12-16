@@ -695,6 +695,8 @@ def home_writer_request(state):
     elif facts['scope'] in NOTICE_READS:
         if facts.get('clarify'):rule='Ask which notification or sensor the user means. Do not infer a state.'
         elif facts.get('unavailable'):rule='Say the recent notification can no longer be verified. No guesses.'
+        elif facts['scope']=='notice_reason' and facts.get('hourly_import'):
+            rule='Explain the earlier electricity import comparison in one sentence. No current state, cause, prices or actions.'
         elif facts['scope']=='notice_reason':
             rule=('Explain the reason for the earlier notification in past tense. Name the device if known. '
                   'State its current reading separately. Never infer present rain, damage, occupancy or savings.')
@@ -1857,8 +1859,19 @@ class AgendaProvider(LocalFirstReasoningProvider):
     def household_advice(self,options):
         """Choose whether to interrupt. Only anonymous measurements reach local Qwen."""
         cooling=tuple(key for key in options if key.startswith('cooling_'))
-        options={key:options[key] for key in ('rain',*cooling,'heating','still_cool','unusual','routine','electricity') if key in options}
+        options={key:options[key] for key in ('rain',*cooling,'heating','still_cool','high_import','normal_import','unusual','routine','electricity') if key in options}
         def invitations(kind):
+            if kind=='normal_import':
+                return ('This comparison covers just the latest hour.', 'The cause of the earlier spike remains unconfirmed.')
+            if kind=='high_import':
+                facts=options[kind]
+                lines=['The meter alone cannot tell us why.']
+                if facts.get('heating_active'):
+                    cold=' Freezing temperatures were also recorded that hour.' if facts.get('freezing_outside') else ''
+                    lines.append('Heating was active during that hour and may have contributed.'+cold)
+                if facts.get('equipment_running'):
+                    lines.append('Equipment was running during that hour and may have contributed.')
+                return tuple(lines)
             if kind=='electricity' and options[kind].get('individual_devices_unknown'):
                 return ('Could any flexible electricity use wait until then?', 'Would it help to shift some usage to the cheaper hour?')
             if kind=='still_cool':
@@ -1868,13 +1881,15 @@ class AgendaProvider(LocalFirstReasoningProvider):
             return self.invitations(kind)
         questions=dict.fromkeys(q for kind in options for q in invitations(kind))
         shape=object_schema({'choice':choice(*options,'quiet'),'question':choice(*questions,'')})
-        if cooling or 'heating' in options or 'still_cool' in options or 'routine' in options:
+        if cooling or 'heating' in options or 'still_cool' in options or 'routine' in options or 'high_import' in options or 'normal_import' in options:
             shape={'oneOf':[object_schema({'choice':choice(k),'question':choice(*invitations(k))})
                             for k in options]+[object_schema({'choice':choice('quiet'),'question':choice('')})]}
         guidance={'rain':'Rain is forecast soon with an open contact. Select rain to suggest checking the opening before the weather changes.',
                   'unusual':'For a sustained opening that differs from the previous days, select unusual to suggest checking the opening.',
                   'routine':'Choose routine if rain is forecast during a recurring opening. Suggest waiting only if they plan to open it.',
                   'electricity':'Choose electricity if the later hour is substantially cheaper. The task is waiting to run the dishwasher.'}
+        guidance['high_import']='Compare the import with this hour on recent days. If unusually high, mention a plausible contributor supported by activity in the same hour. Use meter alone only if no activity is known.'
+        guidance['normal_import']='Select normal_import to resolve a delivered alert when this hour is near its median. The household is waiting for the outcome.'
         guidance['heating']='A cold room remains below target after the contact reported closed. Suggest checking idle heating.'
         guidance['still_cool']='The room is still cool after closure. Suggest checking it without guessing the cause.'
         if options.get('electricity',{}).get('individual_devices_unknown'):
@@ -1886,10 +1901,13 @@ class AgendaProvider(LocalFirstReasoningProvider):
                   'Prefer the more severe drop for similar temperatures. Account for imminent rain. '
                   'Avoid interrupting if nothing warrants it. ' if cooling or 'heating' in options or 'still_cool' in options else
                   'A short-term rain forecast is more urgent than a historical comparison or saving money. ')
+        for kind in ('high_import','normal_import'):
+            if kind in options:
+                guidance[kind]+=' Supported observations: '+json.dumps(invitations(kind))
         frames=[{'role':'system','content':(
             'You are Jarvis. Choose one useful suggestion. '+priority+
             ' '.join(guidance[k] for k in options)+
-            ' Use the matching short question for the selected suggestion. '
+            (' Choose a supported observation for import or a matching question for other issues. ' if 'high_import' in options or 'normal_import' in options else ' Use the matching short question for the selected suggestion. ')+
             'Choose quiet with an empty question only when no suggestion is applicable.')},
             {'role':'user','content':json.dumps(options)}]
         value,_,_=invoke(self,frames,shape,seconds=3,tokens=56,context_tokens=16384)

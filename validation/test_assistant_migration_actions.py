@@ -1043,6 +1043,51 @@ class OperationTests(unittest.IsolatedAsyncioTestCase):
         for i,row in enumerate(slots):row['price']=0.75 if i==14 else 1.5
         self.assertIn('electricity',await offers())
 
+    async def test_meter_compares_observed_hours_only(self):
+        from datetime import timedelta
+        reader=self.tools.sources
+        end=datetime(2026,12,15,11,tzinfo=timezone.utc)
+        async def history(keys,a,b):
+            day=(end-a).days
+            first=dict(entity_id='sensor.house',state='100',last_changed=a.isoformat(),
+                       attributes={'unit_of_measurement':'kWh'})
+            points=[first,dict(state='101',last_changed=(a+timedelta(minutes=1)).isoformat()),
+                    dict(state='104' if not day else '102',last_changed=(b-timedelta(minutes=3)).isoformat())]
+            if day in (1,2):return []
+            if day==3:
+                if problem=='gap':points.pop(1)
+                if problem=='mixed':points[2]['entity_id']='sensor.other'
+                if problem=='reset':points[2]['state']='0'
+                if problem=='unit':first['attributes']={}
+                if problem=='invalid':points[2]['state']='nan'
+                if problem=='late':points[2]['last_changed']=b.isoformat()
+            return [points]
+        self.f.client.get_targeted_history=history
+        for problem in ('gap','mixed','reset','unit','invalid','late'):
+            self.assertIsNone(await reader.hourly_import('sensor.house',end))
+        problem=None
+        sample=await reader.hourly_import('sensor.house',end)
+        self.assertEqual((sample[0],*sample[4:]),(3,1,1,3))
+        self.assertIsNone(await reader.hourly_import('sensor.house',datetime(2026,10,25,1,tzinfo=timezone.utc)))
+
+    async def test_energy_clues_require_coincident_reports(self):
+        from datetime import timedelta
+        start=datetime(2026,12,15,11,tzinfo=timezone.utc)
+        rows=[dict(entity_id='climate.a',state='heat',attributes={'hvac_action':'heating'}),
+              dict(entity_id='weather.home',state='cloudy',attributes={'temperature_unit':'°C','temperature':-2}),
+              dict(entity_id='binary_sensor.unit',state='on',attributes={'device_class':'running'})]
+        async def history(keys,a,b,*,include_attributes):
+            self.assertTrue(include_attributes)
+            return [[dict(r,last_updated=stamp.isoformat())] for r in rows]
+        self.f.client.get_targeted_history=history
+        async def read():return await self.tools.sources.import_context(rows,start,start+timedelta(hours=1))
+        for stamp in (start,start+timedelta(hours=2)):
+            self.assertFalse(await read())
+        stamp=start+timedelta(minutes=5)
+        self.assertEqual(set(await read()),{'heating_active','equipment_running','freezing_outside'})
+        rows[0]['attributes']['hvac_action']='idle'
+        self.assertEqual(set(await read()),{'equipment_running'})
+
     def test_advice_cannot_invent_rain_damage_or_switch_tasks(self):
         from jarvis.assistant_single_day import AgendaProvider
         def safe(kind,question):return question in AgendaProvider.invitations(kind)
