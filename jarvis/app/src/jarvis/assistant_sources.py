@@ -1661,9 +1661,100 @@ class SourceTools:
         except (OSError,TimeoutError,RuntimeError,TypeError,KeyError,ValueError,AttributeError,OverflowError):
             return None,True
 
-    async def night_clues(self,sources,roles,start,stamp):
+    @staticmethod
+    def night_bounds(day):
+        """The date identifies the local morning. Exclude unequal clock-change nights."""
+        utc=ZoneInfo('UTC')
+        end=datetime(day.year,day.month,day.day,7,tzinfo=ZONE)
+        start=(end-timedelta(hours=9)).astimezone(utc)
+        return start,end.astimezone(utc)
+
+    async def night_import(self,key,start,end):
+        """Use actual cumulative readings near both boundaries. Never count the carry-in state."""
+        from decimal import Decimal,InvalidOperation
+        groups=await asyncio.wait_for(self.container.home_assistant.get_targeted_history(
+            [key],start,end+timedelta(minutes=4),include_attributes=True),3)
+        if len(groups)!=1:return
+        values=[]
+        for row in groups[0]:
+            stamp=self.instant(row.get('last_changed') or row.get('last_updated'))
+            if not stamp or row.get('entity_id')!=key:return
+            if stamp<=start:continue
+            if (row.get('attributes') or {}).get('unit_of_measurement')!='kWh':return
+            try:value=Decimal(str(row.get('state')))
+            except InvalidOperation:return
+            if not value.is_finite() or not 0<=value<10**10:return
+            if values and (value<values[-1][1] or not timedelta(0)<stamp-values[-1][0]<=timedelta(minutes=65)):return
+            values.append((stamp,value))
+        if (len(values)<2 or values[0][0]>start+timedelta(minutes=4)
+                or not end<values[-1][0]<=end+timedelta(minutes=4)
+                or abs((values[-1][0]-values[0][0]).total_seconds()-32400)>60):return
+        return float(values[-1][1]-values[0][1])
+
+    async def night_series(self,key,days,direction,limit,*,valid=None):
+        """One threshold result per distinct full local night, never per sample."""
+        slots=asyncio.Semaphore(2)
+        async def read(day):
+            start,end=self.night_bounds(day)
+            if end-start!=timedelta(hours=9):return None
+            async with slots:
+                if valid is not None and not valid():return None
+                if direction=='import':
+                    value=await self.night_import(key,start,end)
+                    return None if value is None else (value>limit,None)
+                samples,gaps=await self.night_readings(key,start,end)
+                if samples is None:raise TimeoutError('Night history unavailable')
+                if gaps or not samples:return None
+                stamp,value=(min if direction=='below' else max)(samples,key=lambda point:point[1])
+                return (value<limit if direction=='below' else value>limit,stamp)
+        if len(days)>6 or len(set(days))!=len(days):raise ValueError('Invalid comparison dates')
+        results=await asyncio.gather(*(read(d) for d in days),return_exceptions=True)
+        if any(isinstance(r,BaseException) for r in results):raise TimeoutError('Incomplete history request')
+        return results
+
+    async def night_pattern(self,rows,now,query,*,access):
+        direction,reference,limit=query
+        energy=direction=='import'
+        if energy:
+            meters=self.import_meters(rows)
+            if len(meters)!=1:return dict(unavailable=True)
+            name='Electricity import'
+            sources={'room':meters[0]}
+        else:
+            room=self.night_room(rows,now,reference)
+            if not room:return dict(unavailable=True)
+            _,name,sources=room
+        day=now.date()-timedelta(days=int((now.hour,now.minute)<(7,5)))
+        days=[day-timedelta(days=i) for i in range(5)]
+        def valid():
+            return access() and (self.import_meters(rows)==meters if energy
+                                 else self.night_room(rows,now,reference)==room)
+        try:
+            series=await asyncio.wait_for(self.night_series(sources['room'],days,direction,limit,valid=valid),4)
+        except TimeoutError:return dict(unavailable=True)
+        hits=[i for i,v in enumerate(series) if v and v[0]]
+        complete=sum(v is not None for v in series)
+        facts=dict(nights=len(days),start_time='22:00',end_time='07:00',timezone='Europe/Oslo',
+                   subject=name,threshold=limit,unit='kWh' if energy else '°C',
+                   relation='below' if direction=='below' else 'above',valid=complete,
+                   crossings=len(hits),missing=5-complete,repeated=len(hits)>=3)
+        if facts['repeated'] and not energy:
+            # Investigate at most three distinct extremes. Only repeated observations
+            # can support a specific recommendation. Never send entity IDs to Qwen.
+            roles=[k for k in ('window','heating') if k in sources]
+            if roles:
+                for i in hits[:3]:
+                    if not valid():return dict(unavailable=True)
+                    for clue in await self.night_clues(sources,roles,self.night_bounds(days[i])[0],series[i][1],valid=valid):
+                        facts[clue]=facts.get(clue,0)+1
+        if not valid():
+            return dict(unavailable=True)
+        return facts
+
+    async def night_clues(self,sources,roles,start,stamp,*,valid=None):
         """Use only actual reports in the half hour leading up to the selected reading."""
         async def read(role):
+            if valid is not None and not valid():return
             series,_=await self.night_readings(sources[role],max(start,stamp-timedelta(minutes=30)),stamp,context=True)
             if not series:return
             _,(state,attrs)=series[-1]
@@ -1808,7 +1899,7 @@ class SourceTools:
                 facts={'scope':scope,'single_exception_verified':False}
                 return result(facts,sources=[self.source('home_assistant',digest(facts))])
             service=getattr(self.container,'situational_intelligence',None)
-            special={'clarify_topic','thermal_check','today_events','away_events','events_since','opening_duration','energy_use','energy_prices','daily_brief',
+            special={'night_pattern','clarify_topic','thermal_check','today_events','away_events','events_since','opening_duration','energy_use','energy_prices','daily_brief',
                      'notice_reason','notice_window','notice_contact'}
             if (a!={'entity_handles':[]} or scope not in special|{'home_overview','recent_changes','bedtime_check','leaving_check','relax_check','routine_advice','lights_on','unknown_devices','exceptions','unfinished_devices'}
                     or not service or not service.policy.enabled):
@@ -1837,6 +1928,14 @@ class SourceTools:
                 if scope.startswith('notice_'):details=self.notice_facts(rows,scope,state.turn.get('house_context') or {})
                 elif scope=='daily_brief':details=await self.daily_brief(rows,permitted,now,service,mode)
                 elif scope=='energy_prices':details=await self.energy_prices(rows,now)
+                elif scope=='night_pattern':
+                    def access():
+                        self.require_household()
+                        active=getattr(self.container,'stewardship',None)
+                        latest=active.current_mode(self.owner.now().astimezone(ZONE)) if active else None
+                        return (service is self.container.situational_intelligence and service.policy.enabled
+                                and permitted<=self.allowed.difference(latest.excluded_entities if latest else ()))
+                    details=await self.night_pattern(rows,now,state.turn['night_pattern'],access=access)
                 elif scope=='thermal_check':details=await self.thermal_facts(rows,now,service,state)
                 elif scope=='energy_use':details=await self.electricity_use(rows,now)
                 elif (scope=='away_events' and stewardship and stewardship.policy.enabled and

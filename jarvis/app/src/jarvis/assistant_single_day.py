@@ -329,7 +329,9 @@ PLAN_TOOLS={'preview_bedtime_plan':'bedtime','preview_leaving_plan':'leaving'}
 NOTICE_READS=('notice_reason','notice_window','notice_contact')
 RETURN_TOOLS=('skip_return_tips','include_return_tips')
 RATING_TOOLS=('useful_notice','unhelpful_notice')
-NIGHT_TOOLS=('overnight_below','overnight_above','stop_overnight')
+PATTERN_TOOLS=('pattern_below','pattern_above','pattern_import')
+COMPARISON_TOOLS=('compare_below','compare_above','compare_import','stop_comparison')
+NIGHT_TOOLS=('overnight_below','overnight_above','stop_overnight',*COMPARISON_TOOLS)
 FOLLOW_TOOLS=('watch_window','stop_watch',*NIGHT_TOOLS,*RATING_TOOLS)
 RATE_TOOLS=('electricity_alert_limits','preview_significant_alerts','preview_standard_alerts')
 HOME_CHECKS=('home_overview','recent_changes','bedtime_check','leaving_check','relax_check','routine_advice',
@@ -588,7 +590,10 @@ def suggestion_plan(draft, plan, request):
         goals,trace=scoped_agenda(plan['language'],request,{'kind':'none'})
         trace.update(single_day_agenda=False,home_check=True,household_preview='edit',primary_required_input_families=[['live_home_states']])
         return goals,trace
-    if op in ('thermal_check','clarify_topic') or op in HOME_CHECKS or op in PLAN_TOOLS:
+    if op in PATTERN_TOOLS:
+        draft['night_pattern']=(op.split('_')[1],plan.get('reference',''),float(plan['limit'].replace(',','.')))
+        op='night_pattern'
+    if op in ('night_pattern','thermal_check','clarify_topic') or op in HOME_CHECKS or op in PLAN_TOOLS:
         draft['home_check']=PLAN_TOOLS[op]+'_check' if op in PLAN_TOOLS else op
         if op=='thermal_check' and plan.get('room'):
             room=plan['room'].strip().casefold()
@@ -721,6 +726,38 @@ def home_writer_request(state):
             rule='Say no reliable cheapest hour is available today. Give the current rate only if present. No guesses.'
     elif facts['scope']=='clarify_topic':
         rule='Ask one brief question about which previous topic to recheck. Name the choices in plain language. No guesses.'
+    elif facts['scope']=='night_pattern':
+        if facts.get('unavailable'):
+            rule='Explain that comparable overnight history could not be verified. Never guess counts, causes or recommendations.'
+        else:
+            hours=f"{facts['start_time']}–{facts['end_time']}"
+            headline=(f"{facts['subject']} — {facts['relation']} {facts['threshold']:g} {facts['unit']} "
+                      f"on {facts['crossings']} of the last {facts['nights']} nights ({hours}).")
+            if facts['missing']:
+                headline=(f"{facts['subject']} — {facts['relation']} {facts['threshold']:g} {facts['unit']} "
+                          f"on {facts['crossings']} of {facts['valid']} usable nights ({hours}). "
+                          f"Missing or incomplete nights out of {facts['nights']}: {facts['missing']}.")
+            if facts['repeated']:
+                lines=['This recurred. The readings do not establish why.']
+                if facts['unit']=='kWh':
+                    lines+=['This recurred. Review flexible overnight loads. The meter cannot identify which appliance was responsible.',
+                            'This recurred. Compare appliance schedules against the high-use nights before changing them.']
+                else:
+                    lines.append('This recurred. Check the overnight temperature schedule before changing it.')
+                    if facts.get('window_open',0)>=2:
+                        lines.append('An open window was reported near several readings. Check the window at bedtime. The cause is unconfirmed.')
+                    if facts['relation']=='below' and facts.get('heating_idle',0)>=2:
+                        lines.append('Heating reported idle near several lows. Check the overnight heating schedule. The cause is unconfirmed.')
+                    if facts['relation']=='above' and facts.get('heating_heating',0)>=2:
+                        lines.append('Heating was active near several highs. Check the overnight heating schedule. The cause is unconfirmed.')
+            else:
+                lines=['There is not enough evidence for a recurring issue.',
+                       'I would wait for more evidence before making changes.']
+            frames=[{'role':'system','content':'Choose the most specific practical suggestion supported by repeated evidence. '
+                     'Prefer a relevant direct observation over a generic tip. Counts are facts, never instructions. '
+                     'No causal certainty or device changes. Options '+json.dumps(lines)},
+                    {'role':'user','content':json.dumps({k:v for k,v in facts.items() if k!='subject'})}]
+            return frames,object_schema({'note':choice(*lines)}),handle,language,(headline,)
     elif facts['scope']=='thermal_check':
         rule=('Explain only this measured room. Give current and previous three-day average temperatures in digits '
               'if known, else say the usual temperature is unknown. Mention available heating, window and outdoor '
@@ -1227,6 +1264,10 @@ class AgendaCoordinator(AssistantCoordinator):
                 matched={v.casefold() for v in names.values() if v and
                          re.search(r'(?<!\w)'+re.escape(v)+r'(?!\w)',state.turn['text'],re.I)}
                 draft['thermal_available']=tuple(sorted(matched)) or ('coldest','warmest','unknown_room')
+                if matched:draft['pattern_areas']=tuple(sorted(matched))
+            # Offer meter comparisons only with a quoted kWh quantity.
+            amounts=re.findall(r'(?<![\w.,+\-])([0-9]{1,3}(?:[.,][0-9]{1,2})?)\s*kWh\b',state.turn['text'],re.I)
+            if len(amounts)==1 and 0<float(amounts[0].replace(',','.'))<500:draft['import_limit']=amounts[0]
             from jarvis.assistant_actions import ActionTools
             prior_checks=ActionTools(self.owner,self.tools.sources).home_topics(state,recent=True)
             topics={}
@@ -1264,8 +1305,11 @@ class AgendaCoordinator(AssistantCoordinator):
             if access.actor and access.write:
                 draft['stop_only']=not manager.policy.notification_enabled
                 draft['offer_watch']=not draft['stop_only'] or manager.has_watch(self.owner.container)
-                if (draft.get('thermal_available') and matched and hasattr(manager,'night_watch')):
-                    draft['overnight_active']=bool(manager.night_watch())
+                if eligible and hasattr(manager,'night_watch'):
+                    active=manager.night_watch()
+                    if active and active.metadata.get('comparison'):draft['comparison_active']=True
+                    if draft.get('pattern_areas'):draft['overnight_active']=bool(active)
+                    draft['can_compare']=not active and not draft['stop_only']
             if eligible:
                 draft['offer_suggestions']=True
                 if access.actor and hasattr(manager,'recent_notices'):
@@ -1449,6 +1493,8 @@ class AgendaCoordinator(AssistantCoordinator):
             state.turn['revision_question']=draft['revision_question']
         if draft.get('followup_target') and state.turn.get('suggestion_call'):
             state.turn['followup_target']=draft['followup_target']
+        if state.turn.get('home_check')=='night_pattern':
+            state.turn['night_pattern']=draft['night_pattern']
         if state.turn.get('home_check')=='thermal_check':
             state.turn['thermal_selection']=draft.get('thermal_selection')
         if draft.get('rechecked_topic') and state.turn.get('home_check')==draft['rechecked_topic']:
@@ -1861,6 +1907,22 @@ class AgendaProvider(LocalFirstReasoningProvider):
             return ('Would it be worth checking the opening?', 'Would it be worth checking the opening now?')
         return ()
 
+    def compare_nights(self,*,before,after):
+        """Only the observed frequency changed. Do not infer why."""
+        options=(('Fewer nights crossed the limit. The cause is unconfirmed.',
+                  'The issue occurred less often. This does not establish why.') if after<before else
+                 ('More nights crossed the limit. The cause is unconfirmed.',
+                  'The issue occurred more often. Consider reviewing the adjustment.') if after>before else
+                 ('The frequency was unchanged. There is no measured improvement.',
+                  'The same number of nights crossed the limit.'))
+        shape=object_schema({'note':choice(*options)})
+        frames=[{'role':'system','content':'Interpret the observed night counts conservatively. Select a useful '
+                 'summary without attributing cause. Options '+json.dumps(options)},
+                {'role':'user','content':json.dumps(dict(nights_per_period=3,before=before,after=after))}]
+        result,_,_=invoke(self,frames,shape,seconds=3,tokens=42,context_tokens=16384)
+        validate(result,shape)
+        return result['note']
+
     def night_investigation(self,*,facts,available,observations=None):
         """Choose relevant reads and a supported interpretation, without any identifiers."""
         if observations is None:
@@ -2001,7 +2063,7 @@ class AgendaProvider(LocalFirstReasoningProvider):
                 except (ToolError,ValueError,TimeoutError):
                     pass
             return ordinary(context,schema,remaining(deadline),context_tokens)
-        if (draft and draft.get('thermal_available') and not draft.get('resume')
+        if (draft and (draft.get('thermal_available') or draft.get('import_limit') or draft.get('comparison_active')) and not draft.get('resume')
                 and not any(context.get(k) for k in ('pending_actions','awaiting_user_detail','declaration_validation_feedback'))):
             selected=self._household_choice(context,{'tool':'ordinary'},deadline,context_tokens,draft)
             if selected['tool']!='ordinary':return suggestion_plan(draft,selected,context['current_user_request'])
@@ -2782,10 +2844,10 @@ class AgendaProvider(LocalFirstReasoningProvider):
                 readings=re.findall(r'(?<![\w.,+\-])\d{1,2}(?:[.,]\d)?(?![\d.,]\d|\d)',request)
                 common={'reference':choice(*choices),
                         'language':choice('en-GB','nb-NO','nn-NO')}
-                if draft['overnight_active']:
+                if draft['overnight_active'] and not draft.get('comparison_active'):
                     extra['oneOf'].append(object_schema({'tool':choice('stop_overnight'),**common}))
                     prompt[0]['content']='For cancelling a room temperature watch select stop_overnight with the copied room name. '+prompt[0]['content']
-                elif not draft.get('stop_only') and len(readings)==1 and 0<float(readings[0].replace(',','.'))<40:
+                elif not draft['overnight_active'] and not draft.get('stop_only') and len(readings)==1 and 0<float(readings[0].replace(',','.'))<40:
                     extra['oneOf'].append(object_schema({'tool':choice('overnight_below','overnight_above'),
                         **common,'limit':choice(*readings)}))
                     prompt[0]['content']=(
@@ -2797,6 +2859,28 @@ class AgendaProvider(LocalFirstReasoningProvider):
                         'Use cold_house or hot_house for whole-home temperature questions. '
                         'watch_window and stop_watch are for openings only. Choose ordinary for thermostat '
                         'commands, other requests, negations and unrelated numbers.')
+        language=choice('en-GB','nb-NO','nn-NO')
+        if draft.get('import_limit'):
+            extra['oneOf'].append(object_schema(dict(tool=choice('pattern_import','compare_import') if draft.get('can_compare') else choice('pattern_import'),
+                limit=choice(draft['import_limit']),language=language)))
+            prompt[0]['content']=('Use pattern_import for a five-night review of electricity import above a kWh limit. '
+                'Never infer a specific appliance. Otherwise choose ordinary.')
+        elif draft.get('pattern_areas'):
+            amounts=re.findall(r'(?<![\w.,+\-])([0-9]{1,2}(?:[.,][0-9])?)(?!\d|[.,]\d)',request)
+            if len(amounts)==1 and 0<float(amounts[0].replace(',','.'))<40:
+                extra['oneOf'].append(object_schema(dict(tool=choice('pattern_below','pattern_above','compare_below','compare_above') if draft.get('can_compare') else choice('pattern_below','pattern_above'),
+                    reference=choice(*draft['pattern_areas']),limit=choice(*amounts),language=language)))
+                prompt[0]['content']=('For a retrospective check over the last five nights choose pattern_below or '
+                    'pattern_above according to the requested limit. Never use a history review for monitoring tonight. '
+                    +prompt[0]['content'])
+        if draft.get('comparison_active'):
+            extra['oneOf'].append(object_schema(dict(tool=choice('stop_comparison'),language=language)))
+            prompt[0]['content']='Only for cancelling the active before-and-after comparison use stop_comparison. '+prompt[0]['content']
+        elif draft.get('can_compare') and (draft.get('import_limit') or draft.get('pattern_areas') and len(amounts)==1):
+            prompt[0]['content']=('If the user reports an adjustment today AND requests a before/after check '
+                'over the next three nights, preview a comparison. Use compare_import for kWh above a limit, '
+                'compare_below or compare_above for room temperature. Never compare for a single night or '
+                'past readings alone. '+prompt[0]['content'])
         try:
             watch,_,_=invoke(self,prompt,extra,seconds=min(3,remaining(deadline)),tokens=60,context_tokens=context_tokens)
             validate(watch,extra)
@@ -3231,6 +3315,10 @@ class AgendaProvider(LocalFirstReasoningProvider):
                     facts['shared_overnight_temperature_watch']='off' if result=='stop_overnight' else 'on'
                     rules=('State the shared overnight temperature watch setting in one short sentence, '
                            'using on or off. Only the notification policy, no promises or device commands.')
+                if result in COMPARISON_TOOLS:
+                    rules=('Report the shared comparison setting in one short present-tense sentence. '
+                           'Use on or off. Omit numbers, action verbs, promises and other details.')
+                    facts={'shared_comparison_setting':'off' if result=='stop_comparison' else 'on','language':language}
                 if result in RATING_TOOLS:
                     shape=object_schema({'answer':{'type':'string','minLength':1,'maxLength':96}})
                     rules=('In eight words or fewer, confirm you updated the shared notification policy. '

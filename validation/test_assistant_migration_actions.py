@@ -1043,6 +1043,99 @@ class OperationTests(unittest.IsolatedAsyncioTestCase):
         for i,row in enumerate(slots):row['price']=0.75 if i==14 else 1.5
         self.assertIn('electricity',await offers())
 
+    async def test_overnight_five_night_patterns_and_gaps(self):
+        from datetime import timedelta
+        from jarvis.assistant_sources import ZONE
+        reader=self.tools.sources
+        now=datetime(2026,12,15,12,tzinfo=ZONE)
+        days=[now.date()-timedelta(days=i) for i in range(5)]
+        key='sensor.tibber_meter_consumption'
+        row=dict(entity_id=key,attributes=dict(device_class='energy',state_class='total_increasing',unit_of_measurement='kWh'))
+        async def archived(keys,start,end,*,include_attributes):
+            self.assertEqual([key],keys)
+            day=end.astimezone(ZONE).date()
+            amount=2 if day in days[:3] else 1
+            series=[dict(entity_id=key,state=str(100+i*amount),attributes=row['attributes'],
+                         last_changed=(start+timedelta(hours=i,minutes=1)).isoformat()) for i in range(10)]
+            if day in missing:del series[2]
+            if day in reset:series[-1]['state']='1'
+            return [series]
+        self.f.client.get_targeted_history=archived
+        missing,reset=set(),set()
+        async def check():return await reader.night_pattern([row],now,('import','',9),access=lambda:True)
+        facts=await check()
+        self.assertEqual((facts['crossings'],facts['valid'],facts['repeated']),(3,5,True))
+        missing.add(days[0])
+        reset.add(days[1])
+        facts=await check()
+        self.assertEqual((facts['crossings'],facts['valid'],facts['repeated']),(1,3,False))
+        self.assertEqual(await reader.night_pattern([row,row],now,('import','',9),access=lambda:True),dict(unavailable=True))
+        with self.assertRaises(ValueError):await reader.night_series(key,[days[0]]*3,'import',9)
+        self.assertEqual(await reader.night_series(key,[datetime(2026,10,25).date()],'import',9),[None])
+
+    async def test_overnight_recheck_access_before_followup_history(self):
+        from datetime import timedelta
+        from unittest.mock import patch
+        reader=self.tools.sources
+        now=datetime(2026,12,15,12,tzinfo=timezone.utc)
+        room=('study','Study',{'room':'sensor.study','window':'binary_sensor.window'})
+        for failure in ('revoked','reassigned','during_clues','during_series'):
+            permitted=True
+            binding=room
+            reads=[]
+            async def history(key,start,end,*,context=False):
+                nonlocal permitted
+                reads.append(key)
+                if (context and failure=='during_clues') or failure=='during_series':permitted=False
+                return ([(start+timedelta(minutes=20),15)],False) if not context else ([],True)
+            original=reader.night_series
+            async def series(*args,**kwargs):
+                nonlocal permitted,binding
+                results=await original(*args,**kwargs)
+                if failure=='revoked':permitted=False
+                if failure=='reassigned':binding=None
+                return results
+            with patch.object(reader,'night_room',side_effect=lambda *args:binding), \
+                    patch.object(reader,'night_series',side_effect=series), \
+                    patch.object(reader,'night_readings',side_effect=history):
+                result=await reader.night_pattern([],now,('below','Study',17),access=lambda:permitted)
+            self.assertEqual(result,dict(unavailable=True))
+            self.assertEqual(reads.count('binary_sensor.window'),int(failure=='during_clues'))
+            if failure=='during_series':self.assertLessEqual(len(reads),2)
+
+    async def test_overnight_early_change_overlaps_prior_night(self):
+        from datetime import timedelta
+        from jarvis.assistant_sources import ZONE
+        from jarvis.proactive.manager import ProactiveAssistanceManager
+        early_change=datetime(2026,12,12,3,tzinfo=ZONE)
+        approval=early_change.replace(hour=19)
+        now=(approval+timedelta(days=3)).replace(hour=8)
+        manager=ProactiveAssistanceManager(None,None,None,clock=lambda:now)
+        reader=SimpleNamespace(night_series=AsyncMock(return_value=[(True,None)]*3+[(False,None)]*3))
+        record=SimpleNamespace(source_ids=('sensor.room',),metadata=dict(direction='below',limit=17))
+        owner=SimpleNamespace(foreground=False,coordinator=SimpleNamespace(inferences=0,
+            inference_slots=SimpleNamespace(locked=lambda:False),inference=AsyncMock(return_value='Fewer nights.')))
+        text=await manager._comparison_summary(reader,record,'Study',now,owner,lambda t:True)
+        days=reader.night_series.await_args.args[1]
+        start,end=self.tools.sources.night_bounds(days[2])
+        self.assertTrue(start<early_change<end<approval)
+        self.assertIn('Before approval (nights ending 10 Dec–12 Dec) 3 of 3',text)
+        self.assertIn('After approval (13 Dec–15 Dec) 0 of 3',text)
+        self.assertNotIn('before the reported adjustment',text.casefold())
+
+    async def test_overnight_insufficient_comparison_is_not_improvement(self):
+        from datetime import timedelta
+        from jarvis.proactive.manager import ProactiveAssistanceManager
+        now=datetime(2026,12,15,11,tzinfo=timezone.utc)
+        manager=ProactiveAssistanceManager(None,None,None,clock=lambda:now)
+        reader=SimpleNamespace(night_series=AsyncMock(return_value=[(True,None)]*3+[None]+[(False,None)]*2))
+        record=SimpleNamespace(source_ids=('sensor.room',),metadata=dict(direction='below',limit=17),expires_at=now+timedelta(hours=6))
+        async def compare():return await manager._comparison_summary(reader,record,'Study',now,None,lambda t:True)
+        self.assertIn('Incomplete',await compare())
+        self.assertEqual(len(set(reader.night_series.await_args.args[1])),6)
+        reader.night_series.side_effect=TimeoutError
+        self.assertIsNone(await compare())
+
     async def test_overnight_history_skips_recorder_carry_in_and_marks_gaps(self):
         from datetime import timedelta
         key='sensor.study_temp'
@@ -1090,6 +1183,9 @@ class OperationTests(unittest.IsolatedAsyncioTestCase):
         topo._registry[key]={'area_id':'study'}
         rows=[dict(entity_id=key,state='18',last_updated=now.isoformat(),
                    attributes=dict(device_class='temperature',unit_of_measurement='°C'))]
+        _,preview=manager.review_night(reader,rows,dict(value='compare_below',reference='Study',limit='17'))
+        self.assertIn('relative to approval',preview)
+        self.assertIn('may overlap',preview)
         request=dict(value='overnight_below',reference='Study',limit='17')
         details,summary=manager.review_night(reader,rows,request)
         self.assertIn('shared',summary)

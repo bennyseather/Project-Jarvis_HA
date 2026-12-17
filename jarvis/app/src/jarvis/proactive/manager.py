@@ -420,8 +420,24 @@ class ProactiveAssistanceManager:
         allowed=self._permitted(reader.container,now,stopping=True)
         current=self.night_watch()
         ref=request['reference'].strip()
-        if not ref:return
+        if request['value']=='stop_comparison':
+            if (not current or not current.metadata.get('comparison')
+                    or not set(current.source_ids)<=allowed):return
+            meta=current.metadata
+            if meta['direction']=='import':
+                topic='electricity import'
+            else:
+                names=reader.container.situational_intelligence._assembler._area_names
+                topic=next((v for k,v in names.items() if self.night_label(k,v)==meta['label']),None)
+                if not topic:return
+            unit='kWh' if meta['direction']=='import' else '°C'
+            relation='below' if meta['direction']=='below' else 'above'
+            return (dict(overnight='stop',comparison=True,previous=current.created_at.isoformat()),
+                    f'Stop the shared three-night {topic} comparison '
+                    f"({relation} {meta['limit']:g} {unit}). No device changes.")
+        if not ref and request['value']!='compare_import':return
         if request['value']=='stop_overnight':
+            if current and current.metadata.get('comparison'):return
             if not current or current.source_ids[0] not in allowed:return
             areas=reader.container.situational_intelligence._assembler._area_names
             for area,name in areas.items():
@@ -431,20 +447,40 @@ class ProactiveAssistanceManager:
             return
         if current or not self.policy.notification_enabled:return
         permitted=[r for r in rows if r.get('entity_id') in allowed]
-        room=reader.night_room(permitted,now,ref)
-        if not room:return
-        area,name,sources=room
+        comparison=request['value'].startswith('compare_')
+        energy=request['value']=='compare_import'
+        if energy:
+            meters=reader.import_meters(permitted)
+            if len(meters)!=1:return
+            area,name,sources=None,'Electricity import',{'room':meters[0]}
+        else:
+            room=reader.night_room(permitted,now,ref)
+            if not room:return
+            area,name,sources=room
+            if comparison:sources={'room':sources['room']}
         key=sources['room']
         if any(self._store.is_suppressed('insight:'+key+suffix) for suffix in ('',':overnight')):return
         row=next(r for r in permitted if r['entity_id']==key)
         value=row['attributes'].get('current_temperature') if key.startswith('climate.') else row['state']
         stamp=reader.instant(row.get('last_reported') or row.get('last_updated') or row.get('last_changed'))
-        if (not stamp or not timedelta(0)<=now-stamp<=timedelta(hours=1) or reader.degrees(value) is None
-                or row['state'] in ('unknown','unavailable')):return
+        if (not stamp or not timedelta(0)<=now-stamp<=timedelta(hours=1)
+                or row['state'] in ('unknown','unavailable') or not energy and reader.degrees(value) is None):return
         limit=float(request['limit'].replace(',','.'))
-        direction=request['value'].removeprefix('overnight_')
-        if direction not in ('above','below') or not 0<limit<40:return
+        direction=request['value'].split('_',1)[1]
+        if not 0<limit<(500 if energy else 40) or direction not in ('above','below','import'):return
         local=now.astimezone(ZONE)
+        if comparison:
+            if not 7<=local.hour<22:return
+            end=local.replace(hour=7,minute=5,second=0,microsecond=0)+timedelta(days=3)
+            details=dict(overnight=direction,label=self.night_label(area,name),sources=sources,
+                         limit=limit,end=end.astimezone(timezone.utc).isoformat(),comparison=True)
+            unit='kWh' if energy else '°C'
+            relation='below' if direction=='below' else 'above'
+            return details,(f'{name} — count nights {relation} {limit:g} {unit} from 22:00 to 07:00 Oslo time. '
+                            f'Compare the last 3 nights with the next 3 relative to approval. '
+                            f'An early change today may overlap the first period. '
+                            f'One shared report after {end:%d %b %H:%M}. No device changes.')
+
         start=local.replace(hour=22,minute=0,second=0,microsecond=0)
         if local.hour<7:start-=timedelta(days=1)
         end=start+timedelta(hours=9)
@@ -455,7 +491,7 @@ class ProactiveAssistanceManager:
                         f'{end:%d %b %H:%M} Oslo time. Review available window, heating and weather history. '
                         'One shared Home Assistant report after quiet hours. No device changes.')
 
-    def update_night(self,overnight,*,previous=None,label=None,sources=None,limit=None,end=None):
+    def update_night(self,overnight,*,previous=None,label=None,sources=None,limit=None,end=None,comparison=False):
         from jarvis.models.proactive import ProactiveSuggestionKind
         now=self._clock()
         current=self.night_watch()
@@ -468,20 +504,19 @@ class ProactiveAssistanceManager:
         until=datetime.fromisoformat(end)
         if current or not now<until or not self.policy.notification_enabled:return False
         subject='insight:'+sources['room']+':overnight'
+        topic='three-night comparison' if comparison else 'overnight temperature check'
         candidate=ProactiveCandidate(ProactiveSuggestionKind.ATTENTION,subject,
-            'Overnight temperature check.', 'A shared overnight temperature check was requested.',1.0,
+            topic.capitalize()+'.',f'A shared {topic} was requested.',1.0,
             tuple(dict.fromkeys(sources.values())))
         if not self.policy.permits_candidate(candidate,suppressed=self._store.is_suppressed(subject)):return False
         record=replace(self._suggestion(candidate,None,now),expires_at=until+timedelta(hours=6),
-            metadata=dict(kind='overnight',direction=overnight,label=label,sources=sources,limit=limit,end=end))
+            metadata=dict(kind='overnight',comparison=comparison,direction=overnight,label=label,sources=sources,limit=limit,end=end))
         self._advice.pop(subject,None)
         self._night_report=None
         self._store.upsert(record)
         return self.night_watch()==record
 
     async def _check_night(self,reader,rows,now):
-        from jarvis.assistant_sources import ZONE
-        from jarvis.assistant_single_day import coordinator_for
         record=self.night_watch(delivered=True)
         if not record or not self.policy.notification_enabled:
             self._night_report=None
@@ -499,9 +534,12 @@ class ProactiveAssistanceManager:
                     and not self._store.is_suppressed('insight:'+sources['room']))
         if not authorized(now):return
         names=container.situational_intelligence._assembler._area_names
-        name=next((v for k,v in names.items() if self.night_label(k,v)==meta['label']),None)
+        energy=meta['direction']=='import'
+        name='Electricity import' if energy else next((v for k,v in names.items() if self.night_label(k,v)==meta['label']),None)
         if not name:return
         def verified_sources(items,at):
+            if energy:
+                return sources if reader.import_meters(items)==[sources['room']] else None
             room=reader.night_room(items,at,name)
             if (not room or self.night_label(*room[:2])!=meta['label']
                     or room[2].get('room')!=sources['room']):return
@@ -517,6 +555,67 @@ class ProactiveAssistanceManager:
         if 'notification' in record.delivered_channels:return
         # Defer the entire investigation while interactive work is active.
         if owner.foreground or owner.clock()-owner.last_activity<10:return
+        if meta.get('comparison'):
+            summary=await self._comparison_summary(reader,record,name,end,owner,valid)
+        else:
+            summary=await self._night_summary(reader,record,name,end,owner,valid,available_sources,now)
+        if not summary:return
+        import asyncio
+        if not valid(self._clock()):return
+        latest=await asyncio.wait_for(container.home_assistant.get_states_isolated(),3)
+        at=self._clock()
+        allowed=self._permitted(container,at)
+        current=[r for r in latest if r.get('entity_id') in allowed]
+        if (valid(at) and verified_sources(current,at)==available_sources
+                and not owner.foreground and timedelta(0)<=at-now<=timedelta(seconds=25)):
+            self._night_report=(cache_key,summary)
+            self._show_advice(record,container,at,summary)
+
+    async def _comparison_summary(self,reader,record,name,end,owner,valid):
+        from jarvis.assistant_single_day import coordinator_for
+        from jarvis.assistant_sources import ZONE
+        meta=record.metadata
+        direction=meta['direction']
+        limit=meta['limit']
+        last=end.astimezone(ZONE).date()
+        days=[last-timedelta(days=n) for n in range(5,-1,-1)]
+        import asyncio
+        try:
+            series=await asyncio.wait_for(reader.night_series(record.source_ids[0],days,direction,limit,
+                valid=lambda:valid(self._clock())),9)
+        except TimeoutError:
+            if self._clock()<record.expires_at-timedelta(minutes=30):return
+            return f'{name} — history unavailable. I could not verify a before-and-after result.'
+        if not valid(self._clock()):return
+        relation='below' if direction=='below' else 'above'
+        unit='kWh' if direction=='import' else '°C'
+        heading=f'{name} — nights {relation} {limit:g} {unit} (22:00–07:00).'
+        if None in series:
+            return heading+' Incomplete readings. I cannot verify a change across all six nights.'
+        before=sum(hit for hit,_ in series[:3])
+        after=sum(hit for hit,_ in series[3:])
+        counts=(f' Before approval (nights ending {days[0]:%d %b}–{days[2]:%d %b}) {before} of 3. '
+                f'After approval ({days[3]:%d %b}–{days[5]:%d %b}) {after} of 3.')
+        if not hasattr(owner,'coordinator'):owner.coordinator=coordinator_for(owner)
+        coordinator=owner.coordinator
+        def interpret():
+            if not owner.background.slot.acquire(blocking=False):return
+            try:
+                if not owner.foreground and owner.clock()-owner.last_activity>=10:
+                    return owner.provider.compare_nights(before=before,after=after)
+            finally:owner.background.slot.release()
+        if owner.foreground or coordinator.inferences or coordinator.inference_slots.locked():return
+        try:line=await coordinator.inference(interpret)
+        except (OSError,RuntimeError,TimeoutError,ValueError):
+            if self._clock()<end+timedelta(minutes=30):return
+            line='A change in frequency alone cannot establish cause.'
+        if line:return heading+counts+' '+line
+
+    async def _night_summary(self,reader,record,name,end,owner,valid,available_sources,now):
+        from jarvis.assistant_sources import ZONE
+        from jarvis.assistant_single_day import coordinator_for
+        meta=record.metadata
+        sources=meta['sources']
         start=max(record.created_at,(end.astimezone(ZONE)-timedelta(hours=9)).astimezone(timezone.utc))
         readings,gaps=await reader.night_readings(sources['room'],start,end)
         if not valid(self._clock()):return
@@ -557,16 +656,7 @@ class ProactiveAssistanceManager:
                     if now<end+timedelta(minutes=30):return
                     line=None
                 summary+=' '+(line or 'The available readings do not establish a cause.')
-        import asyncio
-        if not valid(self._clock()):return
-        latest=await asyncio.wait_for(container.home_assistant.get_states_isolated(),3)
-        at=self._clock()
-        allowed=self._permitted(container,at)
-        current=[r for r in latest if r.get('entity_id') in allowed]
-        if (valid(at) and verified_sources(current,at)==available_sources
-                and not owner.foreground and timedelta(0)<=at-now<=timedelta(seconds=25)):
-            self._night_report=(cache_key,summary)
-            self._show_advice(record,container,at,summary)
+        return summary
 
     def has_watch(self,container):
         allowed=self._permitted(container,self._clock(),stopping=True)

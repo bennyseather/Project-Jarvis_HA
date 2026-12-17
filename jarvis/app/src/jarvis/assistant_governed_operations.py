@@ -625,6 +625,13 @@ def admission_focus(operation,proposal):
             'the wording of a single reply does not request a saved change.')
     if operation=='assistant_settings' and proposal.get('operation')=='preview_change':
         if proposal.get('setting')=='household_followup':
+            if proposal.get('value')=='stop_comparison':
+                return 'Preview stopping the active overnight comparison only on explicit request to cancel it.'
+            if proposal.get('value') in ('compare_below','compare_above','compare_import'):
+                return ('Preview a three-night follow-up only. Require an adjustment reported today and a request '
+                        'to compare the next three nights with previous nights using the specified threshold. '
+                        'Degrees default to Celsius. compare_import means above a kWh limit. Reject incompatible '
+                        'times, directions, units or targets, mere questions about the past and requests to change devices.')
             if proposal.get('value') in ('overnight_above','overnight_below','stop_overnight'):
                 if proposal['value']=='stop_overnight':
                     return 'The proposed effect is to stop an existing overnight temperature watch. Accept an explicit command to stop monitoring this room temperature. Reject new watches, device changes or unrelated cancellations.'

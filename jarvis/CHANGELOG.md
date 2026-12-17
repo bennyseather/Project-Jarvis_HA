@@ -1,3 +1,7 @@
+## 0.45.208
+
+- Review five nights of room temperature or electricity import and approve a three-night follow-up to compare results after a reported adjustment.
+
 ## 0.45.207
 
 - Approve a one-night room temperature check, investigate possible contributors using permitted history and receive one shared morning report.

@@ -1343,7 +1343,8 @@ class ActionTools:
             if not saved:raise ToolError('setting_changed','The notification setting changed. Please review again.')
             result_data={'setting':payload['request']['value']}
             if 'overnight' in details:
-                result_data['shared_overnight_temperature_watch']='off' if details['overnight']=='stop' else 'on'
+                setting='shared_three_night_comparison' if details.get('comparison') else 'shared_overnight_temperature_watch'
+                result_data[setting]='off' if details['overnight']=='stop' else 'on'
             out=self.receipt(state,'assistant_policy_changed',result_data)
         elif kind=='electricity_alerts':
             if not manager._store.save_rate_preference(payload['mode'],payload['revision']):
@@ -1603,7 +1604,7 @@ class ActionTools:
             if not preview:raise ToolError('notice_unavailable','Choose a recent unrated household suggestion.')
             return preview
         rows=await asyncio.wait_for(self.container.home_assistant.get_states_isolated(),3)
-        if request['value'] in ('overnight_above','overnight_below','stop_overnight'):
+        if request['value'] in ('overnight_above','overnight_below','stop_overnight','compare_above','compare_below','compare_import','stop_comparison'):
             self.sources.require_household()
             review=manager.review_night(self.sources,rows,request)
             if not review:
