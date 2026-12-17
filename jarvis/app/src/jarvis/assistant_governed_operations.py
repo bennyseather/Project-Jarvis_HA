@@ -556,6 +556,14 @@ def admission_focus(operation,proposal):
         return ('A preview only. A current statement of going to bed or leaving home now requests a suggestion '
                 'for this goal even without a device command. Approval comes later. Reject a status question, '
                 'a named room, exclusions, conditions, hypothetical, future, negative or unrelated requests.')
+    if operation=='home_action' and proposal.get('preview_only') and proposal.get('heating_room'):
+        return ('One heating plan with a three-night comparison was just offered. Require a direct request '
+                'to preview or apply that plan, including by reference. Separate approval follows. '
+                'Reject a different room, different target, conditional, negative, unrelated or mixed requests.')
+    if operation=='action_cancel' and proposal.get('reviewed_kind')=='heat':
+        return ('The user was just asked for approval of one heating preview. A standalone No or '
+                'an explicit rejection means requested for discarding this proposal. This is a refusal of approval, '
+                'not negation of cancellation. No device change. Reject conditions, questions or revisions.')
     if operation=='home_action' and proposal.get('preview_only') and proposal.get('reported_lights_to_turn_off'):
         return ('The user has just seen these lights reported on. Match a direct request to switch them off. '
                 'A reference to ones or those can select the reported lights by room or floor. Require every '

@@ -1791,6 +1791,112 @@ class SourceTools:
         findings=await asyncio.gather(*(check(*pair) for pair in selected.values()))
         return max((r for r in findings if r and r[1]()),key=lambda r:'previous' in r[0],default=None)
 
+    async def forecast_low(self,rows,key,now):
+        """Require one Celsius forecast sample per real hour of the local night."""
+        row=next((r for r in rows if r['entity_id']==key),{})
+        if (row.get('state') in (None,'unknown','unavailable')
+                or row.get('attributes',{}).get('temperature_unit')!='°C'):return
+        start,end=self.night_bounds(now.date()+timedelta(days=1))
+        try:
+            response=await asyncio.wait_for(self.container.home_assistant.call_service_response(
+                'weather','get_forecasts',{'entity_id':key,'type':'hourly'}),1.5)
+            samples={}
+            for item in response[key]['forecast']:
+                stamp=self.instant(item.get('datetime'))
+                if not stamp or not start<=stamp<end:continue
+                if stamp in samples:return
+                value=self.degrees(item.get('temperature'),outside=True)
+                if value is None:return
+                samples[stamp]=value
+            if sorted(samples)==[start+timedelta(hours=i) for i in range((end-start)//timedelta(hours=1))]:
+                return min(samples.values())
+        except (OSError,RuntimeError,TimeoutError,TypeError,AttributeError,KeyError,ValueError):
+            return
+
+    def heating_binding(self,rows,now,name):
+        """Rebuild the exact permitted state without waiting on history or forecasts."""
+        room=self.night_room(rows,now,name)
+        if not room:return
+        area,label,sources=room
+        topology=self.container.situational_intelligence._assembler
+        if sources.get('heating') not in topology._actions:return
+        by_id={r['entity_id']:r for r in rows}
+        heater=by_id[sources['heating']]
+        sensor=by_id[sources['room']]
+        windows=sorted((e.entity_id,e.state) for e in topology.assemble(rows,captured_at=now).entities
+                       if e.area_id==area and e.domain=='binary_sensor' and e.attributes.get('device_class')=='window')
+        if heater['state']!='heat' or any(v!='off' for _,v in windows):return
+        for row in (heater,sensor):
+            stamp=self.instant(row.get('last_reported') or row.get('last_updated') or row.get('last_changed'))
+            if not stamp or not timedelta(0)<=now-stamp<=timedelta(hours=1):return
+        return digest([area,label,sources,windows,sensor['state'],sensor['attributes'].get('current_temperature'),
+                       heater['state'],heater['attributes'].get('temperature'),heater.get('last_updated')])
+
+    async def heating_outlook(self,rows,now,query,*,access):
+        _,reference,limit=query
+        missing={'unavailable':True}
+        room=self.night_room(rows,now,reference)
+        if not room or not 7<=now.hour<22 or not 0<limit<40:return missing,None
+        area,name,sources=room
+        key=sources['room']
+        by_id={r['entity_id']:r for r in rows}
+        current=by_id[key]
+        def fresh(row):
+            stamp=self.instant(row.get('last_reported') or row.get('last_updated') or row.get('last_changed'))
+            return (stamp and timedelta(0)<=now-stamp<=timedelta(hours=1)
+                    and row['state'] not in ('unknown','unavailable'))
+        reading=self.degrees(current['attributes'].get('current_temperature') if key.startswith('climate.') else current['state'])
+        if reading is None or not fresh(current):return missing,None
+        def valid():
+            return access() and self.night_room(rows,now,reference)==room
+        days=[now.date()-timedelta(days=i) for i in range(5)]
+        try:
+            series,low,prices=await asyncio.wait_for(asyncio.gather(
+                self.night_series(key,days,'below',limit,valid=valid),
+                self.forecast_low(rows,sources.get('weather'),now),self.energy_prices(rows,now)),3)
+        except (TimeoutError,OSError,RuntimeError):return missing,None
+        if low is None or not valid() or any(v is None for v in series):return missing,None
+        facts=dict(subject=name,minimum=limit,room_now=reading,outside_low=low,
+                   below_last_five=sum(bool(v[0]) for v in series),local_time=now.strftime('%H:%M'))
+        if 'current_NOK_per_kWh' in prices:facts['current_price']=prices['current_NOK_per_kWh']
+        offer=prices.get('cheapest_remaining_hour_today')
+        if offer and offer['start']<='21:00' and offer['start']>facts['local_time'] and offer['mean_NOK_per_kWh']<facts['current_price']:
+            facts.update(cheaper_at=offer['start'],cheaper_price=offer['mean_NOK_per_kWh'])
+        manager=self.container.proactive_manager
+        if not manager.night_learning_allowed(self.container,key,now,area):
+            facts['advice_paused']=True
+            return facts,None
+        previous=manager.previous_nights(key,area,name,now)
+        if previous and previous['direction']=='below' and previous['limit']==limit:
+            facts['previous']=previous['result']
+        if 'heating' not in sources:return facts,None
+        heater=by_id[sources['heating']]
+        attrs=heater['attributes']
+        target=self.degrees(attrs.get('temperature'))
+        if heater['state']!='heat' or target is None or not fresh(heater):return facts,None
+        facts['setpoint']=target
+        topology=self.container.situational_intelligence._assembler
+        windows=[e for e in topology.assemble(rows,captured_at=now).entities
+                 if e.area_id==area and e.domain=='binary_sensor' and e.attributes.get('device_class')=='window']
+        if any(e.state!='off' for e in windows):
+            facts['window_not_closed']=True
+            return facts,None
+        # One explicit minimum, only a modest rise in an already heated room.
+        if (reading>limit or not 16<=limit<=23 or not 0<limit-target<=2 or limit*2!=int(limit*2)
+                or heater['entity_id'] not in topology._actions or manager.night_watch()
+                or not manager.policy.notification_enabled or not current_calendar_access.get().write
+                or heater.get('last_updated') is None):return facts,None
+        request=dict(value='compare_below',reference=name,limit=str(limit),adjustment='heating')
+        review=manager.review_night(self,rows,request)
+        if not review or review[0].get('adjustment')!='heating':return facts,None
+        binding=self.heating_binding(rows,now,name)
+        if not binding:return facts,None
+        facts['preview_available']=True
+        plan=dict(binding=binding,room=name,heater=heater['entity_id'],target=limit,old=target,source=key,
+                  version=digest([sources,area,heater.get('last_updated'),attrs.get('temperature'),{k:v for k,v in facts.items() if k!='local_time'},review]),
+                  comparison=review[0],report=review[1].removesuffix(' No device changes.'))
+        return facts,plan
+
     async def night_pattern(self,rows,now,query,*,access):
         direction,reference,limit=query
         energy=direction=='import'
@@ -2034,7 +2140,7 @@ class SourceTools:
                 facts={'scope':scope,'single_exception_verified':False}
                 return result(facts,sources=[self.source('home_assistant',digest(facts))])
             service=getattr(self.container,'situational_intelligence',None)
-            special={'night_pattern','inspect_overnight','explain_overnight','clarify_topic','thermal_check','today_events','away_events','events_since','opening_duration','energy_use','energy_prices','daily_brief',
+            special={'heating_outlook','night_pattern','inspect_overnight','explain_overnight','clarify_topic','thermal_check','today_events','away_events','events_since','opening_duration','energy_use','energy_prices','daily_brief',
                      'notice_reason','notice_window','notice_contact'}
             if (a!={'entity_handles':[]} or scope not in special|{'home_overview','recent_changes','bedtime_check','leaving_check','relax_check','routine_advice','lights_on','unknown_devices','exceptions','unfinished_devices'}
                     or not service or not service.policy.enabled):
@@ -2072,14 +2178,19 @@ class SourceTools:
                     details={'observation':request['observation']}
                 elif scope=='daily_brief':details=await self.daily_brief(rows,permitted,now,service,mode)
                 elif scope=='energy_prices':details=await self.energy_prices(rows,now)
-                elif scope=='night_pattern':
+                elif scope in ('heating_outlook','night_pattern'):
                     def access():
                         self.require_household()
                         active=getattr(self.container,'stewardship',None)
                         latest=active.current_mode(self.owner.now().astimezone(ZONE)) if active else None
                         return (service is self.container.situational_intelligence and service.policy.enabled
                                 and permitted<=self.allowed.difference(latest.excluded_entities if latest else ()))
-                    details=await self.night_pattern(rows,now,state.turn['night_pattern'],access=access)
+                    if scope=='heating_outlook':
+                        details,heat=await self.heating_outlook(rows,now,state.turn['night_pattern'],access=access)
+                        if heat and not mode:state.turn['heat_option']=heat
+                        else:details.pop('preview_available',None)
+                    else:
+                        details=await self.night_pattern(rows,now,state.turn['night_pattern'],access=access)
                 elif scope=='thermal_check':details=await self.thermal_facts(rows,now,service,state)
                 elif scope=='energy_use':details=await self.electricity_use(rows,now)
                 elif (scope=='away_events' and stewardship and stewardship.policy.enabled and

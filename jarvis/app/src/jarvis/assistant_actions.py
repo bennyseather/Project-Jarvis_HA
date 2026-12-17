@@ -1019,11 +1019,79 @@ class ActionTools:
                 'status':'success' if len(verified)==len(check['targets']) else 'uncertain',
                 'automatic_retry':False}
 
+    @staticmethod
+    def heat_summary(plan):
+        return (f"{plan['room']} — raise the thermostat now from {plan['old']:g} to {plan['target']:g} °C once. "
+                "The target stays until changed by you or an existing schedule. "+plan['report'])
+
+    async def recheck_heat(self,state,plan):
+        from jarvis.assistant_sources import ZONE
+        from jarvis.models.home_assistant_gateway import HomeAssistantActionProposal
+        rows=await self.sources.checked_states(state)
+        now=self.owner.now().astimezone(ZONE)
+        allowed=self.sources.allowed
+        def valid():
+            access=current_calendar_access.get()
+            service=getattr(self.container,'stewardship',None)
+            return (access.actor and access.read and access.write and self.sources.allowed==allowed
+                    and self.container.situational_intelligence.policy.enabled and self.container.proactive_manager.policy.enabled
+                    and (not service or not service.store.active()))
+        if valid():
+            _,current=await self.sources.heating_outlook([r for r in rows if r['entity_id'] in allowed],
+                now,('below',plan['room'],plan['target']),access=valid)
+            if current==plan and valid():
+                latest=await self.sources.checked_states(state)
+                stamp=self.owner.now().astimezone(ZONE)
+                self.sources.require_household()
+                latest=[r for r in latest if r.get('entity_id') in allowed]
+                review=self.container.proactive_manager.review_night(self.sources,latest,dict(
+                    value='compare_below',reference=plan['room'],limit=str(plan['target']),adjustment='heating'))
+                if (not valid() or not review or review[0]!=plan['comparison']
+                        or self.sources.heating_binding(latest,stamp,plan['room'])!=plan['binding']):
+                    raise ToolError('selection_changed','The room changed. Review a fresh heating outlook.')
+                return HomeAssistantActionProposal('climate','set_temperature',(plan['heater'],),
+                                                   {'temperature':plan['target']},self.heat_summary(plan))
+        raise ToolError('selection_changed','Review a fresh heating outlook first.')
+
+    async def apply_heat(self,proposal,plan,token,state,reviewer):
+        gateway=self.container.home_assistant_action_gateway
+        verified=tracking=False
+        try:
+            sent=(await gateway.confirm(token,proposal) if token is not None else
+                  await gateway.execute_immediate(proposal,require_ack=True))
+            if (sent.get('status')=='success' and not sent.get('completion_pending') and not sent.get('failed')
+                    and (token is not None or plan['heater'] in sent.get('succeeded',()))):
+                for delay in (0,.25,.5):
+                    await asyncio.sleep(delay)
+                    rows=await asyncio.wait_for(self.container.home_assistant.get_states(),2)
+                    matches=[r for r in rows if r.get('entity_id')==plan['heater'] and r.get('state')=='heat']
+                    if (len(matches)==1 and matches[0]['attributes'].get('temperature')==plan['target']
+                            and plan['heater'] in self.sources.allowed):
+                        verified=True
+                        self.sources.require_household()
+                        manager=self.container.proactive_manager
+                        if (not current_calendar_access.get().write or reviewer!=self.reviewer(state)
+                                or not manager.policy.enabled or not self.container.situational_intelligence.policy.enabled
+                                or plan['source'] not in self.sources.allowed):break
+                        review=manager.review_night(self.sources,rows,dict(value='compare_below',
+                            reference=plan['room'],limit=str(plan['target']),adjustment='heating'))
+                        if review and review[0]==plan['comparison']:
+                            tracking=manager.update_night(**review[0])
+                        break
+        except Exception:
+            # A timed-out service may already have committed. Never resend it.
+            pass
+        return dict(status='success' if verified and tracking else 'uncertain',verified=verified,
+                    thermostat_target=plan['target'],comparison=bool(tracking),automatic_retry=False)
+
     def home_action_preflight(self, a, state):
         """Validate call arguments without admission, dispatch or effect tracking."""
         if not current_calendar_access.get().actor:
             raise ToolError('actor_required','A signed-in HA account is required',status='forbidden')
         entities=tuple(state.get(h,'entity') for h in a['entity_handles'])
+        if state.turn.get('heat_review') or any(p['payload'].get('heat') for p in state.pending.values()):
+            if not state.turn.get('heat_review') or state.turn['heat_review']!=a or state.pending:
+                raise ToolError('review_required','Review the exact heating plan first.',status='forbidden')
         if (state.turn.get('light_review') and state.turn['light_review']!=a
                 or not state.turn.get('light_review') and any(
                     any(p['payload'].get('light_review',{}).get(k) for k in ('goal','plan')) for p in state.pending.values())):
@@ -1033,6 +1101,9 @@ class ActionTools:
             if (plan or not state.turn.get('light_review') or a['domain']!='household'
                     or a['service']!='preview_preference' or a['service_data'] or entities!=(edit['item'][0],)):
                 raise ToolError('review_required','Review the preference first.',status='forbidden')
+        elif state.turn.get('heat_review'):
+            if entities!=(state.turn['heat_plan']['heater'],) or a['domain']!='household' or a['service']!='preview_heating':
+                raise ToolError('target_forbidden','Review the exact heating plan first.',status='forbidden')
         elif plan or a['domain']=='household':
             if (not plan or not state.turn.get('light_review') or a['domain']!='household'
                     or a['service']!='preview_'+plan['plan'] or a['service_data']
@@ -1053,6 +1124,14 @@ class ActionTools:
         if edit:=(state.turn.get('house_context') or {}).get('preference_edit'):
             return self.pending(state,'plan_preference',edit,
                                 self.preference_summary(edit['goal'],edit['item'],edit['period']))
+        if state.turn.get('heat_review'):
+            heat=state.turn['heat_plan']
+            proposal=await self.recheck_heat(state,heat)
+            decision=gateway.request(proposal)
+            if decision.get('status') not in ('immediate_action','requires_confirmation'):
+                raise ToolError('target_forbidden','Thermostat control is not available.',status='forbidden')
+            return self.pending(state,'home',dict(proposal=proposal,heat=heat,reviewer=self.reviewer(state),
+                token=decision.get('token'),preview={'changed':False,'room':heat['room'],'target':heat['target']}),self.heat_summary(heat))
         if a['domain']=='household':
             check=state.turn['house_context']['plan']
             summary=self.light_summary(check)
@@ -1194,6 +1273,14 @@ class ActionTools:
                 if not fresh or fresh['key']!=payload['key']:
                     raise ToolError('preference_changed','Review the current preference again before saving.')
             history=self.check_plan_preference(state,row,handle)
+        if kind=='home' and payload.get('heat'):
+            heat=payload['heat']
+            last=state.last_answer or {}
+            if (not last.get('host_review_displayed') or last.get('reviewed_pending_handles')!=[handle]
+                    or payload['reviewer']!=self.reviewer(state) or row['summary']!=self.heat_summary(heat)
+                    or await self.recheck_heat(state,heat)!=payload['proposal']
+                    or payload['reviewer']!=self.reviewer(state) or self.confirmation_preflight(a,state)!=row):
+                raise ToolError('review_required','Review a fresh heating plan first.')
         if kind=='home' and payload.get('light_review'):
             last=state.last_answer or {}
             if (not last.get('host_review_displayed') or last.get('reviewed_pending_handles')!=[handle]
@@ -1290,6 +1377,9 @@ class ActionTools:
                 if check.get('reasons'):
                     state.turn['explained_plan']=(check,payload['reviewer'])
             out=self.receipt(state,'home_action',done,status='confirmed' if done['status']=='success' else 'uncertain')
+        elif kind=='home' and payload.get('heat'):
+            done=await self.apply_heat(payload['proposal'],payload['heat'],payload['token'],state,payload['reviewer'])
+            out=self.home_receipt(state,payload['proposal'],done)
         elif kind=='home':
             self.mark_lock_dispatch_attempt(state,payload['proposal'])
             try:

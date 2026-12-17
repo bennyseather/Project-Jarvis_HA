@@ -1103,6 +1103,90 @@ class OperationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(store.night_control(scope,stamp),(False,0))
             finally:store.close()
 
+    async def test_heating_rechecks_room_after_history(self):
+        from jarvis.assistant_actions import ActionTools
+        from unittest.mock import AsyncMock, Mock
+        from types import SimpleNamespace
+        c=self.f.c
+        c.stewardship=None
+        c.situational_intelligence=SimpleNamespace(policy=SimpleNamespace(enabled=True))
+        c.proactive_manager=SimpleNamespace(policy=SimpleNamespace(enabled=True),review_night=Mock(return_value=({'limit':19},'')))
+        reader=self.tools.sources
+        c.proactive_allowed_entities=('climate.room',)
+        plan=dict(room='Study',target=19,heater='climate.room',old=18,binding='original',comparison={'limit':19})
+        live={'entity_id':'climate.room','state':'heat'}
+        async def during_history(*args,**kwargs):
+            live['state']='off'
+            return {},plan
+        reader.checked_states=AsyncMock(side_effect=lambda state:[dict(live)])
+        reader.heating_outlook=during_history
+        reader.heating_binding=lambda rows,*args:'original' if rows[0]['state']=='heat' else None
+        action=ActionTools(self.f.a,reader)
+        with calendar_scope(dict(actor='account',read=True,write=True)):
+            with self.assertRaises(ToolError) as caught:
+                await action.recheck_heat(self.state,plan)
+        self.assertEqual(caught.exception.code,'selection_changed')
+        self.assertEqual(reader.checked_states.await_count,2)
+        self.assertFalse(self.gate.calls)
+
+    async def test_heating_rechecks_sharing_before_tracking(self):
+        from jarvis.assistant_actions import ActionTools
+        from unittest.mock import AsyncMock,Mock,patch
+        from types import SimpleNamespace
+        c=self.f.c
+        c.proactive_allowed_entities=('climate.room',)
+        c.proactive_manager=Mock()
+        c.home_assistant_action_gateway=SimpleNamespace(execute_immediate=AsyncMock(
+            return_value=dict(status='success',succeeded=['climate.room'])))
+        shared=[True]
+        async def readback():
+            shared[0]=False
+            return [dict(entity_id='climate.room',state='heat',attributes={'temperature':19})]
+        self.f.client.get_states=readback
+        action=ActionTools(self.f.a,self.tools.sources)
+        with calendar_scope(dict(actor='account',read=True,write=True)),patch(
+                'jarvis.assistant_sources.shared_knowledge_enabled',side_effect=lambda profile:shared[0]):
+            report=await action.apply_heat(object(),dict(heater='climate.room',source='climate.room',target=19),
+                                           None,self.state,action.reviewer(self.state))
+        self.assertTrue(report['verified'])
+        self.assertFalse(report['comparison'])
+        c.proactive_manager.review_night.assert_not_called()
+        c.proactive_manager.update_night.assert_not_called()
+
+    async def test_heating_hourly_forecast_coverage(self):
+        from datetime import timedelta
+        from jarvis.assistant_sources import ZONE
+        from unittest.mock import AsyncMock
+        reader=self.tools.sources
+        now=datetime(2026,12,7,19,tzinfo=ZONE)
+        sample=[dict(datetime=(now+timedelta(hours=h)).isoformat(),temperature=5-h) for h in range(3,12)]
+        rows=[dict(entity_id='weather.home',state='cloudy',attributes=dict(temperature_unit='°C'))]
+        self.f.client.call_service_response=AsyncMock(return_value={'weather.home':{'forecast':sample}})
+        self.assertEqual(await reader.forecast_low(rows,'weather.home',now),-6)
+        sample.append(sample[0])
+        self.assertIsNone(await reader.forecast_low(rows,'weather.home',now))
+        sample.pop()
+        sample[0]['temperature']=float('nan')
+        self.assertIsNone(await reader.forecast_low(rows,'weather.home',now))
+        sample.pop(0)
+        self.assertIsNone(await reader.forecast_low(rows,'weather.home',now))
+
+    async def test_heating_acknowledgement_is_not_verification(self):
+        from jarvis.assistant_actions import ActionTools
+        from jarvis.models.home_assistant_gateway import HomeAssistantActionProposal
+        from unittest.mock import AsyncMock
+        from types import SimpleNamespace
+        proposal=HomeAssistantActionProposal('climate','set_temperature',('climate.room',),{'temperature':19},'Test')
+        action=ActionTools(self.f.a,self.tools.sources)
+        self.f.c.proactive_allowed_entities=('climate.room',)
+        self.f.c.home_assistant_action_gateway=SimpleNamespace(execute_immediate=AsyncMock(
+            return_value=dict(status='success',succeeded=['climate.room'])))
+        self.f.client.get_states=AsyncMock(return_value=[dict(entity_id='climate.room',state='heat',attributes={'temperature':18})])
+        result=await action.apply_heat(proposal,dict(heater='climate.room',target=19),None,self.state,None)
+        self.assertFalse(result['verified'] or result['comparison'] or result['automatic_retry'])
+        self.assertEqual(result['status'],'uncertain')
+        self.f.c.home_assistant_action_gateway.execute_immediate.assert_awaited_once_with(proposal,require_ack=True)
+
     async def test_overnight_pauses_survive_source_changes(self):
         from jarvis.proactive.store import SQLiteProactiveStore
         from jarvis.proactive.manager import ProactiveAssistanceManager

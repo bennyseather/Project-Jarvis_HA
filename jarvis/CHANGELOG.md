@@ -1,3 +1,7 @@
+## 0.45.211
+
+- Assess overnight cold risk, compare heating times and offer a confirmed thermostat adjustment with verified follow-up.
+
 ## 0.45.210
 
 - Explain overnight advice, review shared comparison results and preview disputes, forgetting and learning controls for one subject.

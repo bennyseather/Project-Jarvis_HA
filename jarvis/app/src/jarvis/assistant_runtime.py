@@ -793,6 +793,10 @@ class AssistantCoordinator:
                 proposal={'preview_only':True,'reported_lights_to_turn_off':[
                     dict(light=label,room=room,floor=floor) for _,label,room,floor in house['targets']],
                     'location':house['location']}
+            if name=='home_action' and state.turn.get('heat_review')==args:
+                plan=state.turn['heat_plan']
+                proposal=dict(preview_only=True,heating_room=plan['room'],thermostat_target=plan['target'],
+                              comparison_nights=3)
             if name=='home_action' and (edit:=(state.turn.get('house_context') or {}).get('preference_edit')):
                 proposal={'preview_only':True,'leave_on':edit['item'][1],'period':edit['period']}
                 if edit['period']=='tonight':proposal['plan']=edit['goal']
@@ -818,6 +822,8 @@ class AssistantCoordinator:
             if (pending and pending['kind']=='home' and pending['payload'].get('light_review')
                     and (state.last_answer or {}).get('reviewed_pending_handles')==[target]):
                 proposal.update(reviewed_kind='light_review',reviewed_change=pending['summary'])
+            if (pending and pending['payload'].get('heat') and (state.last_answer or {}).get('reviewed_pending_handles')==[target]):
+                proposal=dict(reviewed_kind='heat',effect='discard the one displayed pending proposal only')
             if (pending and pending['kind']=='routine_draft'
                     and (state.last_answer or {}).get('reviewed_pending_handles')==[target]):
                 proposal.update(reviewed_kind='routine_draft',reviewed_change=pending['summary'])
@@ -905,7 +911,8 @@ class AssistantCoordinator:
             cached[key]=await self.inference(checker,request=state.turn['text'],operation='household_suggestion' if plan_preview else 'lighting_suggestion' if preview else name,proposal=proposal,
                 recent_user_statements=[{'text':r['text'],'recorded_at':r['recorded_at']} for r in state.utterances[-5:-1]],
                 trusted_now=self.owner.now().astimezone(ZoneInfo('Europe/Oslo')).isoformat(),
-                operation_description='Review a change to the selected shared overnight learning record only.' if 'shared_overnight_subject' in proposal else
+                operation_description='Discard only this proposal. A standalone No is a request to discard it.' if name=='action_cancel' and proposal.get('reviewed_kind')=='heat' else
+                    'Review a change to the selected shared overnight learning record only.' if 'shared_overnight_subject' in proposal else
                     'Preview a shared comparison setting only. No device change.' if name=='assistant_settings' and proposal.get('value') in ('compare_above','compare_below','compare_import','stop_comparison') else
                     'Preview cancelling the overnight temperature watch only.' if name=='assistant_settings' and proposal.get('value')=='stop_overnight' else
                     'Preview only, one overnight room temperature check. No device action.' if name=='assistant_settings' and 'threshold_degrees' in proposal else
@@ -914,6 +921,7 @@ class AssistantCoordinator:
                     'Review a personal exception for future plans.' if plan_preview and proposal.get('period') else
                     'Keep this device on. Leave it out of the shutdown plan.' if plan_preview and proposal.get('leave_on') else
                     'Offer a household plan for review. No device action.' if plan_preview else
+                    'Offer the selected heating plan for review only.' if 'heating_room' in proposal else
                     'Preview switching off only the listed lights. Separate approval required.' if 'reported_lights_to_turn_off' in proposal else
                     'Offer one room lighting suggestion. No device action.' if preview else
                     definition['function']['description'] if definition else '',timeout_seconds=12)

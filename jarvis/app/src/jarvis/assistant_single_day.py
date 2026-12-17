@@ -598,13 +598,15 @@ def suggestion_plan(draft, plan, request):
         goals,trace=scoped_agenda(plan['language'],request,{'kind':'none'})
         trace.update(single_day_agenda=False,home_check=True,household_preview='edit',primary_required_input_families=[['live_home_states']])
         return goals,trace
+    if op=='heating_outlook':
+        draft['night_pattern']=('below',plan['reference'],float(plan['limit'].replace(',','.')))
     if op in PATTERN_TOOLS:
         draft['night_pattern']=(op.split('_')[1],plan.get('reference',''),float(plan['limit'].replace(',','.')))
         op='night_pattern'
     if op=='explain_overnight':
         ref,token=next(iter(draft['night_refs'].items()))
         draft['night_followup']=dict(reference=ref,token=token,observation=draft['night_observation'])
-    if op in ('night_pattern','inspect_overnight','explain_overnight','thermal_check','clarify_topic') or op in HOME_CHECKS or op in PLAN_TOOLS:
+    if op in ('heating_outlook','night_pattern','inspect_overnight','explain_overnight','thermal_check','clarify_topic') or op in HOME_CHECKS or op in PLAN_TOOLS:
         draft['home_check']=PLAN_TOOLS[op]+'_check' if op in PLAN_TOOLS else op
         if op=='thermal_check' and plan.get('room'):
             room=plan['room'].strip().casefold()
@@ -693,6 +695,40 @@ def night_advice(facts):
     return result,suggestions
 
 
+def heating_writer(facts,handle,language):
+    if facts.get('unavailable'):
+        options=['I can’t verify tonight’s forecast and five complete nights of room readings.',
+                 'I need a current reading, five complete nights and an hourly forecast before advising.']
+        return ([{'role':'system','content':'Explain the missing evidence in one sentence.'}],
+                object_schema({'answer':choice(*options)}),handle,language)
+    name,limit=facts['subject'],facts['minimum']
+    evidence=(f"{name} now {facts['room_now']:g} °C. Below {limit:g} °C on {facts['below_last_five']} of 5 nights. "
+              f"Forecast outdoor low {facts['outside_low']:g} °C.")
+    if 'setpoint' in facts:evidence+=f" Thermostat {facts['setpoint']:g} °C."
+    if 'current_price' in facts:evidence+=f" Now {facts['current_price']:g} NOK/kWh."
+    if 'cheaper_at' in facts:evidence+=f" At {facts['cheaper_at']} the hour averages {facts['cheaper_price']:g} NOK/kWh."
+    if 'previous' in facts:evidence+=' '+night_advice(facts)[0]
+    options={'observe':'Check the room again before bedtime. Nothing is scheduled.'}
+    if facts.get('advice_paused'):
+        options={'quiet':'Overnight advice is paused.'}
+    elif facts.get('window_not_closed'):
+        options={'window':'Check the window first. I can’t verify that it’s closed.'}
+    else:
+        if 'cheaper_at' in facts and facts['room_now']>limit:
+            options['later']=f"Recheck at {facts['cheaper_at']} before adjusting the heating. Nothing is scheduled."
+        if facts.get('preview_available'):
+            options['now']=f"Consider raising the thermostat to {limit:g} °C now. I can preview that change and a three-night comparison."
+        elif facts['room_now']<=limit:
+            options['manual']='Check the heating manually now. Automatic adjustment is unavailable for this plan.'
+    frames=[{'role':'system','content':'Assess tonight’s risk from the readings and forecast. Prioritise comfort '
+             'at or below minimum, choosing now or manual. If safely above, prefer later at a cheaper hour. '
+             'Avoid ineffective past changes. Choose advice from '+json.dumps(options)},
+            {'role':'user','content':json.dumps(facts)}]
+    shape=object_schema(dict(risk=choice('A drop is possible tonight.','There is a real risk of a drop tonight.',
+                                        'The risk looks low, but it’s uncertain.'),timing=choice(*options)))
+    return frames,shape,handle,language,evidence,options
+
+
 def home_writer_request(state):
     reads=state.turn.get('outcome_observations',[])
     if len(reads)!=1:return
@@ -704,6 +740,7 @@ def home_writer_request(state):
     language=state.turn['request_plan']['reply_language']
     rule=('In a short natural sentence describe only the observed issues and lights left on, naming devices and '
           'their present states. Skip empty categories. Avoid headings, actions and guarantees about the home.')
+    if facts['scope']=='heating_outlook':return heating_writer(facts,handle,language)
     if facts['scope'] in ('inspect_overnight','explain_overnight'):
         labels=[]
         if facts['scope']=='inspect_overnight':
@@ -1412,10 +1449,18 @@ class AgendaCoordinator(AssistantCoordinator):
             draft['bookmarks']=bookmark
             draft.setdefault('house_context',dict(previous='',lamps=[],places=[],partial=True,location=None,scope=''))
         state.turn['read_identity']=identity
+        heat=getattr(state,'heat_focus',None)
+        state.heat_focus=None
+        if (heat and heat['last'] is last and heat['identity']==identity and heat['actor']==access.actor
+                and access.read and access.write and heat['until']>self.owner.clock()
+                and not state.pending and not state.tasks and not state.awaiting):
+            draft['heat_offer']=heat['plan']
         focus=getattr(state,'night_focus',None)
         if (manager and access.actor and access.read and home and home.policy.enabled and manager.policy.enabled
                 and not state.pending and not state.awaiting and not state.tasks):
-            if eligible:draft['inspect_nights']=True
+            if eligible:
+                draft['inspect_nights']=True
+                draft['forecast_source']=any(k.startswith('weather.') for k in self.tools.sources.allowed)
             if (focus and focus['identity']==identity and focus['last'] is last and focus['until']>self.owner.clock()):
                 draft['night_refs']=focus['refs']
                 draft['night_observation']=focus['observation']
@@ -1494,10 +1539,11 @@ class AgendaCoordinator(AssistantCoordinator):
             draft['previous_prep'] = previous_prep
         reviewed = self.tools.confirmable_pending(state) if state.pending and current_calendar_access.get().write else []
         if len(reviewed)==1 and (state.pending[reviewed[0]]['kind'] in ('planning_report','routine_forget','routine_draft','plan_preference','electricity_alerts','household_followup','stewardship')
-                or (state.pending[reviewed[0]]['kind']=='home' and state.pending[reviewed[0]]['payload'].get('light_review'))):
+                or (state.pending[reviewed[0]]['kind']=='home' and (state.pending[reviewed[0]]['payload'].get('light_review') or state.pending[reviewed[0]]['payload'].get('heat')))):
             draft['reviewed_report']=reviewed[0]
             draft['review_kind']=state.pending[reviewed[0]]['kind']
             pending=state.pending[reviewed[0]]
+            if pending['payload'].get('heat'):draft['heat_pending']=True
             if pending['kind']=='household_followup' and 'visit' in pending['payload']['details']:
                 draft['return_setting']=True
             check=pending['payload'].get('light_review') or {}
@@ -1523,7 +1569,7 @@ class AgendaCoordinator(AssistantCoordinator):
             draft['unfinished']=unfinished
         focused = (eligible or resume or prior or previous_prep or any(draft.get(key) for key in (
             'reviewed_report','packing_offer','routine_refs','suggestion_ref','house_context',
-            'unfinished','reasons','resume_notice','return_ref')))
+            'unfinished','reasons','resume_notice','return_ref','heat_offer')))
         # An empty or coalesced agenda and a completed calculation may have
         # no reusable handles. A new request needs no old facts or authority.
         if (not focused and last and not last.get('clarification') and not state.pending
@@ -1614,7 +1660,7 @@ class AgendaCoordinator(AssistantCoordinator):
             state.turn['followup_target']=draft['followup_target']
         if state.turn.get('home_check')=='explain_overnight':
             state.turn['night_followup']=draft['night_followup']
-        if state.turn.get('home_check')=='night_pattern':
+        if state.turn.get('home_check') in ('night_pattern','heating_outlook'):
             state.turn['night_pattern']=draft['night_pattern']
         if state.turn.get('home_check')=='thermal_check':
             state.turn['thermal_selection']=draft.get('thermal_selection')
@@ -1622,6 +1668,10 @@ class AgendaCoordinator(AssistantCoordinator):
             state.turn['rechecked_topic']=draft['rechecked_topic']
         if state.turn.get('rechecked_topic') or state.turn.get('home_check')=='clarify_topic':
             state.turn['topic_version']=draft.get('topic_version')
+        if heat:=(state.turn.get('house_context') or {}).get('heat'):
+            state.turn['heat_plan']=heat
+            state.turn['heat_review']=dict(entity_handles=[state.handle('entity',heat['heater'])],
+                                           domain='household',service='preview_heating',service_data={})
         if targets:=(state.turn.get('house_context') or {}).get('targets'):
             state.turn['light_review']={'entity_handles':[state.handle('entity',row[0]) for row in targets],
                 'domain':'light','service':'turn_off','service_data':{}}
@@ -1686,6 +1736,11 @@ class AgendaCoordinator(AssistantCoordinator):
         bind_routine_followup(state.turn, last)
         delivery=state.turn.get('suggestion_delivery') or {}
         bind_night_followup(state,last,delivery,self.owner.clock())
+        if (delivery.get('heat_now') and last and not last.get('clarification') and state.turn.get('heat_option')
+                and delivery.get('handle') in last.get('evidence_handles',[])
+                and delivery.get('fingerprint')==digest(last.get('answer'))):
+            state.heat_focus=dict(last=last,identity=state.turn['read_identity'],actor=current_calendar_access.get().actor,
+                                  plan=state.turn['heat_option'],until=self.owner.clock()+300)
         if (last and not last.get('clarification') and state.turn.get('return_ref')
                 and delivery.get('handle') in last.get('evidence_handles',[])
                 and delivery.get('display_fingerprint')==digest(last.get('answer'))):
@@ -1748,6 +1803,11 @@ class AgendaCoordinator(AssistantCoordinator):
 
     def tool_context_options(self, state, exposed, text):
         options = super().tool_context_options(state, exposed, text)
+        if state.turn.get('heat_review'):
+            if 'home_action' in exposed and not state.effects:options['light_review']=state.turn['heat_review']
+            for key,p in state.pending.items():
+                if p['created_turn_id']==state.turn.get('id') and p['payload'].get('heat') and 'reply_with_sources' in exposed:
+                    options['routine_review']=(key,None,p['summary'],'en-GB','heat')
         if state.turn.get('light_review') and 'home_action' in exposed and not state.effects:
             options['light_review']=state.turn['light_review']
         if state.turn.get('light_review') and 'reply_with_sources' in exposed:
@@ -1834,6 +1894,7 @@ class AgendaCoordinator(AssistantCoordinator):
         cancelling=state.turn.get('cancel_routine')
         pending=cancelling or state.turn.get('confirm_report')
         if pending and current_calendar_access.get().write:
+            if state.pending.get(pending,{}).get('payload',{}).get('heat'):state.turn['heat_decision']=True
             if state.pending.get(pending,{}).get('kind')=='stewardship':
                 state.turn['mode_decision']=True
             if state.pending.get(pending,{}).get('kind')=='household_followup':
@@ -1877,6 +1938,12 @@ class AgendaCoordinator(AssistantCoordinator):
                                                 'brightness_saved' if receipt['result'].get('lighting') else
                                                 'night_saved' if receipt['result'].get('period')=='tonight' else 'preference_saved',
                                                 state.turn['request_plan']['reply_language'])
+                    return options
+                if state.turn.get('heat_decision') and receipt.get('status')=='confirmed':
+                    if receipt.get('effect')=='pending_cancelled':
+                        options['routine_receipt']=('heat_cancelled','en-GB',{})
+                    elif receipt.get('effect')=='home_action' and receipt['result'].get('comparison'):
+                        options['routine_receipt']=('heat_verified','en-GB',receipt['result'])
                     return options
                 if (state.turn.get('plan_decision') and receipt.get('effect')=='home_action'
                         and receipt.get('status') in ('confirmed','uncertain') and 'verified_off' in receipt['result']):
@@ -2149,6 +2216,21 @@ class AgendaProvider(LocalFirstReasoningProvider):
         ordinary = super().declare_user_goals
         draft = agenda_draft.get()
         request=context.get('current_user_request','')
+        if draft and draft.get('heat_offer') and not context.get('declaration_validation_feedback'):
+            frames=[{'role':'system','content':'One heating plan was offered. Choose preview_heat only for a direct '
+                     'request to preview or apply that plan now with the three-night comparison. Select ordinary '
+                     'for questions, revisions, conditions, refusals or extra tasks.'},
+                    {'role':'user','content':request}]
+            shape=object_schema({'tool':choice('ordinary','preview_heat')})
+            selected,_,_=invoke(self,frames,shape,seconds=min(3,remaining(deadline)),tokens=20,context_tokens=context_tokens)
+            validate(selected,shape)
+            if selected['tool']=='preview_heat':
+                draft['house_context']={'heat':draft['heat_offer']}
+                goals,trace=scoped_agenda('en-GB',request,{'kind':'none'})
+                goals['goals'][0].update(work_need='governed_operation',evidence_need='operation_results')
+                trace.update(single_day_agenda=False,house_context=True,primary_required_input_families=[[]],
+                             primary_governed_choices=['home_command'])
+                return goals,trace
         if draft and draft.get('night_refs') and not context.get('declaration_validation_feedback'):
             refs=draft['night_refs']
             allowed=['ordinary','inspect_overnight']
@@ -2364,6 +2446,7 @@ class AgendaProvider(LocalFirstReasoningProvider):
                    'household_followup':'shared household notification policy change',
                    'plan_preference':'request to remember a personal exception for future plans (save only)',
                    'home':'reviewed lights-off proposal','planning_report':'dated preparation update'}[kind]
+            if draft.get('heat_pending'):topic='one-room thermostat adjustment and three-night comparison'
             if draft.get('return_setting'):topic='shared return briefing tips preference change'
             if draft.get('plan_review'):topic='reviewed household plan'
             rule=('Choose action_cancel when the user says no or asks to cancel this proposal. Choose ordinary for revisions, questions, ambiguity or additional tasks.'
@@ -3018,6 +3101,13 @@ class AgendaProvider(LocalFirstReasoningProvider):
                 prompt[0]['content']=('For a retrospective check over the last five nights choose pattern_below or '
                     'pattern_above according to the requested limit. Never use a history review for monitoring tonight. '
                     +prompt[0]['content'])
+                if draft.get('forecast_source') and len(draft['pattern_areas'])==1:
+                    extra['oneOf'].append(object_schema(dict(tool=choice('heating_outlook'),
+                        reference=choice(*draft['pattern_areas']),limit=choice(*amounts),language=choice('en-GB'))))
+                    prompt[0]['content']+=(' Use heating_outlook for a prediction of falling below the given minimum '
+                        'tonight or a heating plan based on that minimum. Only for a temperature in Celsius. '
+                        'Use overnight_below to actually watch tonight, pattern_below for past nights, '
+                        'compare_below for a three-night comparison after a change.')
         if draft.get('comparison_active'):
             extra['oneOf'].append(object_schema(dict(tool=choice('stop_comparison'),language=language)))
             prompt[0]['content']='Only for cancelling the active before-and-after comparison use stop_comparison. '+prompt[0]['content']
@@ -3390,6 +3480,7 @@ class AgendaProvider(LocalFirstReasoningProvider):
             if routine_review:
                 handle,evidence,summary,language,kind=routine_review[:5]
                 action=('create a disabled automation draft for the pattern' if kind=='routine_draft' else 'forget the learned pattern')
+                if kind=='heat':action='adjust the thermostat and start a shared three-night comparison'
                 if kind=='home':action='turn off the lights in the exact list'
                 if kind=='stewardship':action='apply this plan'
                 if kind=='room':action='apply the proposed brightness to the listed lights'
@@ -3530,6 +3621,13 @@ class AgendaProvider(LocalFirstReasoningProvider):
                 facts={'receipt':result,'language':language}
                 rules=('Acknowledge only that the personal preference was saved for future plans. No actions.' if result=='preference_saved'
                        else 'Acknowledge that the preference was not saved. No actions.')
+            if routine_done and result in ('heat_verified','heat_cancelled'):
+                facts={'receipt':result,'language':language,'details':routine_receipt[2]}
+                if result=='heat_cancelled':
+                    shape=object_schema(dict(answer=choice('Proposal cancelled.','I cancelled the pending proposal.')))
+                rules=('Acknowledge only cancellation of the pending proposal.' if result=='heat_cancelled' else
+                       'State the verified thermostat target in degrees and that the three-night comparison is on. '
+                       'Never say the room reached the target or predict the outcome.')
             if routine_done and result in ('room_verified','room_cancelled'):
                 facts={'receipt':result,'language':language,'reviewed':routine_receipt[2]}
                 rules=('Acknowledge cancellation only. Nothing changed.' if result=='room_cancelled' else
@@ -3568,7 +3666,11 @@ class AgendaProvider(LocalFirstReasoningProvider):
                 advice=reply.get('check_window','').strip() if writer is home_writer else ''
                 if advice:reply['answer']=reply['answer'].strip()+' '+advice
                 has_night_tip=writer is home_writer and len(writer)==5 and 'tip' in reply
-                if writer is home_writer and len(writer)==5:
+                if writer is home_writer and len(writer)==6:
+                    timing=reply['timing']
+                    if suggestion_delivery is not None:suggestion_delivery['heat_now']=timing=='now'
+                    reply={'answer':' '.join((writer[4],reply['risk'],writer[5][timing]))}
+                elif writer is home_writer and len(writer)==5:
                     lines=([reply['answer'].strip(),*writer[4],reply['tip']] if 'tip' in reply else
                            [*writer[4],reply['note'].strip()] if 'note' in reply else
                            [reply['intro'].strip(),', '.join(writer[4])])
