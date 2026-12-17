@@ -1337,9 +1337,14 @@ class ActionTools:
                 saved=service.policy.enabled and service.store.update_tips(details,service._clock())
             elif 'notice' in details:
                 saved=manager._store.save_rating(**details,now=manager._clock().timestamp())
+            elif 'overnight' in details:
+                saved=manager.update_night(**details)
             else:saved=manager.update_watch(**details)
             if not saved:raise ToolError('setting_changed','The notification setting changed. Please review again.')
-            out=self.receipt(state,'assistant_policy_changed',{'setting':payload['request']['value']})
+            result_data={'setting':payload['request']['value']}
+            if 'overnight' in details:
+                result_data['shared_overnight_temperature_watch']='off' if details['overnight']=='stop' else 'on'
+            out=self.receipt(state,'assistant_policy_changed',result_data)
         elif kind=='electricity_alerts':
             if not manager._store.save_rate_preference(payload['mode'],payload['revision']):
                 raise ToolError('setting_changed','The electricity preference changed. Please review again.')
@@ -1598,6 +1603,12 @@ class ActionTools:
             if not preview:raise ToolError('notice_unavailable','Choose a recent unrated household suggestion.')
             return preview
         rows=await asyncio.wait_for(self.container.home_assistant.get_states_isolated(),3)
+        if request['value'] in ('overnight_above','overnight_below','stop_overnight'):
+            self.sources.require_household()
+            review=manager.review_night(self.sources,rows,request)
+            if not review:
+                raise ToolError('watch_unavailable','Use one named indoor room with a verified temperature source and only one overnight check at a time.')
+            return review
         allowed=manager._permitted(self.container,manager._clock(),stopping=request['value']=='stop_watch')
         rows=[r for r in rows if r.get('entity_id') in allowed]
         names=self.sources.opening_rows(rows)

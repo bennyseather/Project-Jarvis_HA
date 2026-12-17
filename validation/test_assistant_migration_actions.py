@@ -1043,6 +1043,125 @@ class OperationTests(unittest.IsolatedAsyncioTestCase):
         for i,row in enumerate(slots):row['price']=0.75 if i==14 else 1.5
         self.assertIn('electricity',await offers())
 
+    async def test_overnight_history_skips_recorder_carry_in_and_marks_gaps(self):
+        from datetime import timedelta
+        key='sensor.study_temp'
+        start=datetime(2026,12,15,21,tzinfo=timezone.utc)
+        async def history(keys,a,b,*,include_attributes):
+            self.assertEqual(keys,[key])
+            self.assertTrue(include_attributes)
+            return [[dict(entity_id=key,state=value,last_updated=(a+timedelta(minutes=i)).isoformat(),
+                          attributes=dict(unit_of_measurement=unit)) for i,value,unit in samples]]
+        self.f.client.get_targeted_history=history
+        samples=[(0,'1','°C'),(20,'17','°C'),(33,'unavailable','°C'),(39,'15','°F'),(64,'17.2','°C')]
+        async def read():return await self.tools.sources.night_readings(key,start,start+timedelta(hours=2))
+        readings,gaps=await read()
+        self.assertTrue(gaps)
+        self.assertEqual([v for t,v in readings],[17,17.2])
+        samples=samples[1:2]+samples[-1:]
+        self.assertFalse((await read())[1])
+        samples[1]=(90,'17','°C')
+        self.assertTrue((await read())[1])
+        samples.append((121,'15','°C'))
+        self.assertEqual(await read(),([],True))
+
+    async def test_overnight_consent_and_recovery(self):
+        from datetime import timedelta
+        from jarvis.proactive.manager import ProactiveAssistanceManager
+        from jarvis.proactive.policy import ProactiveAssistancePolicy
+        from jarvis.proactive.store import SQLiteProactiveStore
+        from jarvis.assistant_sources import ZONE
+        now=datetime(2026,10,24,21,tzinfo=ZONE)
+        clock=lambda:now
+        store=SQLiteProactiveStore(':memory:')
+        self.addCleanup(store.close)
+        def setup():
+            manager=ProactiveAssistanceManager(store,ProactiveAssistancePolicy(),None,clock=clock)
+            manager._permitted=lambda *a,**k:allowed
+            return manager
+        manager=setup()
+        reader=self.tools.sources
+        home_fixture(self.f.c,self.addCleanup,clock,self.f.client)
+        topo=self.f.c.situational_intelligence._assembler
+        key='sensor.study_temp'
+        allowed={key}
+        topo._reads=topo._reads|allowed
+        topo._area_names['study']='Study'
+        topo._registry[key]={'area_id':'study'}
+        rows=[dict(entity_id=key,state='18',last_updated=now.isoformat(),
+                   attributes=dict(device_class='temperature',unit_of_measurement='°C'))]
+        request=dict(value='overnight_below',reference='Study',limit='17')
+        details,summary=manager.review_night(reader,rows,request)
+        self.assertIn('shared',summary)
+        self.assertIn('07:00',summary)
+        self.assertFalse(manager.night_watch())
+        self.assertTrue(manager.update_night(**details))
+        self.assertFalse(manager.update_night(**details))
+        manager=setup()
+        self.assertFalse(manager.pending())
+        record=manager.night_watch()
+        self.assertEqual(datetime.fromisoformat(record.metadata['end'])-now,timedelta(hours=11))
+        self.assertNotIn('Study',json.dumps(record.metadata))
+        allowed.clear()
+        self.assertFalse(manager.review_night(reader,rows,request))
+        allowed.add(key)
+        cancel,_=manager.review_night(reader,rows,dict(value='stop_overnight',reference='Study'))
+        self.assertFalse(manager.update_night(overnight='stop',previous='wrong'))
+        self.assertTrue(manager.update_night(**cancel))
+        self.assertFalse(manager.night_watch())
+
+    async def test_overnight_report_revalidates_room_before_delivery(self):
+        from datetime import timedelta
+        from jarvis.proactive.manager import ProactiveAssistanceManager
+        from jarvis.proactive.policy import ProactiveAssistancePolicy
+        from jarvis.proactive.store import SQLiteProactiveStore
+        from jarvis.assistant_sources import ZONE
+        now=datetime(2026,12,15,21,tzinfo=ZONE)
+        clock=lambda:now
+        store=SQLiteProactiveStore(':memory:')
+        self.addCleanup(store.close)
+        manager=ProactiveAssistanceManager(store,ProactiveAssistancePolicy(),None,clock=clock)
+        reader=self.tools.sources
+        home_fixture(self.f.c,self.addCleanup,clock,self.f.client)
+        topo=self.f.c.situational_intelligence._assembler
+        key='sensor.study_temp'
+        window='binary_sensor.study'
+        allowed={key,window}
+        manager._permitted=lambda *a,**k:allowed
+        topo._reads=topo._reads|allowed
+        topo._area_names.update(study='Study',hall='Hall')
+        for k in allowed:topo._registry[k]={'area_id':'study'}
+        rows=[dict(entity_id=key,state='18',last_updated=now.isoformat(),
+                   attributes=dict(device_class='temperature',unit_of_measurement='°C')),
+              dict(entity_id=window,state='off',attributes=dict(device_class='window'))]
+        details,_=manager.review_night(reader,rows,dict(value='overnight_above',reference='Study',limit='22'))
+        self.assertTrue(manager.update_night(**details))
+        now+=timedelta(hours=11)
+        record=manager.night_watch()
+        self.f.c.companion=SimpleNamespace(foreground=True,clock=lambda:60,last_activity=0)
+        self.f.client.get_states_isolated=AsyncMock(return_value=rows)
+        self.f.client.get_targeted_history=AsyncMock()
+        await manager._check_night(reader,rows,now)
+        self.f.client.get_targeted_history.assert_not_awaited()
+        self.f.c.companion.foreground=False
+        manager._night_report=((record.created_at,details['sources']),'Old window clue')
+        topo._registry[window]['area_id']='hall'
+        async def history(*a,**kw):return []
+        self.f.client.get_targeted_history=history
+        await manager._check_night(reader,rows,now)
+        report,=manager.pending()
+        self.assertIn('No reliable',report.message)
+        self.assertNotIn('Old window clue',report.message)
+        self.assertNotIn('window',manager._night_report[0][1])
+        manager._night_report=None
+        manager._advice={}
+        async def move(*a,**kw):
+            topo._registry[key]['area_id']='hall'
+            return []
+        self.f.client.get_targeted_history=move
+        await manager._check_night(reader,rows,now)
+        self.assertFalse(manager.pending())
+
     async def test_meter_compares_observed_hours_only(self):
         from datetime import timedelta
         reader=self.tools.sources

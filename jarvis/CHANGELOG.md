@@ -1,3 +1,7 @@
+## 0.45.207
+
+- Approve a one-night room temperature check, investigate possible contributors using permitted history and receive one shared morning report.
+
 ## 0.45.206
 
 - Compare hourly electricity import with recent matching hours, investigate possible contributors and follow up when a reported spike clears.

@@ -862,6 +862,14 @@ class AssistantCoordinator:
                 from jarvis.assistant_actions import ActionTools
                 _,record=ActionTools(self.owner,self.tools.sources).legacy_record(entry['value'])
                 proposal['memory_target']={'quote':record.content}
+        if (name=='assistant_settings' and args.get('setting')=='household_followup'
+                and args.get('value') in ('overnight_above','overnight_below','stop_overnight')
+                and state.turn.get('suggestion_call')==args):
+            target=state.turn['followup_target']
+            proposal.update(preview_only=True,room=target['reference'])
+            if args['value']=='stop_overnight':
+                proposal['effect']='stop monitoring the room temperature overnight'
+            else:proposal['threshold_degrees']=target['limit']
         if name=='stewardship' and state.turn.get('mode_call')==args:
             proposal.update(preview_only=True)
             if args.get('operation')=='cancel':
@@ -878,7 +886,9 @@ class AssistantCoordinator:
             cached[key]=await self.inference(checker,request=state.turn['text'],operation='household_suggestion' if plan_preview else 'lighting_suggestion' if preview else name,proposal=proposal,
                 recent_user_statements=[{'text':r['text'],'recorded_at':r['recorded_at']} for r in state.utterances[-5:-1]],
                 trusted_now=self.owner.now().astimezone(ZoneInfo('Europe/Oslo')).isoformat(),
-                operation_description='Review a possible household mode. No activation, cancellation or device action.' if name=='stewardship' and proposal.get('preview_only') else
+                operation_description='Preview cancelling the overnight temperature watch only.' if name=='assistant_settings' and proposal.get('value')=='stop_overnight' else
+                    'Preview only, one overnight room temperature check. No device action.' if name=='assistant_settings' and 'threshold_degrees' in proposal else
+                    'Review a possible household mode. No activation, cancellation or device action.' if name=='stewardship' and proposal.get('preview_only') else
                     'One learned routine was shown for removal. Require a matching prior removal request and an unconditional current confirmation. Reject changed targets, conditions, doubts or questions. No device or automation changes.' if proposal.get('reviewed_kind')=='routine_forget' else
                     'Review a personal exception for future plans.' if plan_preview and proposal.get('period') else
                     'Keep this device on. Leave it out of the shutdown plan.' if plan_preview and proposal.get('leave_on') else

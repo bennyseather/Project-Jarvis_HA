@@ -329,7 +329,8 @@ PLAN_TOOLS={'preview_bedtime_plan':'bedtime','preview_leaving_plan':'leaving'}
 NOTICE_READS=('notice_reason','notice_window','notice_contact')
 RETURN_TOOLS=('skip_return_tips','include_return_tips')
 RATING_TOOLS=('useful_notice','unhelpful_notice')
-FOLLOW_TOOLS=('watch_window','stop_watch',*RATING_TOOLS)
+NIGHT_TOOLS=('overnight_below','overnight_above','stop_overnight')
+FOLLOW_TOOLS=('watch_window','stop_watch',*NIGHT_TOOLS,*RATING_TOOLS)
 RATE_TOOLS=('electricity_alert_limits','preview_significant_alerts','preview_standard_alerts')
 HOME_CHECKS=('home_overview','recent_changes','bedtime_check','leaving_check','relax_check','routine_advice',
              'today_events','away_events','opening_duration','events_since','energy_prices','energy_use','daily_brief')
@@ -547,6 +548,8 @@ def suggestion_plan(draft, plan, request):
             raise ValueError('Unknown window reference')
         tokens=(draft['return_ref'],) if op in RETURN_TOOLS else draft.get('notices',())
         draft['followup_target']={'reference':ref,'token':tokens[0] if len(tokens)==1 else None}
+        if op in NIGHT_TOOLS:
+            draft['followup_target']['limit']=plan.get('limit')
         draft['suggestion_call']=dict(operation='preview_change',setting='household_followup',value=op)
         goals,trace=scoped_agenda(plan['language'],request,{'kind':'none'})
         goals['goals'][0].update(work_need='governed_operation',evidence_need='operation_results')
@@ -1261,6 +1264,8 @@ class AgendaCoordinator(AssistantCoordinator):
             if access.actor and access.write:
                 draft['stop_only']=not manager.policy.notification_enabled
                 draft['offer_watch']=not draft['stop_only'] or manager.has_watch(self.owner.container)
+                if (draft.get('thermal_available') and matched and hasattr(manager,'night_watch')):
+                    draft['overnight_active']=bool(manager.night_watch())
             if eligible:
                 draft['offer_suggestions']=True
                 if access.actor and hasattr(manager,'recent_notices'):
@@ -1855,6 +1860,33 @@ class AgendaProvider(LocalFirstReasoningProvider):
         if kind in ('rain','unusual'):
             return ('Would it be worth checking the opening?', 'Would it be worth checking the opening now?')
         return ()
+
+    def night_investigation(self,*,facts,available,observations=None):
+        """Choose relevant reads and a supported interpretation, without any identifiers."""
+        if observations is None:
+            shape=object_schema({name:choice('read','skip') for name in available})
+            rule=('Choose which available history to read to investigate the threshold crossing. '
+                  'Consider the window, heating and outdoor weather where relevant. No device changes.')
+        else:
+            lines=['The recorded readings alone do not establish a cause.']
+            below=facts['direction']=='below'
+            for item in observations:
+                if item=='window_open':
+                    lines.append('A window reported open within the preceding half hour. It may have contributed.')
+                elif item=='heating_idle' and below:
+                    lines.append('Heating reported idle within the preceding half hour. That may have contributed.')
+                elif item=='heating_heating' and not below:
+                    lines.append('Heating was active within the preceding half hour. It may have contributed.')
+                elif isinstance(item,tuple) and (item[1]<facts['extreme_C'] if below else item[1]>facts['extreme_C']):
+                    lines.append(f'Outside it was {item[1]:g} °C within the preceding half hour. That may have contributed.')
+            shape=object_schema({'observation':choice(*lines)})
+            rule=('Select one useful, supported observation about the reading. Prefer direct room evidence '
+                  'over weather alone. Never infer a definite cause. Options '+json.dumps(lines))
+        frames=[{'role':'system','content':rule},{'role':'user','content':json.dumps(facts)}]
+        result,_,_=invoke(self,frames,shape,seconds=3,tokens=66,context_tokens=16384)
+        validate(result,shape)
+        if observations is None:return [k for k in available if result[k]=='read']
+        return result['observation']
 
     def household_advice(self,options):
         """Choose whether to interrupt. Only anonymous measurements reach local Qwen."""
@@ -2746,6 +2778,25 @@ class AgendaProvider(LocalFirstReasoningProvider):
             prompt[0]['content']=('Choose cold_house for a colder than usual house or hot_house for a warmer house. '
                 'For an indoor temperature question about a specific room use room_temperature and copy the room name '
                 'into reference. Leave reference empty for whole house temperature. '+prompt[0]['content'])
+            if 'overnight_active' in draft:
+                readings=re.findall(r'(?<![\w.,+\-])\d{1,2}(?:[.,]\d)?(?![\d.,]\d|\d)',request)
+                common={'reference':choice(*choices),
+                        'language':choice('en-GB','nb-NO','nn-NO')}
+                if draft['overnight_active']:
+                    extra['oneOf'].append(object_schema({'tool':choice('stop_overnight'),**common}))
+                    prompt[0]['content']='For cancelling a room temperature watch select stop_overnight with the copied room name. '+prompt[0]['content']
+                elif not draft.get('stop_only') and len(readings)==1 and 0<float(readings[0].replace(',','.'))<40:
+                    extra['oneOf'].append(object_schema({'tool':choice('overnight_below','overnight_above'),
+                        **common,'limit':choice(*readings)}))
+                    prompt[0]['content']=(
+                        'Decide whether this is a monitoring task or a question. For monitoring a room tonight, '
+                        'including keeping an eye on it to see if the temperature drops below a number of degrees, '
+                        'use overnight_below. For monitoring a rise above a limit use overnight_above. '
+                        'Copy the complete room name including all qualifiers and the threshold number. '
+                        'Use room_temperature only for an immediate reading or explanation, never for monitoring. '
+                        'Use cold_house or hot_house for whole-home temperature questions. '
+                        'watch_window and stop_watch are for openings only. Choose ordinary for thermostat '
+                        'commands, other requests, negations and unrelated numbers.')
         try:
             watch,_,_=invoke(self,prompt,extra,seconds=min(3,remaining(deadline)),tokens=60,context_tokens=context_tokens)
             validate(watch,extra)
@@ -3176,6 +3227,10 @@ class AgendaProvider(LocalFirstReasoningProvider):
                 facts={'receipt':'assistant_policy_changed','setting':result,'language':language}
                 rules=('Confirm you updated the Jarvis notification policy for the window closure watch. No other claims.'
                        if result=='watch_window' else 'Confirm the Jarvis notification policy setting for the window watch was updated to off. No other claims.')
+                if result in NIGHT_TOOLS:
+                    facts['shared_overnight_temperature_watch']='off' if result=='stop_overnight' else 'on'
+                    rules=('State the shared overnight temperature watch setting in one short sentence, '
+                           'using on or off. Only the notification policy, no promises or device commands.')
                 if result in RATING_TOOLS:
                     shape=object_schema({'answer':{'type':'string','minLength':1,'maxLength':96}})
                     rules=('In eight words or fewer, confirm you updated the shared notification policy. '

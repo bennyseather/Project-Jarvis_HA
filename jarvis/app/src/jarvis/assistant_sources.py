@@ -1497,6 +1497,10 @@ class SourceTools:
         for token in tokens:
             record=records[token]
             key=record.source_ids[0]
+            if record.metadata['kind']=='overnight':
+                if scope=='notice_reason' and not ref:
+                    matches.append({'reason':record.reason})
+                continue
             if record.metadata['kind'] in ('high_import','normal_import'):
                 if scope=='notice_reason' and not ref:
                     if self.import_meters(rows)!=[key]:return {'unavailable':True}
@@ -1590,6 +1594,87 @@ class SourceTools:
         return not re.search(r'gpu|cpu|battery|batteri|water|pipe|floor|outdoor|outside|boiler|fridge|freezer|'
                              r'gulv|ute.temp|utetemp|vann|kjøle|kjole|frys|refriger|radiator|oven|stekeovn|'
                              r'probe|chipset|processor|exhaust|nvme|heatsink|hotend',label,re.I)
+
+    def night_room(self,rows,now,reference):
+        """Resolve one indoor room and pin its sources for a single approved night."""
+        if not reference or len({r['entity_id'] for r in rows})!=len(rows):return
+        home=self.container.situational_intelligence
+        topology=home._assembler
+        names={k:v for k,v in topology._area_names.items() if v and
+               re.search(r'(?<!\w)'+re.escape(reference)+r'(?!\w)',v,re.I)}
+        exact={k:v for k,v in names.items() if v.casefold()==reference.casefold()}
+        if len(exact or names)!=1:return
+        area,name=next(iter((exact or names).items()))
+        if (not re.fullmatch(r"[\w .()'-]{1,48}",name) or redact_data(name)!=name
+                or re.search(r'\b(outdoors?|outside|garden|patio|balcony|terrace|ute|hage|terrasse|balkong)\b',name,re.I)):return
+        temps,heat,windows,weather=[],[],[],[]
+        for e in topology.assemble(rows,captured_at=now).entities:
+            attrs=e.attributes
+            if e.domain=='weather':weather.append(e.entity_id)
+            if e.area_id!=area:continue
+            if self.room_temperature_sensor(e) and attrs.get('unit_of_measurement')=='°C':temps.append(e.entity_id)
+            if e.domain=='climate' and attrs.get('temperature_unit',attrs.get('unit_of_measurement'))=='°C':
+                heat.append(e.entity_id)
+            if e.domain=='binary_sensor' and attrs.get('device_class')=='window':windows.append(e.entity_id)
+        key=temps[0] if len(temps)==1 else heat[0] if len(heat)==1 else None
+        if not key:return
+        sources={'room':key}
+        for role,ids in [('heating',heat),('window',windows),('weather',weather)]:
+            if len(ids)==1:sources[role]=ids[0]
+        return area,name,sources
+
+    async def night_readings(self,key,start,end,*,context=False):
+        """Exclude the recorder's carry-in row. Never interpolate across missing measurements."""
+        try:
+            groups=await asyncio.wait_for(self.container.home_assistant.get_targeted_history(
+                [key],start,end,include_attributes=True),3)
+            if groups==[]:return [],True
+            group,=groups
+            readings=[]
+            previous=start
+            gaps=False
+            for row in group:
+                if row.get('entity_id')!=key:return [],True
+                stamp=self.instant(row.get('last_updated') or row.get('last_changed'))
+                if not stamp or stamp>end:return [],True
+                if stamp<=start:continue
+                if stamp<=previous:return [],True
+                attrs=row.get('attributes') or {}
+                if row.get('state') in (None,'unavailable','unknown'):
+                    if context:readings.clear()
+                    gaps=True
+                    continue
+                if context:
+                    value=(row['state'],attrs)
+                else:
+                    climate=key.startswith('climate.')
+                    unit=attrs.get('temperature_unit') if climate else None
+                    value=attrs.get('current_temperature') if climate else row['state']
+                    if ((unit or attrs.get('unit_of_measurement'))!='°C' or self.degrees(value) is None):
+                        gaps=True
+                        continue
+                    value=float(value)
+                gaps|=stamp-previous>timedelta(hours=1)
+                readings.append((stamp,value))
+                previous=stamp
+            return readings,gaps or end-previous>timedelta(hours=1)
+        except (OSError,TimeoutError,RuntimeError,TypeError,KeyError,ValueError,AttributeError,OverflowError):
+            return None,True
+
+    async def night_clues(self,sources,roles,start,stamp):
+        """Use only actual reports in the half hour leading up to the selected reading."""
+        async def read(role):
+            series,_=await self.night_readings(sources[role],max(start,stamp-timedelta(minutes=30)),stamp,context=True)
+            if not series:return
+            _,(state,attrs)=series[-1]
+            if role=='window' and state=='on' and attrs.get('device_class')=='window':return 'window_open'
+            if role=='heating' and state in ('heat','auto','heat_cool') and attrs.get('hvac_action') in ('idle','heating'):
+                return 'heating_'+attrs['hvac_action']
+            if role=='weather' and attrs.get('temperature_unit')=='°C':
+                value=self.degrees(attrs.get('temperature'),outside=True)
+                if value is not None:return ('outside',value)
+        selected=[r for r in ('window','heating','weather') if r in roles and r in sources]
+        return [v for v in await asyncio.gather(*(read(r) for r in selected)) if v]
 
     async def thermal_facts(self,rows,now,service,state):
         """Compare a single measured room. Never join unrelated sensors by name."""

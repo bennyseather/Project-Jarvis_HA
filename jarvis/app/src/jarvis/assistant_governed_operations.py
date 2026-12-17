@@ -625,6 +625,14 @@ def admission_focus(operation,proposal):
             'the wording of a single reply does not request a saved change.')
     if operation=='assistant_settings' and proposal.get('operation')=='preview_change':
         if proposal.get('setting')=='household_followup':
+            if proposal.get('value') in ('overnight_above','overnight_below','stop_overnight'):
+                if proposal['value']=='stop_overnight':
+                    return 'The proposed effect is to stop an existing overnight temperature watch. Accept an explicit command to stop monitoring this room temperature. Reject new watches, device changes or unrelated cancellations.'
+                direction=proposal['value'].split('_')[1]
+                return (f'Preview monitoring the named room tonight for temperatures {direction} the specified number '
+                        'of degrees. Keeping an eye on it to see whether it crosses that limit is one monitoring request. '
+                        'Degrees default to Celsius. Reject other units, times, repeated tasks, mixed requests, '
+                        'past or current status questions, negation and device changes.')
             if proposal.get('value') in ('skip_return_tips','include_return_tips'):
                 return ('Preview only. Require an explicit request to omit future return briefing tips for '
                         'skip_return_tips or to include them for include_return_tips. Reject temporary requests, '
