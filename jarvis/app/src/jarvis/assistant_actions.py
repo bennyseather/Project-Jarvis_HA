@@ -1332,7 +1332,10 @@ class ActionTools:
             out=self.receipt(state,'reminder_saved',{'owner':payload['row']['owner'],'text':payload['row']['text'],'due':payload['row']['due']})
         elif kind=='household_followup':
             manager=self.container.proactive_manager
-            if 'visit' in details:
+            if 'night_control' in details:
+                saved=manager._store.change_night(details['binding'],details['scope'],details['night_control'],details['version'],
+                                                  manager._clock().timestamp())
+            elif 'visit' in details:
                 service=self.container.stewardship
                 saved=service.policy.enabled and service.store.update_tips(details,service._clock())
             elif 'notice' in details:
@@ -1604,6 +1607,21 @@ class ActionTools:
             if not preview:raise ToolError('notice_unavailable','Choose a recent unrated household suggestion.')
             return preview
         rows=await asyncio.wait_for(self.container.home_assistant.get_states_isolated(),3)
+        if request['value'] in ('dispute_advice','forget_comparison','pause_learning','resume_learning'):
+            self.write_access()
+            current=self.sources.night_review(rows,manager._clock(),request)
+            item=current['facts']
+            op=request['value']
+            if ((op=='forget_comparison' and not item.get('previous'))
+                    or (op=='pause_learning' and item['paused']) or (op=='resume_learning' and not item['paused'])
+                    or (op=='dispute_advice' and item['disputed'])):
+                raise ToolError('review_required','Review the available overnight records and current settings.')
+            summary={'dispute_advice':'Mark the advice disputed. Omit overnight tips and new learning for 30 days. Keep measured counts.',
+                     'forget_comparison':'Delete the saved overnight comparison only. Keep existing controls and Home Assistant history.',
+                     'pause_learning':'Pause overnight learning and tips until resumed. Keep prior results until normal expiry.',
+                     'resume_learning':'Allow overnight learning and tips again, subject to existing privacy and advice controls.'}[op]
+            return (dict(night_control=op,binding=current['binding'],scope=current['scope'],version=current['version']),
+                    f"Shared household setting for {item['subject']} — {summary} No device changes.")
         if request['value'] in ('overnight_above','overnight_below','stop_overnight','compare_above','compare_below','compare_import','stop_comparison'):
             self.sources.require_household()
             if request.get('adjustment') and request['value'] not in ('compare_above','compare_below','compare_import'):

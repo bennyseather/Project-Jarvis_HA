@@ -1060,6 +1060,97 @@ class OperationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(all(('uncertain' in line or 'unconfirmed' in line)==(after==0) for line in options))
                 if after>=2:self.assertFalse(any(kind!='other' and kind in line for line in options))
 
+    async def test_overnight_correction_forgetting_and_independent_pauses(self):
+        from jarvis.proactive.store import SQLiteProactiveStore
+        from jarvis.proactive.manager import ProactiveAssistanceManager
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        with TemporaryDirectory() as folder:
+            path=Path(folder)/'private.sqlite'
+            store=SQLiteProactiveStore(path)
+            now=datetime(2026,12,21,12,tzinfo=timezone.utc)
+            stamp=now.timestamp()
+            manager=ProactiveAssistanceManager(store,None,None,clock=lambda:now)
+            key='sensor.study'
+            target=manager.night_binding(key,manager.night_label('study','Study'))
+            scope=manager.night_scope('study')
+            other=manager.night_binding(key,manager.night_label('guest','Guest'))
+            for subject in [target,other]:store.save_night(subject,'below',17,'heating',2,0,stamp-1)
+            def apply(op,revision=None):
+                return store.change_night(target,scope,op,revision or store.night_version(target,scope,stamp),stamp)
+            original=store.night_version(target,scope,stamp)
+            store.save_night(target,'below',18,'window',1,0,stamp)
+            self.assertFalse(apply('forget_comparison',original))
+            current=store.night_version(target,scope,stamp)
+            self.assertTrue(apply('dispute_advice'))
+            self.assertIsNone(manager.previous_nights(key,'study','Study',now))
+            self.assertFalse(apply('forget_comparison',current))
+            self.assertEqual(store.night_result(target,stamp)[3:5],(1,0))
+            self.assertTrue(apply('pause_learning'))
+            store.close()
+            store=SQLiteProactiveStore(path)
+            try:
+                self.assertTrue(store.night_control(scope,stamp)[0])
+                self.assertTrue(apply('forget_comparison'))
+                self.assertIsNone(store.night_result(target,stamp))
+                self.assertIsNotNone(store.night_result(other,stamp))
+                self.assertEqual(store.night_control(manager.night_scope('guest'),stamp),(False,0))
+                self.assertTrue(store.night_control(scope,stamp)[0])
+                self.assertTrue(apply('resume_learning'))
+                self.assertFalse(store.night_control(scope,stamp)[0])
+                self.assertTrue(store.night_control(scope,stamp)[1])
+                store.expire_nights(stamp+30*86400)
+                self.assertEqual(store.night_control(scope,stamp),(False,0))
+            finally:store.close()
+
+    async def test_overnight_pauses_survive_source_changes(self):
+        from jarvis.proactive.store import SQLiteProactiveStore
+        from jarvis.proactive.manager import ProactiveAssistanceManager
+        now=datetime(2026,12,20,12,tzinfo=timezone.utc)
+        stamp=now.timestamp()
+        store=SQLiteProactiveStore(':memory:')
+        self.addCleanup(store.close)
+        manager=ProactiveAssistanceManager(store,None,None,clock=lambda:now)
+        manager._learning=lambda container:True
+        manager._permitted=lambda container,at:{'sensor.a','sensor.b'}
+        for area,name in [('study','Study'),(None,'Electricity import')]:
+            scope=manager.night_scope(area)
+            binding=manager.night_binding('sensor.a',manager.night_label(area,name))
+            before=store.night_version(binding,scope,stamp)
+            self.assertTrue(store.change_night(binding,scope,'pause_learning',before,stamp))
+            replacement=manager.night_binding('sensor.b',manager.night_label(area,'Office' if area else name))
+            self.assertNotEqual(binding,replacement)
+            for key in ('sensor.a','sensor.b'):
+                self.assertFalse(manager.night_learning_allowed(None,key,now,area))
+                self.assertTrue(manager.night_learning_allowed(None,key,now,'guest'))
+            old=store.night_version(binding,scope,stamp)
+            self.assertFalse(store.change_night(replacement,scope,'resume_learning',old,stamp))
+            revision=store.night_version(replacement,scope,stamp)
+            self.assertTrue(store.change_night(replacement,scope,'resume_learning',revision,stamp))
+            self.assertTrue(manager.night_learning_allowed(None,'sensor.b',now,area))
+
+    async def test_overnight_followup_requires_displayed_evidence(self):
+        from jarvis.assistant_single_day import bind_night_followup,home_writer_request
+        from jarvis.assistant_protocol import digest
+        facts=dict(scope='daily_brief',limited=False,night_issue=dict(subject='Study',direction='below',baseline_nights=3))
+        state=SimpleNamespace(turn=dict(home_check='daily_brief',night_refs={'Study':'token'},
+            request_plan={'reply_language':'nb-NO'},read_identity='A',night_observation=facts['night_issue'],
+            outcome_observations=[dict(tool='home_read',status='ok',evidence_handle='r',data=facts)],evidence_handles=['r']))
+        self.assertEqual(len(home_writer_request(state)),4)
+        last=dict(answer='Været er fint.',evidence_handles=['r'])
+        delivery=dict(handle='r',fingerprint=digest(last['answer']))
+        bind_night_followup(state,last,delivery,10)
+        self.assertIsNone(state.night_focus)
+        state.turn['request_plan']['reply_language']='en-GB'
+        self.assertEqual(len(home_writer_request(state)),5)
+        last['answer']='Study — lower nightly lows.'
+        delivery.update(fingerprint=digest(last['answer']),night_included=True)
+        bind_night_followup(state,last,delivery,10)
+        self.assertEqual(state.night_focus['refs'],{'Study':'token'})
+        last['answer']='Other answer.'
+        bind_night_followup(state,last,delivery,10)
+        self.assertIsNone(state.night_focus)
+
     async def test_overnight_learning_retention(self):
         from datetime import timedelta
         from jarvis.proactive.store import SQLiteProactiveStore

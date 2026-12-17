@@ -784,6 +784,15 @@ class AssistantCoordinator:
                 proposal['checked_event_relative_clock']=action.reminder_before_event_basis(args,state)
         if args.get('entity_handles'):
             proposal['entity_targets']=[state.get(h,'entity') for h in args['entity_handles']]
+            # A random entity handle does not tell the independent intent check
+            # which reported lights belong to the selected room or floor.
+            house=state.turn.get('house_context') or {}
+            if (name=='home_action' and args==state.turn.get('light_review')
+                    and args['domain']=='light' and args['service']=='turn_off' and not args['service_data']
+                    and [row[0] for row in house.get('targets',())]==proposal['entity_targets']):
+                proposal={'preview_only':True,'reported_lights_to_turn_off':[
+                    dict(light=label,room=room,floor=floor) for _,label,room,floor in house['targets']],
+                    'location':house['location']}
             if name=='home_action' and (edit:=(state.turn.get('house_context') or {}).get('preference_edit')):
                 proposal={'preview_only':True,'leave_on':edit['item'][1],'period':edit['period']}
                 if edit['period']=='tonight':proposal['plan']=edit['goal']
@@ -863,6 +872,10 @@ class AssistantCoordinator:
                 _,record=ActionTools(self.owner,self.tools.sources).legacy_record(entry['value'])
                 proposal['memory_target']={'quote':record.content}
         if (name=='assistant_settings' and args.get('setting')=='household_followup'
+                and args.get('value') in ('dispute_advice','forget_comparison','pause_learning','resume_learning')
+                and state.turn.get('suggestion_call')==args):
+            proposal.update(preview_only=True,shared_overnight_subject=state.turn['followup_target']['reference'])
+        if (name=='assistant_settings' and args.get('setting')=='household_followup'
                 and args.get('value') in ('overnight_above','overnight_below','stop_overnight','compare_below','compare_above','compare_import','stop_comparison')
                 and state.turn.get('suggestion_call')==args):
             target=state.turn['followup_target']
@@ -892,7 +905,8 @@ class AssistantCoordinator:
             cached[key]=await self.inference(checker,request=state.turn['text'],operation='household_suggestion' if plan_preview else 'lighting_suggestion' if preview else name,proposal=proposal,
                 recent_user_statements=[{'text':r['text'],'recorded_at':r['recorded_at']} for r in state.utterances[-5:-1]],
                 trusted_now=self.owner.now().astimezone(ZoneInfo('Europe/Oslo')).isoformat(),
-                operation_description='Preview a shared comparison setting only. No device change.' if name=='assistant_settings' and proposal.get('value') in ('compare_above','compare_below','compare_import','stop_comparison') else
+                operation_description='Review a change to the selected shared overnight learning record only.' if 'shared_overnight_subject' in proposal else
+                    'Preview a shared comparison setting only. No device change.' if name=='assistant_settings' and proposal.get('value') in ('compare_above','compare_below','compare_import','stop_comparison') else
                     'Preview cancelling the overnight temperature watch only.' if name=='assistant_settings' and proposal.get('value')=='stop_overnight' else
                     'Preview only, one overnight room temperature check. No device action.' if name=='assistant_settings' and 'threshold_degrees' in proposal else
                     'Review a possible household mode. No activation, cancellation or device action.' if name=='stewardship' and proposal.get('preview_only') else
@@ -900,6 +914,7 @@ class AssistantCoordinator:
                     'Review a personal exception for future plans.' if plan_preview and proposal.get('period') else
                     'Keep this device on. Leave it out of the shutdown plan.' if plan_preview and proposal.get('leave_on') else
                     'Offer a household plan for review. No device action.' if plan_preview else
+                    'Preview switching off only the listed lights. Separate approval required.' if 'reported_lights_to_turn_off' in proposal else
                     'Offer one room lighting suggestion. No device action.' if preview else
                     definition['function']['description'] if definition else '',timeout_seconds=12)
             state.last_trace.append({'operation_intent':name,'allowed':cached[key]['allowed'],'seconds':round(time.monotonic()-started,4)})

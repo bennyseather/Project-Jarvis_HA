@@ -1764,7 +1764,7 @@ class SourceTools:
             def valid():
                 self.require_household()
                 return (self.container.proactive_manager is manager and self.container.situational_intelligence is home
-                        and manager.night_learning_allowed(self.container,key,self.owner.now())
+                        and manager.night_learning_allowed(self.container,key,self.owner.now(),area)
                         and (self.import_meters(rows)==[key] if energy else self.night_room(rows,now,name)==target))
             if not valid():return
             try:
@@ -1783,7 +1783,7 @@ class SourceTools:
         for target in targets:
             area,name,sources=target
             key=sources['room']
-            if key not in allowed or not manager.night_learning_allowed(self.container,key,now):continue
+            if key not in allowed or not manager.night_learning_allowed(self.container,key,now,area):continue
             prior=manager.previous_nights(key,area,name,now)
             group=area is None
             if group not in selected or prior and (not selected[group][1] or prior['last']>selected[group][1]['last']):
@@ -1830,12 +1830,61 @@ class SourceTools:
             return dict(unavailable=True)
         manager=getattr(self.container,'proactive_manager',None)
         key=sources['room']
-        if (facts['repeated'] and manager and manager.night_learning_allowed(self.container,key,now)):
+        if facts['repeated'] and manager:
+            area=None if energy else room[0]
+            if any(manager._store.night_control(manager.night_scope(area),now.timestamp())):
+                facts['omit_tip']=True
+                return facts
+            if not manager.night_learning_allowed(self.container,key,now,area):return facts
             prior=manager.previous_nights(key,None if energy else room[0],name,now)
             if (prior and prior['direction']==direction and prior['limit']==limit
                     and sum(days[i]>prior['last'] for i in hits)>=3):
                 facts['previous']=prior['result']
         return facts
+
+    def night_records(self,rows,now,*,subject=None):
+        """Only resolve comparisons through currently readable, unambiguous sources."""
+        self.require_household()
+        manager=getattr(self.container,'proactive_manager',None)
+        if not manager or not manager.policy.enabled:return {}
+        home=self.container.situational_intelligence
+        allowed=manager._permitted(self.container,now,stopping=True)
+        rows=[r for r in rows if r.get('entity_id') in allowed]
+        if not rows:return {}
+        snapshot=home._assembler.assemble(rows,captured_at=now)
+        rooms=[]
+        for name in home._assembler._area_names.values():
+            if not name or subject and name!=subject:continue
+            room=self.night_room(rows,now,name,snapshot=snapshot)
+            if room and room[1]==name:rooms.append(room)
+        meters=self.import_meters(rows)
+        if len(meters)==1 and subject in (None,'Electricity import'):
+            rooms.append((None,'Electricity import',{'room':meters[0]}))
+        items={}
+        for area,name,sources in rooms:
+            if sum(v[1].casefold()==name.casefold() for v in rooms)!=1:continue
+            key=sources['room']
+            binding=manager.night_binding(key,manager.night_label(area,name))
+            store=manager._store
+            scope=manager.night_scope(area)
+            paused,until=store.night_control(scope,now.timestamp())
+            saved=store.night_result(binding,now.timestamp())
+            if not subject and not (paused or until or saved):continue
+            row=dict(subject=name,paused=paused,disputed=bool(until))
+            if saved:
+                direction,limit,change,earlier,later,_=saved
+                if (direction=='import')!=(area is None):continue
+                row.update(direction=direction,threshold=limit,previous=dict(adjustment=change,before=earlier,after=later))
+            items[name]=dict(binding=binding,scope=scope,version=store.night_version(binding,scope,now.timestamp()),
+                             sources=digest(sources),facts=row)
+        return items
+
+    def night_review(self,rows,now,request):
+        ref=request['reference']
+        current=self.night_records(rows,now,subject=ref).get(ref)
+        if not current or digest(current)!=request['token']:
+            raise ToolError('review_required','Review the latest overnight results again.')
+        return current
 
     async def night_clues(self,sources,roles,start,stamp,*,valid=None):
         """Use only actual reports in the half hour leading up to the selected reading."""
@@ -1985,7 +2034,7 @@ class SourceTools:
                 facts={'scope':scope,'single_exception_verified':False}
                 return result(facts,sources=[self.source('home_assistant',digest(facts))])
             service=getattr(self.container,'situational_intelligence',None)
-            special={'night_pattern','clarify_topic','thermal_check','today_events','away_events','events_since','opening_duration','energy_use','energy_prices','daily_brief',
+            special={'night_pattern','inspect_overnight','explain_overnight','clarify_topic','thermal_check','today_events','away_events','events_since','opening_duration','energy_use','energy_prices','daily_brief',
                      'notice_reason','notice_window','notice_contact'}
             if (a!={'entity_handles':[]} or scope not in special|{'home_overview','recent_changes','bedtime_check','leaving_check','relax_check','routine_advice','lights_on','unknown_devices','exceptions','unfinished_devices'}
                     or not service or not service.policy.enabled):
@@ -2012,6 +2061,15 @@ class SourceTools:
                 query=(state.turn.get('house_context') or {}).get('reference','')
                 if scope=='opening_duration':query=state.turn['text']
                 if scope.startswith('notice_'):details=self.notice_facts(rows,scope,state.turn.get('house_context') or {})
+                elif scope=='inspect_overnight':
+                    records=self.night_records(rows,now)
+                    state.turn['night_refs']={n:digest(item) for n,item in records.items()}
+                    details={'records':[item['facts'] for item in records.values()]}
+                elif scope=='explain_overnight':
+                    request=state.turn['night_followup']
+                    self.night_review(rows,now,request)
+                    state.turn['night_refs']={request['reference']:request['token']}
+                    details={'observation':request['observation']}
                 elif scope=='daily_brief':details=await self.daily_brief(rows,permitted,now,service,mode)
                 elif scope=='energy_prices':details=await self.energy_prices(rows,now)
                 elif scope=='night_pattern':
@@ -2034,6 +2092,13 @@ class SourceTools:
                 if not service.policy.enabled or not permitted<=self.allowed.difference(latest.excluded_entities if latest else ()):
                     raise ToolError('home_forbidden','Household access changed during the check.',status='forbidden')
                 if state.turn.get('rechecked_topic'):check_topics()
+                issue=(details.get('night_issue') if scope=='daily_brief' else
+                       details if scope=='night_pattern' and details.get('repeated') and not details.get('omit_tip') else None)
+                if issue and (name:=issue.get('subject')):
+                    current=self.night_records(rows,self.owner.now(),subject=name).get(name)
+                    if current and (not issue.get('previous') or issue['previous']==current['facts'].get('previous')):
+                        state.turn['night_refs']={name:digest(current)}
+                        state.turn['night_observation']=dict(issue)
                 facts={'scope':scope,**details}
                 return result(facts,sources=[self.source('home_assistant',digest(facts))])
             data,snapshot=service.household_check(rows,self.allowed,now,scope,mode)

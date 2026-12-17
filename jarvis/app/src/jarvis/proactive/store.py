@@ -56,10 +56,44 @@ class SQLiteProactiveStore:
                 binding TEXT PRIMARY KEY, direction TEXT NOT NULL, threshold REAL NOT NULL,
                 adjustment TEXT NOT NULL, earlier INTEGER NOT NULL, later INTEGER NOT NULL,
                 ended REAL NOT NULL)""")
+            self._connection.execute("""CREATE TABLE IF NOT EXISTS proactive_night_controls (
+                binding TEXT PRIMARY KEY, paused INTEGER NOT NULL, disputed_until REAL NOT NULL)""")
             if version < 4:
                 self._connection.execute("UPDATE schema_version SET version=4")
 
+    def night_control(self,binding,now):
+        row=self._connection.execute('SELECT paused,disputed_until FROM proactive_night_controls WHERE binding=?',
+                                     (binding,)).fetchone()
+        return (bool(row[0]),row[1] if row[1]>now else 0) if row else (False,0)
+
+    def night_version(self,binding,scope,now):
+        import hashlib
+        data=(binding,scope,self.night_control(scope,now),self.night_result(binding,now))
+        return hashlib.sha256(repr(data).encode()).hexdigest()
+
+    def change_night(self,binding,scope,operation,version,now):
+        """Revalidate the exact preview under the write lock. Never edit observed counts."""
+        with self._connection:
+            self._connection.execute('INSERT OR IGNORE INTO proactive_night_controls VALUES (?,0,0)',(scope,))
+            if self.night_version(binding,scope,now)!=version:
+                self._connection.execute('DELETE FROM proactive_night_controls WHERE binding=? AND paused=0 AND disputed_until=0',(scope,))
+                return False
+            paused,until=self.night_control(scope,now)
+            if operation=='dispute_advice':until=now+30*86400
+            elif operation=='pause_learning':paused=True
+            elif operation=='resume_learning':paused=False
+            elif operation=='forget_comparison':
+                self._connection.execute('DELETE FROM proactive_night_results WHERE binding=?',(binding,))
+            else:raise ValueError('Unknown learning operation')
+            if paused or until:
+                self._connection.execute('UPDATE proactive_night_controls SET paused=?, disputed_until=? WHERE binding=?',
+                                         (int(paused),until,scope))
+            else:self._connection.execute('DELETE FROM proactive_night_controls WHERE binding=?',(scope,))
+        return True
+
     def expire_nights(self,now):
+        with self._connection:
+            self._connection.execute('DELETE FROM proactive_night_controls WHERE paused=0 AND disputed_until<=?',(now,))
         cutoff=now-30*86400
         if self._connection.execute('SELECT 1 FROM proactive_night_results WHERE ended<=?',(cutoff,)).fetchone():
             with self._connection:
@@ -156,6 +190,7 @@ class SQLiteProactiveStore:
         with self._connection:
             self._connection.execute("DELETE FROM proactive_suggestions")
             self._connection.execute("DELETE FROM proactive_night_results")
+            self._connection.execute("DELETE FROM proactive_night_controls")
 
     def suppress(self, subject: str, created_at: datetime) -> None:
         with self._connection:

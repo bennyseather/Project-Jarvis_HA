@@ -414,14 +414,24 @@ class ProactiveAssistanceManager:
     def night_label(area,name):
         return ProactiveAssistanceManager._signature(repr((area,name)))
 
-    def night_learning_allowed(self,container,key,at):
+    def night_binding(self,key,label):
+        return self._signature(repr((key,label)))
+
+    def night_scope(self,area):
+        # Controls follow the HA area ID or aggregate import, even after a sensor swap.
+        # Results stay pinned to the original source and exact area label.
+        return self._signature(repr(('overnight',area)))
+
+    def night_learning_allowed(self,container,key,at,area):
         return (self._store is not None and self._learning(container) and key in self._permitted(container,at)
                 and not any(self._store.is_suppressed('insight:'+key+suffix) for suffix in ('',':overnight'))
-                and not self.paused(container,'electricity',key))
+                and not self.paused(container,'electricity',key)
+                and not any(self._store.night_control(self.night_scope(area),at.timestamp())))
 
     def previous_nights(self,key,area,name,at):
         from jarvis.assistant_sources import ZONE
-        binding=self._signature(repr((key,self.night_label(area,name))))
+        binding=self.night_binding(key,self.night_label(area,name))
+        if any(self._store.night_control(self.night_scope(area),at.timestamp())):return
         saved=self._store.night_result(binding,at.timestamp())
         if not saved:return
         direction,limit,adjustment,before,after,end=saved
@@ -491,7 +501,7 @@ class ProactiveAssistanceManager:
                          limit=limit,end=end.astimezone(timezone.utc).isoformat(),comparison=True)
             retention=''
             change=request.get('adjustment')
-            if change and change!='private' and self.night_learning_allowed(reader.container,key,now):
+            if change and change!='private' and self.night_learning_allowed(reader.container,key,now,area):
                 if change not in (('appliance schedule','other') if energy else ('heating','window','other')):return
                 details['adjustment']=change
                 category=change if change!='other' else 'unspecified'
@@ -559,7 +569,8 @@ class ProactiveAssistanceManager:
         if not authorized(now):return
         names=container.situational_intelligence._assembler._area_names
         energy=meta['direction']=='import'
-        name='Electricity import' if energy else next((v for k,v in names.items() if self.night_label(k,v)==meta['label']),None)
+        area=None if energy else next((k for k,v in names.items() if self.night_label(k,v)==meta['label']),None)
+        name='Electricity import' if energy else names.get(area)
         if not name:return
         def verified_sources(items,at):
             if energy:
@@ -593,8 +604,8 @@ class ProactiveAssistanceManager:
         current=[r for r in latest if r.get('entity_id') in allowed]
         if (valid(at) and verified_sources(current,at)==available_sources
                 and not owner.foreground and timedelta(0)<=at-now<=timedelta(seconds=25)):
-            if outcome and not self.night_learning_allowed(container,sources['room'],at):outcome.clear()
-            self._night_report=(cache_key,summary,outcome)
+            if outcome and not self.night_learning_allowed(container,sources['room'],at,area):outcome.clear()
+            self._night_report=(cache_key,summary,outcome,area)
             self._show_advice(record,container,at,summary)
 
     async def _comparison_summary(self,reader,record,name,end,owner,valid,outcome=None):
@@ -1211,8 +1222,12 @@ class ProactiveAssistanceManager:
                     and self._night_report[0]==(record.created_at,meta['sources']) and self._night_report[2]):
                 key=meta['sources']['room']
                 container=self._advice[record.subject][0]
-                if self.night_learning_allowed(container,key,self._clock()):
-                    binding=self._signature(repr((key,meta['label'])))
+                area=self._night_report[3]
+                names=container.situational_intelligence._assembler._area_names
+                name=names.get(area) if area is not None else 'Electricity import'
+                if (name and self.night_label(area,name)==meta['label']
+                        and self.night_learning_allowed(container,key,self._clock(),area)):
+                    binding=self.night_binding(key,meta['label'])
                     self._store.save_night(binding,meta['direction'],meta['limit'],meta['adjustment'],**self._night_report[2])
                 record=replace(record,metadata={k:v for k,v in meta.items() if k!='adjustment'})
             token=hashlib.sha256((suggestion_id+record.created_at.isoformat()).encode()).hexdigest()

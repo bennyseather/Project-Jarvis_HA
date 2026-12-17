@@ -556,6 +556,11 @@ def admission_focus(operation,proposal):
         return ('A preview only. A current statement of going to bed or leaving home now requests a suggestion '
                 'for this goal even without a device command. Approval comes later. Reject a status question, '
                 'a named room, exclusions, conditions, hypothetical, future, negative or unrelated requests.')
+    if operation=='home_action' and proposal.get('preview_only') and proposal.get('reported_lights_to_turn_off'):
+        return ('The user has just seen these lights reported on. Match a direct request to switch them off. '
+                'A reference to ones or those can select the reported lights by room or floor. Require every '
+                'listed light to match the requested location. Reject different targets, exclusions, conditions, '
+                'negation, questions or other actions. This only offers a preview for separate approval.')
     if operation=='lighting_suggestion' and proposal.get('preview_only'):
         return ('Only a conversational suggestion. Use requested for a present movie, relaxation or bedtime goal in the '
                 'specified room or a request for room lighting ideas. The user need not ask for lighting or give '
@@ -625,6 +630,19 @@ def admission_focus(operation,proposal):
             'the wording of a single reply does not request a saved change.')
     if operation=='assistant_settings' and proposal.get('operation')=='preview_change':
         if proposal.get('setting')=='household_followup':
+            if proposal.get('shared_overnight_subject'):
+                if proposal.get('value')=='dispute_advice':
+                    return ('The proposed effect is only an offer to review corrective feedback about the last '
+                            'overnight recommendation. The user rejects the explanation by saying a suggested '
+                            'cause was wrong or did not explain the observation. This is affirmative feedback '
+                            'even when the sentence is negative. Use requested for that disagreement about '
+                            'the same subject. Reject a command not to correct, different subjects, '
+                            'questions, quotes, uncertainty and device requests. No change without a separate yes.')
+                return ('Preview only for the selected subject of the preceding shared overnight report. '
+                        'Allow dispute_advice for a correction rejecting that explanation. Forget_comparison '
+                        'requires a request to forget the saved comparison. Pause_learning or resume_learning '
+                        'requires an explicit request to stop or resume learning about it. Reject another target, '
+                        'negated commands, mixed requests, device changes, questions and private memories.')
             if proposal.get('value')=='stop_comparison':
                 return 'Preview stopping the active overnight comparison only on explicit request to cancel it.'
             if proposal.get('value') in ('compare_below','compare_above','compare_import'):
