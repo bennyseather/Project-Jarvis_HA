@@ -58,8 +58,24 @@ class SQLiteProactiveStore:
                 ended REAL NOT NULL)""")
             self._connection.execute("""CREATE TABLE IF NOT EXISTS proactive_night_controls (
                 binding TEXT PRIMARY KEY, paused INTEGER NOT NULL, disputed_until REAL NOT NULL)""")
+            self._connection.execute("""CREATE TABLE IF NOT EXISTS proactive_evening_delays (
+                binding TEXT PRIMARY KEY, until_at REAL NOT NULL)""")
             if version < 4:
                 self._connection.execute("UPDATE schema_version SET version=4")
+
+    def evening_delays(self,now):
+        return {row[0] for row in self._connection.execute(
+            'SELECT binding FROM proactive_evening_delays WHERE until_at>?',(now,))}
+
+    def delay_evening(self,binding,now,until):
+        # Restart-safe throttling. Never persist a prompt, a measurement or a room name.
+        if not now<until<=now+6*3600:return
+        with self._connection:
+            self._connection.execute('DELETE FROM proactive_evening_delays WHERE until_at<=?',(now,))
+            self._connection.execute("""INSERT INTO proactive_evening_delays VALUES (?,?)
+                ON CONFLICT(binding) DO UPDATE SET until_at=max(until_at,excluded.until_at)""",(binding,until))
+            self._connection.execute("""DELETE FROM proactive_evening_delays WHERE binding IN
+                (SELECT binding FROM proactive_evening_delays ORDER BY until_at DESC LIMIT -1 OFFSET 128)""")
 
     def night_control(self,binding,now):
         row=self._connection.execute('SELECT paused,disputed_until FROM proactive_night_controls WHERE binding=?',
@@ -93,6 +109,7 @@ class SQLiteProactiveStore:
 
     def expire_nights(self,now):
         with self._connection:
+            self._connection.execute('DELETE FROM proactive_evening_delays WHERE until_at<=?',(now,))
             self._connection.execute('DELETE FROM proactive_night_controls WHERE paused=0 AND disputed_until<=?',(now,))
         cutoff=now-30*86400
         if self._connection.execute('SELECT 1 FROM proactive_night_results WHERE ended<=?',(cutoff,)).fetchone():
@@ -191,6 +208,7 @@ class SQLiteProactiveStore:
             self._connection.execute("DELETE FROM proactive_suggestions")
             self._connection.execute("DELETE FROM proactive_night_results")
             self._connection.execute("DELETE FROM proactive_night_controls")
+            self._connection.execute("DELETE FROM proactive_evening_delays")
 
     def suppress(self, subject: str, created_at: datetime) -> None:
         with self._connection:

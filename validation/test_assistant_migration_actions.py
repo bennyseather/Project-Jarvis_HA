@@ -1103,6 +1103,80 @@ class OperationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(store.night_control(scope,stamp),(False,0))
             finally:store.close()
 
+    async def test_evening_wait_and_quiet_after_restart(self):
+        from jarvis.proactive.store import SQLiteProactiveStore
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        with TemporaryDirectory() as folder:
+            path=Path(folder)/'test.sqlite'
+            store=SQLiteProactiveStore(path)
+            store.delay_evening('waiting',0,2700)
+            store.delay_evening('quiet',0,10800)
+            store.delay_evening('quiet',1,2701)
+            store.close()
+            store=SQLiteProactiveStore(path)
+            try:
+                self.assertEqual(store.evening_delays(2699),{'waiting','quiet'})
+                self.assertEqual(store.evening_delays(2700),{'quiet'})
+                self.assertEqual(store.evening_delays(10800),set())
+                store.clear()
+                self.assertFalse(store.evening_delays(1))
+            finally:store.close()
+
+    async def test_evening_only_shared_limits(self):
+        from types import SimpleNamespace as NS
+        from unittest.mock import Mock
+        from jarvis.proactive.manager import ProactiveAssistanceManager
+        manager=ProactiveAssistanceManager(None,None,None)
+        manager.night_learning_allowed=Mock(return_value=True)
+        manager.previous_nights=Mock(return_value=None)
+        topology=NS(_area_names={'study':'Study'})
+        saved={}
+        prefs=NS(_scope=str.lower,store=NS(get_by_key=saved.get))
+        c=NS(adaptive_preferences=prefs,situational_intelligence=NS(_assembler=topology))
+        def basis():return manager._evening_basis(c,'study','Study','sensor.study',None)
+        saved['temperature.study']=NS(category='temperature',scope='study',value='22',status='approved')
+        self.assertEqual(basis(),('thermostat target',None,None))
+        previous=dict(direction='below',limit=18)
+        manager.previous_nights.return_value=previous
+        self.assertEqual(basis(),('shared comparison limit',18,previous))
+        shared='household__study__night'
+        item=NS(category='temperature',scope=shared,value='19',status='pending',context={})
+        saved['temperature.'+shared]=item
+        self.assertEqual(basis()[1],18)
+        item.status='approved'
+        self.assertEqual(basis(),('shared preference',19,previous))
+        item.context['person']='private'
+        self.assertEqual(basis()[1],18)
+        item.context.clear()
+        topology._area_names['another']='STUDY'
+        self.assertIsNone(basis())
+        del topology._area_names['another']
+        manager.night_learning_allowed.return_value=False
+        self.assertIsNone(basis())
+
+    async def test_evening_delivery_revalidates_consent_and_rate(self):
+        from unittest.mock import Mock
+        from jarvis.proactive.manager import ProactiveAssistanceManager
+        db=Mock()
+        db.rate_preference.return_value=('standard',0)
+        db.is_suppressed.return_value=False
+        m=ProactiveAssistanceManager(db,None,None)
+        m._evening_enabled=Mock(return_value=True)
+        m.paused=Mock(return_value=False)
+        m._evening_basis=Mock(return_value=('shared preference',19,None))
+        binding=(('study','Study',19,m._evening_basis.return_value,()),'sensor.price',0)
+        def valid():return m._evening_valid(None,'sensor.study',None,binding)
+        self.assertTrue(valid())
+        m.paused.return_value=True
+        self.assertFalse(valid())
+        m.paused.return_value=False
+        db.rate_preference.return_value=('significant',1)
+        self.assertFalse(valid())
+        db.rate_preference.return_value=('standard',0)
+        m._evening_basis.return_value=None
+        self.assertFalse(valid())
+
     async def test_heating_rechecks_room_after_history(self):
         from jarvis.assistant_actions import ActionTools
         from unittest.mock import AsyncMock, Mock

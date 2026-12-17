@@ -1,3 +1,7 @@
+## 0.45.212
+
+- Check evening room conditions against shared limits and prior outcomes. Let local Qwen suggest a check, wait or stay quiet without changing settings.
+
 ## 0.45.211
 
 - Assess overnight cold risk, compare heating times and offer a confirmed thermostat adjustment with verified follow-up.

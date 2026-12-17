@@ -41,6 +41,7 @@ class ProactiveAssistanceManager:
         self._window_until = {}
         self._cooling_home = None
         self._advice = {}
+        self._evening_notice=None
         self._import_cache = None
         self._notices = {}
         self._night_report = None
@@ -263,7 +264,7 @@ class ProactiveAssistanceManager:
         kind='high_import' if high else 'normal_import'
         return kind,((key,*clues.values()),end,signals,summary,reason)
 
-    async def _opportunities(self,reader,rows,now):
+    async def _opportunities(self,reader,rows,now,*,tariff=None):
         """Bounded evidence only. The assistant chooses among supported suggestions."""
         import asyncio
         from jarvis.assistant_sources import ZONE
@@ -322,6 +323,8 @@ class ProactiveAssistanceManager:
                         f'{names[key]} — opened during the {hour:%H:%M} hour on each of the past three days. '
                         f'Rain forecast for {hour:%H:%M}.',
                         'Rain was forecast for the hour when the contact opened on each of the previous three days.')
+        if prices and tariff is not None and 'source' in prices:
+            tariff.update(source=prices['source'],current_NOK_per_kWh=prices['current_NOK_per_kWh'])
         if prices and 'best_hour_start' in prices:
             start=prices['best_hour_start']
             earlier=prices['first_hour_start']
@@ -333,6 +336,8 @@ class ProactiveAssistanceManager:
             if (earlier>next_review and timedelta(minutes=60)<=start-earlier<=timedelta(hours=6)
                     and drop>=max(Decimal(str(limits['minimum_NOK_per_kWh'])),abs(Decimal(str(first)))*limits['minimum_percent']/100)
                     and not self.policy.is_quiet(start) and not self.policy.is_quiet(start+timedelta(minutes=59))):
+                # Share only comparisons that met the same full-precision household threshold.
+                if tariff is not None and not self.policy.is_quiet(earlier):tariff.update(prices)
                 first,best=round(first,3),round(best,3)
                 options['electricity']=((prices['source'],),local.date(),
                     dict(first_hour_NOK_kWh=first,later_hour_NOK_kWh=best,wait_minutes=int((start-earlier).total_seconds()//60)),
@@ -757,6 +762,121 @@ class ProactiveAssistanceManager:
             if stamp and record.created_at<=stamp<=at:
                 self._show_advice(record,container,at,name+' —')
 
+    def _evening_enabled(self,container,now):
+        from jarvis.assistant_sources import ZONE
+        from jarvis.household_speaker import shared_knowledge_enabled
+        owner=getattr(container,'companion',None)
+        return (16<=now.astimezone(ZONE).hour<22 and self.policy.notification_enabled
+                and owner and owner.policy.data.get('enabled')
+                and owner.policy.data.get('conversation_mode')=='qwen_assistant'
+                and self._learning(container) and 'temperature' not in container.adaptive_preferences._disabled_categories
+                and shared_knowledge_enabled(owner.profile._data) and not self.night_watch()
+                and bool(self._permitted(container,now)))
+
+    def _evening_basis(self,container,area,name,key,now):
+        """Only shared evidence. Never infer a household preference from a person's record."""
+        if not self.night_learning_allowed(container,key,now,area):return
+        preferences=container.adaptive_preferences
+        names=container.situational_intelligence._assembler._area_names
+        if names.get(area)!=name:return
+        slug=preferences._scope(name)
+        if not slug or sum(preferences._scope(n)==slug for n in names.values() if n)!=1:return
+        previous=self.previous_nights(key,area,name,now)
+        for period in ('__night','__evening',''):
+            scope='household__'+slug+period
+            item=preferences.store.get_by_key('temperature.'+scope)
+            if (item and item.status=='approved' and item.category=='temperature' and item.scope==scope
+                    and not any(item.context.get(k) for k in ('person','person_id','speaker','user_id'))):
+                return ('shared preference',float(item.value),previous)
+        if previous and previous['direction']=='below':
+            return ('shared comparison limit',previous['limit'],previous)
+        return ('thermostat target',None,None)
+
+    def _evening_rooms(self,reader,rows,now):
+        container=reader.container
+        if not self._evening_enabled(container,now):return {}
+        topology=container.situational_intelligence._assembler
+        snapshot=topology.assemble(rows,captured_at=now)
+        indexed={r['entity_id']:r for r in rows}
+        rooms={}
+        for name in topology._area_names.values():
+            room=reader.night_room(rows,now,name,snapshot=snapshot)
+            if not room or room[1]!=name:continue
+            area,_,sources=room
+            key=sources['room']
+            if 'weather' not in sources or self._store.is_suppressed('insight:'+key+':evening'):continue
+            basis=self._evening_basis(container,area,name,key,now)
+            if not basis:continue
+            label,limit,previous=basis
+            if limit is None:
+                heat=indexed.get(sources.get('heating'))
+                if not heat or heat['state']!='heat':continue
+                limit=reader.degrees(heat['attributes'].get('temperature'))
+            if limit is None or not 16<=limit<=23:continue
+            windows=tuple(sorted(e.entity_id for e in snapshot.entities if e.area_id==area
+                          and e.domain=='binary_sensor' and e.attributes.get('device_class')=='window'))
+            if any(indexed[k]['state']!='off' for k in windows):continue
+            rooms[key]=(area,name,limit,basis,tuple(dict.fromkeys((*sources.values(),*windows))))
+        return rooms
+
+    async def _evening_option(self,reader,rows,now,prices):
+        """One room per scan. Measure first, then offer the decision to local Qwen."""
+        from jarvis.assistant_sources import ZONE
+        container=reader.container
+        local=now.astimezone(ZONE)
+        if not self._evening_enabled(container,now):return
+        if any(r.metadata.get('kind')=='evening' and r.created_at.astimezone(ZONE).date()==local.date()
+               for r in self._store.list_records()):return
+        rooms=self._evening_rooms(reader,rows,now)
+        delayed=self._store.evening_delays(now.timestamp())
+        eligible=[k for k in rooms if self.night_scope(rooms[k][0]) not in delayed]
+        if not eligible:return
+        key=min(eligible,key=lambda k:(rooms[k][3][0]=='thermostat target',k))
+        area,name,limit,basis,ids=rooms[key]
+        self._store.delay_evening(self.night_scope(area),now.timestamp(),now.timestamp()+45*60)
+        allowed=self._permitted(container,now)
+        def valid():
+            at=self._clock()
+            return (allowed==self._permitted(container,at) and self._evening_enabled(container,at)
+                    and not container.companion.foreground
+                    and basis==self._evening_basis(container,area,name,key,at))
+        rate=(prices or {}).get('source')
+        if (not rate or rate not in allowed or self._store.is_suppressed('insight:'+rate)
+                or self.paused(container,'electricity',rate)):prices={}
+        facts,_=await reader.heating_outlook(rows,local,('below',name,limit),access=valid,passive_prices=prices)
+        if (not valid() or facts.get('unavailable') or facts.get('advice_paused') or facts.get('window_not_closed')
+                or basis[0]=='thermostat target' and facts.get('setpoint')!=limit):return
+        if facts['below_last_five']<2 or facts['room_now']>limit+1.5:return
+        if prices:ids=tuple(dict.fromkeys((*ids,rate)))
+        summary=(f"{name} now {facts['room_now']:g} °C. Below the {basis[0]} of {limit:g} °C on "
+                 f"{facts['below_last_five']} of 5 nights. Forecast outdoor low {facts['outside_low']:g} °C.")
+        signals={k:v for k,v in facts.items() if k not in ('subject','local_time','cheaper_at','cheaper_price')}
+        signals['basis']=basis[0]
+        signals['room_above_limit_C']=round(facts['room_now']-limit,2)
+        signals['forecast_low_above_limit_C']=round(facts['outside_low']-limit,2)
+        if prior:=facts.get('previous'):
+            summary+=(f" Last {prior['adjustment']} comparison, nights below the limit went from "
+                      f"{prior['before']} of 3 to {prior['after']} of 3. Cause uncertain.")
+        if prices:
+            summary+=f" Current rate {facts['current_price']:g} NOK/kWh."
+            if facts.get('cheaper_at') and 'first_hour_mean' in prices:
+                first=prices['first_hour_start'].astimezone(ZONE).strftime('%H:%M')
+                signals.update(cheaper_at=facts['cheaper_at'],cheaper_price=round(facts['cheaper_price'],3),
+                               comparison_at=first,comparison_price=round(prices['first_hour_mean'],3))
+                summary+=(f" Hourly averages at {first} and {facts['cheaper_at']} are "
+                          f"{prices['first_hour_mean']:.3f} and {facts['cheaper_price']:.3f} NOK/kWh.")
+        reason='The room was compared with five complete nights and the overnight outdoor forecast. No change was scheduled.'
+        return (ids,local.date(),signals,summary,reason),(rooms[key],rate if prices else None)
+
+    def _evening_valid(self,container,key,now,binding):
+        if not binding or not self._evening_enabled(container,now):return False
+        (area,name,_,basis,_),rate,revision=binding
+        return (revision==self._store.rate_preference()[1]
+                and not self._store.is_suppressed('insight:'+key+':evening')
+                and (not rate or not self._store.is_suppressed('insight:'+rate)
+                     and not self.paused(container,'electricity',rate))
+                and basis==self._evening_basis(container,area,name,key,now))
+
     async def review_windows(self,container,states):
         """One Qwen choice across eligible suggestions. Requested watches remain independent."""
         self._advice={}
@@ -787,7 +907,8 @@ class ProactiveAssistanceManager:
         except (OSError,RuntimeError,TimeoutError,ValueError,KeyError,TypeError,AttributeError,OverflowError):
             pass  # A missing night report must not block other suggestions.
         rate_revision=self._store.rate_preference()[1]
-        options=await self._opportunities(reader,rows,now)
+        tariff={}
+        options=await self._opportunities(reader,rows,now,tariff=tariff)
         if rate_revision!=self._store.rate_preference()[1]:options.pop('electricity',None)
         if follow:=self._heating_review(reader,rows,now):
             options['heating' if len(follow[0])==3 else 'still_cool']=follow
@@ -795,13 +916,23 @@ class ProactiveAssistanceManager:
         except (OSError,TimeoutError,RuntimeError,ValueError,KeyError,TypeError,AttributeError,OverflowError):usage=None
         if usage:options[usage[0]]=usage[1]
         options.update(cooling)
+        if (not cooling and not self._window_until and now>=self._retry_after
+                and not owner.foreground and owner.clock()-owner.last_activity>=10
+                and rate_revision==self._store.rate_preference()[1]):
+            try:
+                plan=await self._evening_option(reader,rows,now,tariff)
+                if plan:
+                    options['evening'],binding=plan
+                    evening=(*binding,rate_revision)
+            except (OSError,RuntimeError,TimeoutError,ValueError,KeyError,TypeError,AttributeError,OverflowError):
+                pass  # Missing room evidence must not silence an unrelated alert.
         choices={}
         for kind,(ids,episode,signals,summary,reason) in options.items():
             if kind in cooling:
                 choices[kind]=signals
                 continue
             if self.paused(container,kind,ids[0]):continue
-            subject='insight:'+ids[0]
+            subject='insight:'+ids[0]+(':evening' if kind=='evening' else '')
             if self._store.is_suppressed(subject):continue
             identifier=hashlib.sha256(subject.encode()).hexdigest()[:24]
             record=self._store.get(identifier)
@@ -835,9 +966,15 @@ class ProactiveAssistanceManager:
         answer=await coordinator.inference(decide)
         if not answer:return
         kind,question=answer
+        if kind=='quiet' and 'evening' in choices:
+            from jarvis.assistant_sources import ZONE
+            key=options['evening'][0][0]
+            if self._evening_valid(container,key,self._clock(),evening):
+                until=now.astimezone(ZONE).replace(hour=22,minute=0,second=0,microsecond=0)
+                self._store.delay_evening(self.night_scope(evening[0][0]),now.timestamp(),until.timestamp())
         if kind not in choices:return
         ids,episode,_,summary,reason=options[kind]
-        subject=('cooling-window:' if kind in cooling else 'insight:')+ids[0]
+        subject=('cooling-window:' if kind in cooling else 'insight:')+ids[0]+(':evening' if kind=='evening' else '')
         if self._permitted(container,self._clock())!=allowed:return
         # The existing single cooling observation uses the just-captured pair.
         single_window=kind in cooling and len(choices)==1 and choices[kind].get('window_open')
@@ -879,6 +1016,10 @@ class ProactiveAssistanceManager:
             if len(ids)==2:
                 if reader.import_meters(current)!=[ids[1]] or self._appliance_context(reader,current,at) is not None:return
             elif self._appliance_context(reader,current,at)!=(ids[1:] or None):return
+        if kind=='evening':
+            if (not self._evening_valid(container,ids[0],at,evening)
+                    or self._evening_rooms(reader,current,at).get(ids[0])!=evening[0]):return
+            self._evening_notice=evening
         if kind=='routine' and not self._routine_enabled(container):return
         candidate=ProactiveCandidate(ProactiveSuggestionKind.ATTENTION,subject,question,reason,0.9,ids)
         if not self.policy.permits_candidate(candidate,suppressed=self._store.is_suppressed(subject)):return
@@ -895,7 +1036,7 @@ class ProactiveAssistanceManager:
         return hashlib.sha256(summary.encode()).hexdigest()
 
     def _show_advice(self,record,container,now,summary):
-        revision=self._store.rate_preference()[1] if record.metadata.get('kind')=='electricity' else None
+        revision=self._store.rate_preference()[1] if record.metadata.get('kind') in ('electricity','evening') else None
         self._advice[record.subject]=(container,now+timedelta(seconds=self.policy.scan_interval_seconds),
                                       summary+' '+record.message,revision)
 
@@ -910,6 +1051,8 @@ class ProactiveAssistanceManager:
                     and not self.paused(info[0],record.metadata.get('kind'),record.source_ids[0])
                     and (record.metadata.get('kind') not in ('watch','overnight') or self.policy.notification_enabled
                          and not self._store.is_suppressed('insight:'+record.source_ids[0]))
+                    and (record.metadata.get('kind')!='evening'
+                         or self._evening_valid(info[0],record.source_ids[0],now,self._evening_notice))
                     and (info[3] is None or info[3]==self._store.rate_preference()[1])
                     and (info[3] is None or len(record.source_ids)==1 or self._learning(info[0]))
                     and (record.metadata.get('kind') not in ('high_import','normal_import')
@@ -1201,6 +1344,8 @@ class ProactiveAssistanceManager:
                 continue
             r=self._store.get(identifier)
             if (r and r.created_at==created and 'notification' in r.delivered_channels
+                    and (r.metadata.get('kind')!='evening'
+                         or self._evening_valid(container,r.source_ids[0],now,self._evening_notice))
                     and (r.metadata.get('kind')!='overnight' or self.policy.notification_enabled
                          and not self._store.is_suppressed('insight:'+r.source_ids[0]))
                     and (r.metadata.get('kind') not in ('high_import','normal_import')

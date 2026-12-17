@@ -2142,8 +2142,17 @@ class AgendaProvider(LocalFirstReasoningProvider):
     def household_advice(self,options):
         """Choose whether to interrupt. Only anonymous measurements reach local Qwen."""
         cooling=tuple(key for key in options if key.startswith('cooling_'))
-        options={key:options[key] for key in ('rain',*cooling,'heating','still_cool','high_import','normal_import','unusual','routine','electricity') if key in options}
+        options={key:options[key] for key in ('rain',*cooling,'heating','still_cool','high_import','normal_import','unusual','routine','evening','electricity') if key in options}
         def invitations(kind):
+            if kind=='evening':
+                facts=options[kind]
+                previous=facts.get('previous')
+                if previous and previous['after']>=previous['before']:
+                    return ('Could you check for another cause before repeating the last adjustment?',)
+                questions=['Could you check the heating schedule and room comfort now?']
+                if 'cheaper_at' in facts and facts['room_now']>facts['minimum']:
+                    questions.append(f"Could you check the room again at {facts['cheaper_at']} before adjusting the heating?")
+                return tuple(questions)
             if kind=='normal_import':
                 return ('This comparison covers just the latest hour.', 'The cause of the earlier spike remains unconfirmed.')
             if kind=='high_import':
@@ -2164,7 +2173,7 @@ class AgendaProvider(LocalFirstReasoningProvider):
             return self.invitations(kind)
         questions=dict.fromkeys(q for kind in options for q in invitations(kind))
         shape=object_schema({'choice':choice(*options,'quiet'),'question':choice(*questions,'')})
-        if cooling or 'heating' in options or 'still_cool' in options or 'routine' in options or 'high_import' in options or 'normal_import' in options:
+        if cooling or 'heating' in options or 'still_cool' in options or 'routine' in options or 'high_import' in options or 'normal_import' in options or 'evening' in options:
             shape={'oneOf':[object_schema({'choice':choice(k),'question':choice(*invitations(k))})
                             for k in options]+[object_schema({'choice':choice('quiet'),'question':choice('')})]}
         guidance={'rain':'Rain is forecast soon with an open contact. Select rain to suggest checking the opening before the weather changes.',
@@ -2175,6 +2184,16 @@ class AgendaProvider(LocalFirstReasoningProvider):
         guidance['normal_import']='Select normal_import to resolve a delivered alert when this hour is near its median. The household is waiting for the outcome.'
         guidance['heating']='A cold room remains below target after the contact reported closed. Suggest checking idle heating.'
         guidance['still_cool']='The room is still cool after closure. Suggest checking it without guessing the cause.'
+        if 'evening' in options:
+            shape['oneOf'].append(object_schema({'choice':choice('wait'),'question':choice('')}))
+            guidance['evening']=(
+                'First compare the temperatures in Celsius. A past dip alone never warrants an interruption. '
+                'When both the room and the outdoor forecast low are above the minimum, choose quiet for tonight. '
+                'If the forecast is cold and the room has already reached the minimum after repeated dips, choose evening. '
+                'If still above it, weigh any cheaper recheck and prior outcome, or choose wait to reassess in 45 minutes. '
+                'Use an empty question for quiet or wait. Never claim a cause or a change. '
+                'Prioritise imminent rain and active issues over this plan, and this plan over routine savings. '
+                'Evening questions are '+json.dumps(invitations('evening'))+'. ')
         if options.get('electricity',{}).get('individual_devices_unknown'):
             guidance['electricity']='Household use repeated at this time. Offer shifting flexible use, never infer an appliance.'
         for name in cooling:
@@ -2197,6 +2216,10 @@ class AgendaProvider(LocalFirstReasoningProvider):
         validate(value,shape)
         picked=value['choice']
         question=value['question'].strip()
+        if picked=='quiet' and 'evening' in options and not question:return picked,question
+        if picked=='evening' and picked in options:
+            facts=options[picked]
+            if min(facts['room_now'],facts['outside_low'])>facts['minimum']:return
         if picked in options and question in invitations(picked):return picked,question
 
     def activity_review(self,*,goal,request,remaining,protected):

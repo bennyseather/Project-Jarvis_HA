@@ -1502,7 +1502,7 @@ class SourceTools:
         for token in tokens:
             record=records[token]
             key=record.source_ids[0]
-            if record.metadata['kind']=='overnight':
+            if record.metadata['kind'] in ('overnight','evening'):
                 if scope=='notice_reason' and not ref:
                     matches.append({'reason':record.reason})
                 continue
@@ -1832,7 +1832,7 @@ class SourceTools:
         return digest([area,label,sources,windows,sensor['state'],sensor['attributes'].get('current_temperature'),
                        heater['state'],heater['attributes'].get('temperature'),heater.get('last_updated')])
 
-    async def heating_outlook(self,rows,now,query,*,access):
+    async def heating_outlook(self,rows,now,query,*,access,passive_prices=None):
         _,reference,limit=query
         missing={'unavailable':True}
         room=self.night_room(rows,now,reference)
@@ -1853,7 +1853,8 @@ class SourceTools:
         try:
             series,low,prices=await asyncio.wait_for(asyncio.gather(
                 self.night_series(key,days,'below',limit,valid=valid),
-                self.forecast_low(rows,sources.get('weather'),now),self.energy_prices(rows,now)),3)
+                self.forecast_low(rows,sources.get('weather'),now),
+                self.energy_prices(rows,now) if passive_prices is None else asyncio.sleep(0,result=passive_prices)),3)
         except (TimeoutError,OSError,RuntimeError):return missing,None
         if low is None or not valid() or any(v is None for v in series):return missing,None
         facts=dict(subject=name,minimum=limit,room_now=reading,outside_low=low,
@@ -1881,6 +1882,7 @@ class SourceTools:
         if any(e.state!='off' for e in windows):
             facts['window_not_closed']=True
             return facts,None
+        if passive_prices is not None:return facts,None
         # One explicit minimum, only a modest rise in an already heated room.
         if (reading>limit or not 16<=limit<=23 or not 0<limit-target<=2 or limit*2!=int(limit*2)
                 or heater['entity_id'] not in topology._actions or manager.night_watch()
