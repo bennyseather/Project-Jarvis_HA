@@ -630,6 +630,8 @@ def admission_focus(operation,proposal):
             if proposal.get('value') in ('compare_below','compare_above','compare_import'):
                 return ('Preview a three-night follow-up only. Require an adjustment reported today and a request '
                         'to compare the next three nights with previous nights using the specified threshold. '
+                        'The adjustment field describes the reported change, never a device command. '
+                        'Require a matching category when named. Reject private-only requests. '
                         'Degrees default to Celsius. compare_import means above a kWh limit. Reject incompatible '
                         'times, directions, units or targets, mere questions about the past and requests to change devices.')
             if proposal.get('value') in ('overnight_above','overnight_below','stop_overnight'):

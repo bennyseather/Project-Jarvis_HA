@@ -414,6 +414,21 @@ class ProactiveAssistanceManager:
     def night_label(area,name):
         return ProactiveAssistanceManager._signature(repr((area,name)))
 
+    def night_learning_allowed(self,container,key,at):
+        return (self._store is not None and self._learning(container) and key in self._permitted(container,at)
+                and not any(self._store.is_suppressed('insight:'+key+suffix) for suffix in ('',':overnight'))
+                and not self.paused(container,'electricity',key))
+
+    def previous_nights(self,key,area,name,at):
+        from jarvis.assistant_sources import ZONE
+        binding=self._signature(repr((key,self.night_label(area,name))))
+        saved=self._store.night_result(binding,at.timestamp())
+        if not saved:return
+        direction,limit,adjustment,before,after,end=saved
+        if (direction=='import')!=(area is None):return
+        return dict(direction=direction,limit=limit,last=datetime.fromtimestamp(end,ZONE).date(),
+                    result=dict(adjustment=adjustment,before=before,after=after))
+
     def review_night(self,reader,rows,request):
         from jarvis.assistant_sources import ZONE
         now=self._clock()
@@ -474,12 +489,20 @@ class ProactiveAssistanceManager:
             end=local.replace(hour=7,minute=5,second=0,microsecond=0)+timedelta(days=3)
             details=dict(overnight=direction,label=self.night_label(area,name),sources=sources,
                          limit=limit,end=end.astimezone(timezone.utc).isoformat(),comparison=True)
+            retention=''
+            change=request.get('adjustment')
+            if change and change!='private' and self.night_learning_allowed(reader.container,key,now):
+                if change not in (('appliance schedule','other') if energy else ('heating','window','other')):return
+                details['adjustment']=change
+                category=change if change!='other' else 'unspecified'
+                retention=(f'Keep the {category} adjustment category, limit and verified counts locally for '
+                           '30 days for shared briefings and advice. ')
             unit='kWh' if energy else '°C'
             relation='below' if direction=='below' else 'above'
             return details,(f'{name} — count nights {relation} {limit:g} {unit} from 22:00 to 07:00 Oslo time. '
                             f'Compare the last 3 nights with the next 3 relative to approval. '
                             f'An early change today may overlap the first period. '
-                            f'One shared report after {end:%d %b %H:%M}. No device changes.')
+                            f'One shared report after {end:%d %b %H:%M}. {retention}No device changes.')
 
         start=local.replace(hour=22,minute=0,second=0,microsecond=0)
         if local.hour<7:start-=timedelta(days=1)
@@ -491,7 +514,7 @@ class ProactiveAssistanceManager:
                         f'{end:%d %b %H:%M} Oslo time. Review available window, heating and weather history. '
                         'One shared Home Assistant report after quiet hours. No device changes.')
 
-    def update_night(self,overnight,*,previous=None,label=None,sources=None,limit=None,end=None,comparison=False):
+    def update_night(self,overnight,*,previous=None,label=None,sources=None,limit=None,end=None,comparison=False,adjustment=None):
         from jarvis.models.proactive import ProactiveSuggestionKind
         now=self._clock()
         current=self.night_watch()
@@ -510,7 +533,8 @@ class ProactiveAssistanceManager:
             tuple(dict.fromkeys(sources.values())))
         if not self.policy.permits_candidate(candidate,suppressed=self._store.is_suppressed(subject)):return False
         record=replace(self._suggestion(candidate,None,now),expires_at=until+timedelta(hours=6),
-            metadata=dict(kind='overnight',comparison=comparison,direction=overnight,label=label,sources=sources,limit=limit,end=end))
+            metadata=dict(kind='overnight',comparison=comparison,direction=overnight,label=label,sources=sources,
+                          limit=limit,end=end,**({'adjustment':adjustment} if adjustment and comparison else {})))
         self._advice.pop(subject,None)
         self._night_report=None
         self._store.upsert(record)
@@ -555,8 +579,9 @@ class ProactiveAssistanceManager:
         if 'notification' in record.delivered_channels:return
         # Defer the entire investigation while interactive work is active.
         if owner.foreground or owner.clock()-owner.last_activity<10:return
+        outcome={}
         if meta.get('comparison'):
-            summary=await self._comparison_summary(reader,record,name,end,owner,valid)
+            summary=await self._comparison_summary(reader,record,name,end,owner,valid,outcome)
         else:
             summary=await self._night_summary(reader,record,name,end,owner,valid,available_sources,now)
         if not summary:return
@@ -568,10 +593,11 @@ class ProactiveAssistanceManager:
         current=[r for r in latest if r.get('entity_id') in allowed]
         if (valid(at) and verified_sources(current,at)==available_sources
                 and not owner.foreground and timedelta(0)<=at-now<=timedelta(seconds=25)):
-            self._night_report=(cache_key,summary)
+            if outcome and not self.night_learning_allowed(container,sources['room'],at):outcome.clear()
+            self._night_report=(cache_key,summary,outcome)
             self._show_advice(record,container,at,summary)
 
-    async def _comparison_summary(self,reader,record,name,end,owner,valid):
+    async def _comparison_summary(self,reader,record,name,end,owner,valid,outcome=None):
         from jarvis.assistant_single_day import coordinator_for
         from jarvis.assistant_sources import ZONE
         meta=record.metadata
@@ -609,7 +635,10 @@ class ProactiveAssistanceManager:
         except (OSError,RuntimeError,TimeoutError,ValueError):
             if self._clock()<end+timedelta(minutes=30):return
             line='A change in frequency alone cannot establish cause.'
-        if line:return heading+counts+' '+line
+        if line:
+            if outcome is not None and meta.get('adjustment'):
+                outcome.update(before=before,after=after,end=end.timestamp())
+            return heading+counts+' '+line
 
     async def _night_summary(self,reader,record,name,end,owner,valid,available_sources,now):
         from jarvis.assistant_sources import ZONE
@@ -1177,6 +1206,15 @@ class ProactiveAssistanceManager:
         if record is None or channel in record.delivered_channels:
             return
         if channel=='notification' and record.subject.startswith('insight:') and self._visible(record,self._clock()):
+            meta=record.metadata
+            if (meta.get('comparison') and meta.get('adjustment') and self._night_report
+                    and self._night_report[0]==(record.created_at,meta['sources']) and self._night_report[2]):
+                key=meta['sources']['room']
+                container=self._advice[record.subject][0]
+                if self.night_learning_allowed(container,key,self._clock()):
+                    binding=self._signature(repr((key,meta['label'])))
+                    self._store.save_night(binding,meta['direction'],meta['limit'],meta['adjustment'],**self._night_report[2])
+                record=replace(record,metadata={k:v for k,v in meta.items() if k!='adjustment'})
             token=hashlib.sha256((suggestion_id+record.created_at.isoformat()).encode()).hexdigest()
             self._notices[token]=(suggestion_id,record.created_at,self._clock())
             while len(self._notices)>self.policy.maximum_pending:
@@ -1216,6 +1254,7 @@ class ProactiveAssistanceManager:
         )
 
     def _expire(self, now):
+        if hasattr(self._store,'expire_nights'):self._store.expire_nights(now.timestamp())
         for record in self._store.list_records():
             if (
                 record.status in {
@@ -1227,6 +1266,7 @@ class ProactiveAssistanceManager:
                 self._store.upsert(replace(
                     record,
                     status=ProactiveSuggestionStatus.EXPIRED,
+                    metadata={k:v for k,v in record.metadata.items() if k!='adjustment'},
                     updated_at=now,
                 ))
 

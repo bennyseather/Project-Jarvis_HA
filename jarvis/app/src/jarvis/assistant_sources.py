@@ -1475,8 +1475,13 @@ class SourceTools:
 
     async def daily_brief(self,rows,permitted,now,service,mode):
         data,_=service.household_check(rows,permitted,now,'home_overview',mode)
-        prices,weather,events=await asyncio.gather(self.energy_prices(rows,now),self.forecast_today(rows,now),
-            self.recorded_openings(rows,now,'today_events',''))
+        async def overnight():
+            # Optional. Never delay a safety warning or displace the ordinary briefing.
+            if any(status.endswith('sensor active') for _,status in data['exceptions']):return
+            try:return await asyncio.wait_for(self.brief_nights(rows,now),0.8)
+            except (TimeoutError,OSError,RuntimeError,ValueError):return
+        prices,weather,events,pattern=await asyncio.gather(self.energy_prices(rows,now),self.forecast_today(rows,now),
+            self.recorded_openings(rows,now,'today_events',''),overnight())
         issues=data['exceptions']
         mentioned={name for name,_ in issues}
         changes=[event for event in events['recorded_changes'] if event[1] not in mentioned]
@@ -1484,7 +1489,7 @@ class SourceTools:
         return {'current_issues':issues,'limited':bool(data['partial'] or data['exception_count']>len(issues)
                     or data['unknown_count']),'latest_recorded_change_today':changes[:1],
                 'forecast_today':weather,'current_NOK_per_kWh':prices.get('current_NOK_per_kWh'),
-                'cheapest_hour_today_remaining':best}
+                'cheapest_hour_today_remaining':best,**({'night_issue':pattern[0]} if pattern and pattern[1]() else {})}
 
     def notice_facts(self,rows,scope,context):
         manager=self.container.proactive_manager
@@ -1595,7 +1600,7 @@ class SourceTools:
                              r'gulv|ute.temp|utetemp|vann|kjøle|kjole|frys|refriger|radiator|oven|stekeovn|'
                              r'probe|chipset|processor|exhaust|nvme|heatsink|hotend',label,re.I)
 
-    def night_room(self,rows,now,reference):
+    def night_room(self,rows,now,reference,*,snapshot=None):
         """Resolve one indoor room and pin its sources for a single approved night."""
         if not reference or len({r['entity_id'] for r in rows})!=len(rows):return
         home=self.container.situational_intelligence
@@ -1608,7 +1613,7 @@ class SourceTools:
         if (not re.fullmatch(r"[\w .()'-]{1,48}",name) or redact_data(name)!=name
                 or re.search(r'\b(outdoors?|outside|garden|patio|balcony|terrace|ute|hage|terrasse|balkong)\b',name,re.I)):return
         temps,heat,windows,weather=[],[],[],[]
-        for e in topology.assemble(rows,captured_at=now).entities:
+        for e in (snapshot or topology.assemble(rows,captured_at=now)).entities:
             attrs=e.attributes
             if e.domain=='weather':weather.append(e.entity_id)
             if e.area_id!=area:continue
@@ -1701,16 +1706,90 @@ class SourceTools:
                 if valid is not None and not valid():return None
                 if direction=='import':
                     value=await self.night_import(key,start,end)
+                    if limit is None:return None if value is None else (value,value)
                     return None if value is None else (value>limit,None)
                 samples,gaps=await self.night_readings(key,start,end)
                 if samples is None:raise TimeoutError('Night history unavailable')
                 if gaps or not samples:return None
+                if limit is None:
+                    values=[v for _,v in samples]
+                    return min(values),max(values)
                 stamp,value=(min if direction=='below' else max)(samples,key=lambda point:point[1])
                 return (value<limit if direction=='below' else value>limit,stamp)
         if len(days)>6 or len(set(days))!=len(days):raise ValueError('Invalid comparison dates')
         results=await asyncio.gather(*(read(d) for d in days),return_exceptions=True)
         if any(isinstance(r,BaseException) for r in results):raise TimeoutError('Incomplete history request')
         return results
+
+    @staticmethod
+    def night_shift(series,energy):
+        """Require separation from all three baseline nights, with complete coverage."""
+        if len(series)!=6 or None in series:return
+        prior,recent=series[:3],series[3:]
+        if energy:
+            peak=max(high for _,high in prior)
+            if min(high for _,high in recent)>=peak+max(1,peak*.25):return 'import'
+        elif max(low for low,_ in recent)<=min(low for low,_ in prior)-2:return 'below'
+        elif min(high for _,high in recent)>=max(high for _,high in prior)+2:return 'above'
+
+    async def brief_nights(self,rows,now):
+        manager=getattr(self.container,'proactive_manager',None)
+        if not manager or not manager._learning(self.container):return
+        home=self.container.situational_intelligence
+        allowed=manager._permitted(self.container,now)
+        if not allowed:return
+        # Choose the coldest currently measured, unambiguous indoor room by default.
+        rooms=[]
+        by_id={r['entity_id']:r for r in rows}
+        snapshot=home._assembler.assemble(rows,captured_at=now)
+        for area,name in home._assembler._area_names.items():
+            if not name:continue
+            room=self.night_room(rows,now,name,snapshot=snapshot)
+            if not room or room[0]!=area:continue
+            key=room[2]['room']
+            row=by_id[key]
+            stamp=self.instant(row.get('last_reported') or row.get('last_updated') or row.get('last_changed'))
+            value=self.degrees(row['attributes'].get('current_temperature') if key.startswith('climate.') else row['state'])
+            if value is not None and stamp and timedelta(0)<=now-stamp<=timedelta(hours=1):
+                rooms.append((value,room))
+        meters=self.import_meters(rows)
+        targets=[room for _,room in sorted(rooms,key=lambda pair:pair[0])]
+        if len(meters)==1:targets.append((None,'Electricity import',{'room':meters[0]}))
+        day=now.date()-timedelta(days=int((now.hour,now.minute)<(7,5)))
+        days=[day-timedelta(days=n) for n in range(5,-1,-1)]
+        async def check(target,prior):
+            area,name,sources=target
+            key=sources['room']
+            energy=area is None
+            def valid():
+                self.require_household()
+                return (self.container.proactive_manager is manager and self.container.situational_intelligence is home
+                        and manager.night_learning_allowed(self.container,key,self.owner.now())
+                        and (self.import_meters(rows)==[key] if energy else self.night_room(rows,now,name)==target))
+            if not valid():return
+            try:
+                series=await self.night_series(key,days,'import' if energy else 'below',None,valid=valid)
+            except TimeoutError:return
+            if not valid():return
+            if prior and day>=prior['last']+timedelta(days=3):
+                direction=prior['direction']
+                limit=prior['limit']
+                if all(v and (v[0]<limit if direction=='below' else v[1]>limit) for v in series[3:]):
+                    return dict(subject=name,direction=direction,nights=3,threshold=limit,
+                                previous=prior['result']),valid
+            direction=self.night_shift(series,energy)
+            if direction:return dict(subject=name,direction=direction,nights=3,baseline_nights=3),valid
+        selected={}
+        for target in targets:
+            area,name,sources=target
+            key=sources['room']
+            if key not in allowed or not manager.night_learning_allowed(self.container,key,now):continue
+            prior=manager.previous_nights(key,area,name,now)
+            group=area is None
+            if group not in selected or prior and (not selected[group][1] or prior['last']>selected[group][1]['last']):
+                selected[group]=(target,prior)
+        findings=await asyncio.gather(*(check(*pair) for pair in selected.values()))
+        return max((r for r in findings if r and r[1]()),key=lambda r:'previous' in r[0],default=None)
 
     async def night_pattern(self,rows,now,query,*,access):
         direction,reference,limit=query
@@ -1749,6 +1828,13 @@ class SourceTools:
                         facts[clue]=facts.get(clue,0)+1
         if not valid():
             return dict(unavailable=True)
+        manager=getattr(self.container,'proactive_manager',None)
+        key=sources['room']
+        if (facts['repeated'] and manager and manager.night_learning_allowed(self.container,key,now)):
+            prior=manager.previous_nights(key,None if energy else room[0],name,now)
+            if (prior and prior['direction']==direction and prior['limit']==limit
+                    and sum(days[i]>prior['last'] for i in hits)>=3):
+                facts['previous']=prior['result']
         return facts
 
     async def night_clues(self,sources,roles,start,stamp,*,valid=None):

@@ -1,3 +1,7 @@
+## 0.45.209
+
+- Highlight recurring overnight changes in daily briefings and use approved local comparison results to tailor advice.
+
 ## 0.45.208
 
 - Review five nights of room temperature or electricity import and approve a three-night follow-up to compare results after a reported adjustment.

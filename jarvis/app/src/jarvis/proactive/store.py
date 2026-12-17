@@ -51,8 +51,37 @@ class SQLiteProactiveStore:
             self._connection.execute("""CREATE TABLE IF NOT EXISTS proactive_ratings (
                 topic TEXT PRIMARY KEY, notice TEXT NOT NULL, days TEXT NOT NULL,
                 pause_until REAL NOT NULL, updated REAL NOT NULL)""")
+            # Additive so the previous release can reopen the same database.
+            self._connection.execute("""CREATE TABLE IF NOT EXISTS proactive_night_results (
+                binding TEXT PRIMARY KEY, direction TEXT NOT NULL, threshold REAL NOT NULL,
+                adjustment TEXT NOT NULL, earlier INTEGER NOT NULL, later INTEGER NOT NULL,
+                ended REAL NOT NULL)""")
             if version < 4:
                 self._connection.execute("UPDATE schema_version SET version=4")
+
+    def expire_nights(self,now):
+        cutoff=now-30*86400
+        if self._connection.execute('SELECT 1 FROM proactive_night_results WHERE ended<=?',(cutoff,)).fetchone():
+            with self._connection:
+                self._connection.execute('DELETE FROM proactive_night_results WHERE ended<=?',(cutoff,))
+
+    def save_night(self,binding,direction,limit,adjustment,before,after,end):
+        if (direction not in ('below','above','import') or not 0<limit<(500 if direction=='import' else 40)
+                or adjustment not in ('heating','window','appliance schedule','other')
+                or before not in range(4) or after not in range(4)):raise ValueError('Invalid comparison')
+        with self._connection:
+            self._connection.execute("""INSERT INTO proactive_night_results VALUES (?,?,?,?,?,?,?)
+                ON CONFLICT(binding) DO UPDATE SET direction=excluded.direction, threshold=excluded.threshold,
+                adjustment=excluded.adjustment, earlier=excluded.earlier, later=excluded.later, ended=excluded.ended
+                WHERE excluded.ended>proactive_night_results.ended""",
+                (binding,direction,limit,adjustment,before,after,end))
+            self._connection.execute("""DELETE FROM proactive_night_results WHERE binding IN
+                (SELECT binding FROM proactive_night_results ORDER BY ended DESC LIMIT -1 OFFSET 16)""")
+
+    def night_result(self,binding,now):
+        return self._connection.execute("""SELECT direction,threshold,adjustment,earlier,later,ended
+            FROM proactive_night_results WHERE binding=? AND ended>? AND ended<=?""",
+            (binding,now-30*86400,now)).fetchone()
 
     def rate_preference(self):
         row=self._connection.execute('SELECT mode, revision FROM proactive_rate_preference WHERE id=1').fetchone()
@@ -126,6 +155,7 @@ class SQLiteProactiveStore:
     def clear(self) -> None:
         with self._connection:
             self._connection.execute("DELETE FROM proactive_suggestions")
+            self._connection.execute("DELETE FROM proactive_night_results")
 
     def suppress(self, subject: str, created_at: datetime) -> None:
         with self._connection:

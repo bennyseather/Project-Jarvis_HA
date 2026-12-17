@@ -870,6 +870,7 @@ class AssistantCoordinator:
             if args['value']=='stop_comparison':
                 proposal['effect']='stop the active three-night comparison'
             elif args['value'].startswith('compare_'):
+                if target.get('adjustment') not in (None,'other','private'):proposal['adjustment']=target['adjustment']
                 proposal.update(comparison='three nights before and after a change reported today',
                                 limit=target['limit'],unit='kWh' if args['value']=='compare_import' else '°C')
             elif args['value']=='stop_overnight':

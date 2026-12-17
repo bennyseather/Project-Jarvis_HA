@@ -1606,6 +1606,8 @@ class ActionTools:
         rows=await asyncio.wait_for(self.container.home_assistant.get_states_isolated(),3)
         if request['value'] in ('overnight_above','overnight_below','stop_overnight','compare_above','compare_below','compare_import','stop_comparison'):
             self.sources.require_household()
+            if request.get('adjustment') and request['value'] not in ('compare_above','compare_below','compare_import'):
+                raise ToolError('review_required','Review a comparison before retaining any results.')
             review=manager.review_night(self.sources,rows,request)
             if not review:
                 raise ToolError('watch_unavailable','Use one named indoor room with a verified temperature source and only one overnight check at a time.')

@@ -1043,6 +1043,48 @@ class OperationTests(unittest.IsolatedAsyncioTestCase):
         for i,row in enumerate(slots):row['price']=0.75 if i==14 else 1.5
         self.assertIn('electricity',await offers())
 
+    async def test_overnight_matching_periods_and_advice(self):
+        from jarvis.assistant_single_day import night_advice
+        shift=self.tools.sources.night_shift
+        base=[(18,22)]*3
+        self.assertEqual(shift(base+[(16,20)]*3,False),'below')
+        self.assertEqual(shift(base+[(20,24)]*3,False),'above')
+        self.assertIsNone(shift(base+[(16,20)]*2+[(18,22)],False))
+        self.assertIsNone(shift(base+[(16,20)]*2+[None],False))
+        self.assertEqual(shift([(8,8)]*3+[(10,10)]*3,True),'import')
+        self.assertIsNone(shift([(8,8)]*3+[(9,9)]*3,True))
+        for kind in ('heating','window','appliance schedule','other'):
+            for after in (0,2,3):
+                result,options=night_advice(dict(previous=dict(adjustment=kind,before=2,after=after)))
+                self.assertIn(f'after {after} of 3',result)
+                self.assertTrue(all(('uncertain' in line or 'unconfirmed' in line)==(after==0) for line in options))
+                if after>=2:self.assertFalse(any(kind!='other' and kind in line for line in options))
+
+    async def test_overnight_learning_retention(self):
+        from datetime import timedelta
+        from jarvis.proactive.store import SQLiteProactiveStore
+        from jarvis.proactive.manager import ProactiveAssistanceManager
+        now=datetime(2026,12,20,12,tzinfo=timezone.utc)
+        store=SQLiteProactiveStore(':memory:')
+        self.addCleanup(store.close)
+        manager=ProactiveAssistanceManager(store,None,None,clock=lambda:now)
+        key='sensor.study'
+        label=manager.night_label('A','Study')
+        binding=manager._signature(repr((key,label)))
+        store.save_night(binding,'below',17,'heating',2,0,now.timestamp())
+        store.save_night(binding,'below',17,'other',0,3,now.timestamp()-1)
+        self.assertEqual(manager.previous_nights(key,'A','Study',now)['result']['after'],0)
+        self.assertIsNone(manager.previous_nights(key,'A','New room',now))
+        self.assertIsNone(manager.previous_nights('sensor.other','A','Study',now))
+        self.assertIsNone(manager.previous_nights(key,'B','Study',now))
+        self.assertIsNone(manager.previous_nights(key,'A','Study',now+timedelta(days=30)))
+        store.expire_nights(now.timestamp()+30*86400)
+        self.assertIsNone(store.night_result(binding,now.timestamp()))
+        with self.assertRaises(ValueError):store.save_night(binding,'above',17,'private text',1,0,now.timestamp())
+        store.save_night(binding,'above',17,'other',1,0,now.timestamp())
+        store.clear()
+        self.assertIsNone(store.night_result(binding,now.timestamp()))
+
     async def test_overnight_five_night_patterns_and_gaps(self):
         from datetime import timedelta
         from jarvis.assistant_sources import ZONE
