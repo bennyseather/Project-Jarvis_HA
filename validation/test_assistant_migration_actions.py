@@ -1143,6 +1143,70 @@ class OperationTests(unittest.IsolatedAsyncioTestCase):
         store.record_advice.assert_not_called()
         self.assertFalse(manager._notices)
 
+    def test_node_monitor_independent_gpu_permissions(self):
+        from datetime import datetime,timedelta,timezone
+        from types import SimpleNamespace
+        from jarvis.request_timing import NodeMonitor
+        clock='sensor.jarvis_ai_node_last_update'
+        gpu='sensor.jarvis_ai_node_nvidia_geforce_rtx_2080_super_gpu_'
+        registry={k:dict(device_id='node',platform='jarvis_node') for k in
+                  (clock,gpu+'usage',gpu+'memory_usage')}
+        c=SimpleNamespace(situational_intelligence=SimpleNamespace(_assembler=SimpleNamespace(_registry=registry)))
+        for suffix,label,hidden in [('usage','GPU','VRAM'),('memory_usage','VRAM','GPU')]:
+            for value in ('22','unavailable'):
+                monitor=NodeMonitor()
+                allowed={clock,gpu+suffix}
+                for step in range(2):
+                    now=datetime(2026,12,18,12,5*step,tzinfo=timezone.utc)
+                    rows=[dict(entity_id=k,state=now.isoformat() if k==clock else
+                               value if k in allowed else 'unavailable') for k in registry]
+                    data=monitor.inspect(c,rows,allowed,now,scan=True)
+                    self.assertNotIn(hidden,str(data['readings']))
+                    self.assertIn(label,str(data['readings']))
+                    self.assertEqual(bool(data['issues']),value=='unavailable')
+                    self.assertEqual(bool(data['repeated']),value=='unavailable' and step==1)
+
+    def test_node_monitor_scope_freshness_and_recurrence(self):
+        from datetime import datetime,timedelta,timezone
+        from types import SimpleNamespace
+        from jarvis.homeassistant.home_topology import HomeTopologyAssembler
+        from jarvis.request_timing import NodeMonitor
+        now=datetime(2026,12,18,12,tzinfo=timezone.utc)
+        clock='sensor.jarvis_ai_node_last_update'
+        cpu='sensor.jarvis_ai_node_cpu_usage'
+        gpu='sensor.jarvis_ai_node_nvidia_geforce_rtx_3060_ti_gpu_usage'
+        service='binary_sensor.jarvis_ai_node_ollama'
+        ids={clock,cpu,gpu,service}
+        registry=[dict(ei=k,di='node',pl='jarvis_node') for k in ids]
+        a=HomeTopologyAssembler([],[],registry,[],ids,[])
+        c=SimpleNamespace(situational_intelligence=SimpleNamespace(_assembler=a))
+        m=NodeMonitor()
+        rows=[dict(entity_id=k,state=v) for k,v in [(clock,now.isoformat()),(cpu,'96'),(gpu,'unavailable'),(service,'off')]]
+        def read(offset,scan=False,permissions=ids):
+            return m.inspect(c,rows,permissions,now+timedelta(seconds=offset),scan=scan)
+        self.assertFalse(read(0,True)['repeated'])
+        self.assertFalse(read(70,True)['repeated'])  # Same sample.
+        rows[0]['state']=(now+timedelta(minutes=5)).isoformat()
+        self.assertFalse(read(300)['repeated'])
+        self.assertEqual(set(read(300,True)['repeated']),{'CPU','3060 Ti monitoring','Ollama'})
+        self.assertFalse(read(310,permissions=ids-{cpu})['repeated'])
+        self.assertNotIn('CPU',str(read(310,permissions=ids-{cpu})))
+        self.assertFalse(read(310,permissions=ids-{clock}))
+        rows[1]['state']='10'
+        self.assertNotIn('CPU',read(315)['repeated'])
+        self.assertEqual(read(410)['issues'],['feed'])
+        self.assertNotIn('Ollama',str(read(410)))
+        rows[0]['state']=(now+timedelta(hours=1)).isoformat()
+        self.assertFalse(read(3600,True)['repeated'])
+        rows[1]['state']='nan'
+        self.assertIn('feed',read(3600)['issues'])
+        a._registry[cpu]['platform']='other'
+        self.assertNotIn('CPU',str(read(3600)))
+        a._registry[clock]['device_id']='other'
+        self.assertNotIn('Ollama',str(read(3600)))
+        a._registry[clock]['platform']='other'
+        self.assertFalse(read(3600))
+
     async def test_assistant_performance_scope_and_retention(self):
         from jarvis.request_timing import AssistantPerformance
         now=[10.]

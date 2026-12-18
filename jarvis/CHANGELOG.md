@@ -1,3 +1,7 @@
+## 0.45.217
+
+- Read permitted Jarvis Node metrics, flag recurring issues in briefings and let Qwen recommend a diagnostic check.
+
 ## 0.45.216
 
 - Measure local request stages, let Qwen explain delays and verify bounded Home Assistant read recovery.

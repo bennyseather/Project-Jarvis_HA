@@ -25,6 +25,100 @@ async def session_slot(lock,timeout=2):
     try:yield
     finally:lock.release()
 
+class NodeMonitor:
+    """Use only the registered Jarvis Node device and its timestamp, never a control API."""
+    def __init__(self):
+        self._prior=None
+
+    def clear(self):
+        self._prior=None
+
+    @staticmethod
+    def snapshot(container,rows,allowed,now):
+        from datetime import datetime
+        home=getattr(container,'situational_intelligence',None)
+        registry=getattr(getattr(home,'_assembler',None),'_registry',{})
+        prefix='sensor.jarvis_ai_node_'
+        stamp=prefix+'last_update'
+        device=registry.get(stamp,{}).get('device_id')
+        if not device or stamp not in allowed:return None
+        ids=frozenset(k for k in allowed if k.startswith((prefix,'binary_'+prefix))
+                      and registry.get(k,{}).get('platform')=='jarvis_node'
+                      and registry[k].get('device_id')==device)
+        if stamp not in ids:return None
+        values={}
+        for row in rows:
+            key=row.get('entity_id') if isinstance(row,dict) else None
+            if key in ids:
+                values[key]=row.get('state') if key not in values else None
+        scope=(device,ids)
+        if len(ids)==1:return scope,None,['No permitted node measurements to compare.'],set()
+        try:
+            captured=datetime.fromisoformat(values.get(stamp) or '')
+            fresh=-10<=(now-captured).total_seconds()<=90
+        except (TypeError,ValueError,OverflowError):
+            fresh=False
+        if not fresh:
+            return scope,None,['Node readings are stale or unavailable.'],{'feed'}
+        lines=[]
+        issues=set()
+        def percent(name):
+            try:
+                n=float(values.get(prefix+name))
+                if 0<=n<=100:return n
+            except (TypeError,ValueError,OverflowError):pass
+        def show(n):
+            return 'unavailable' if n is None else f'{n:g}%'
+        for key,label,limit in (('cpu_usage','CPU',90),('memory_usage','RAM',90),('nvme_usage','Storage',90)):
+            if prefix+key not in ids:continue
+            value=percent(key)
+            lines.append(f'{label} {show(value)}.')
+            if value is None:issues.add('feed')
+            elif value>=limit:issues.add(label)
+        for gpu,label in [('2080_super','2080 Super'),('3060_ti','3060 Ti')]:
+            base='nvidia_geforce_rtx_'+gpu+'_gpu_'
+            readings=[]
+            for suffix,metric,pressure in [('usage','GPU','load'),('memory_usage','VRAM','VRAM')]:
+                if prefix+base+suffix not in ids:continue
+                value=percent(base+suffix)
+                readings.append(f'{metric} {show(value)}')
+                if value is None:issues.add(label+' monitoring')
+                elif value>=95:issues.add(label+' '+pressure)
+            if readings:lines.append(label+' '+', '.join(readings)+'.')
+        for key,label,good,ok,bad in [('ollama','Ollama','on','reachable','unreachable'),
+                                      ('qwen_voice','Voice service','on','reachable','unreachable'),
+                                      ('nvme_health','NVMe','off','no warning','warning'),
+                                      ('system_health','Node','off','no warning','warning')]:
+            entity='binary_'+prefix+key
+            if entity not in ids:continue
+            value=values.get(entity)
+            status=ok if value==good else bad if value in ('on','off') else 'unknown'
+            lines.append(f'{label} {status}.')
+            if status!=ok:issues.add(label if status==bad else 'feed')
+        return scope,captured,lines,issues
+
+    def inspect(self,container,rows,allowed,now,*,scan=False):
+        # Only scheduled samples count. Asking twice cannot create a recurring incident.
+        read=self.snapshot(container,rows,allowed,now)
+        if not read:
+            if scan:self._prior=None
+            return {}
+        scope,captured,lines,issues=read
+        recurring=set()
+        if self._prior:
+            last,source,stamp,previous,confirmed=self._prior
+            age=(now-last).total_seconds()
+            if scope==source and 0<=age<=900:
+                if scan and age>=60 and (captured is None or stamp is None or captured>stamp):
+                    recurring=previous & issues
+                else:
+                    recurring=confirmed & issues
+                    if scan and age<60:return {}
+        if scan:
+            self._prior=(now,scope,captured,issues,recurring)
+        return dict(readings=lines,issues=sorted(issues),repeated=sorted(recurring))
+
+
 class AssistantPerformance:
     """Last 100 completed jobs in RAM, partitioned by the coordinator's access digest."""
     def __init__(self,clock=time.monotonic):

@@ -2154,6 +2154,14 @@ class SourceTools:
             if attempt and stages is not None:stages['home_recovered']=True
             return rows
 
+    def node_status(self,rows,now):
+        guard=getattr(self.container,'stewardship',None)
+        mode=guard.current_mode(now) if guard else None
+        allowed=self.allowed.difference(mode.excluded_entities if mode else ())
+        monitor=getattr(getattr(self.container,'proactive_manager',None),'node_monitor',None)
+        if monitor:return monitor.inspect(self.container,rows,allowed,now)
+        return {}
+
     async def performance_check(self,state):
         from jarvis.assistant_runtime import _job
         job=_job.get()
@@ -2164,7 +2172,7 @@ class SourceTools:
         job['performance']['probe']=True
         connection='ok'
         try:
-            await self.checked_states(state)
+            rows=await self.checked_states(state)
             if state.turn.get('home_read_retry'):connection='retry'
         except ToolError as exc:
             if exc.code!='home_read_exhausted':raise
@@ -2173,6 +2181,8 @@ class SourceTools:
         if coordinator.work_scope(coordinator.binding(state.binding[1],state.binding[2]))!=scope:
             raise ToolError('home_access_changed','Home access changed. Please ask again.',status='forbidden')
         facts=dict(scope='check_performance',performance=coordinator.performance.summary(scope),connection=connection)
+        if connection!='failed' and (node:=self.node_status(rows,self.owner.now())):
+            facts['node']=node
         return result(facts,sources=[self.source('local_performance',digest(facts))])
 
     async def home_read(self, a, state):
@@ -2236,7 +2246,19 @@ class SourceTools:
                     self.night_review(rows,now,request)
                     state.turn['night_refs']={request['reference']:request['token']}
                     details={'observation':request['observation']}
-                elif scope=='daily_brief':details=await self.daily_brief(rows,permitted,now,service,mode)
+                elif scope=='daily_brief':
+                    details=await self.daily_brief(rows,permitted,now,service,mode)
+                    manager=getattr(self.container,'proactive_manager',None)
+                    if (manager and manager.policy.enabled and not manager.policy.is_quiet(now)
+                            and not mode and state.turn['request_plan']['reply_language']=='en-GB'
+                            and not any(status.endswith('sensor active') for _,status in details['current_issues'])):
+                        recurring=self.node_status(rows,now).get('repeated',[])
+                        if recurring:details['node_issues']=recurring
+                        from jarvis.assistant_runtime import _job
+                        coordinator=getattr(self.owner,'coordinator',None)
+                        if coordinator and (job:=_job.get()) and job.get('owner')==coordinator.work_scope(state.binding):
+                            slow=coordinator.performance.summary(job['owner'])['slow']
+                            if slow>=2:details['slow_replies']=slow
                 elif scope=='energy_prices':details=await self.energy_prices(rows,now)
                 elif scope in ('heating_outlook','night_pattern'):
                     def access():

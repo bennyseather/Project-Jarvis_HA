@@ -38,6 +38,8 @@ class ProactiveAssistanceManager:
         self._verified_low = set()
         self._lighting = None
         self._window_samples = {}
+        from jarvis.request_timing import NodeMonitor
+        self.node_monitor=NodeMonitor()
         self._window_until = {}
         self._cooling_home = None
         self._room_detail={}
@@ -1201,8 +1203,10 @@ class ProactiveAssistanceManager:
                 or owner.policy.data.get('conversation_mode')!='qwen_assistant'
                 or not isinstance(owner.provider,AgendaProvider) or provider_class(owner.provider.policy)!=AgendaProvider):
             self._window_samples={}
+            self.node_monitor.clear()
             return
         rows=[r for r in states if isinstance(r,dict) and r.get('entity_id') in allowed]
+        self.node_monitor.inspect(container,rows,allowed,now,scan=True)
         def usable(rows,at):
             facts,_=container.situational_intelligence.household_check(rows,allowed,at,'home_overview')
             return (len({r['entity_id'] for r in rows})==len(rows) and not facts['partial']

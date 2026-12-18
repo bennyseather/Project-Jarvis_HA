@@ -75,6 +75,7 @@ class HomeTopologyAssembler:
             self._registry[str(entity_id)] = {
                 "area_id": item.get("area_id", item.get("ai")),
                 "device_id": item.get("device_id", item.get("di")),
+                "platform": item.get("platform", item.get("pl")),
             }
 
     def assemble(self, states, *, captured_at: datetime | None = None):
