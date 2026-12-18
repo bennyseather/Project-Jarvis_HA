@@ -1428,6 +1428,8 @@ class ActionTools:
             elif 'visit' in details:
                 service=self.container.stewardship
                 saved=service.policy.enabled and service.store.update_tips(details,service._clock())
+            elif 'advice_token' in details:
+                saved=manager._store.rate_advice(**details)
             elif 'evening_token' in details:
                 saved=manager._store.rate_evening(**details)
             elif 'notice' in details:
@@ -1697,6 +1699,15 @@ class ActionTools:
         if request['value'] in ('useful_notice','unhelpful_notice'):
             preview=manager.rating_preview(self.container,request['token'],request['value']=='useful_notice')
             if not preview:raise ToolError('notice_unavailable','Choose a recent unrated household suggestion.')
+            if 'advice_token' in preview[0]:
+                self.sources.require_household()
+                current=await asyncio.wait_for(self.container.home_assistant.get_states_isolated(),3)
+                at=manager._clock()
+                allowed=manager._permitted(self.container,at)
+                rows=[r for r in current if r.get('entity_id') in allowed]
+                if (not any(r[0]==request['token'] for r in manager._home_history(self.sources,rows,at))
+                        or manager.rating_preview(self.container,request['token'],request['value']=='useful_notice')!=preview):
+                    raise ToolError('notice_unavailable','Review the current household suggestion.')
             if 'evening_token' in preview[0]:
                 self.sources.require_household()
                 rows=await asyncio.wait_for(self.container.home_assistant.get_states_isolated(),3)

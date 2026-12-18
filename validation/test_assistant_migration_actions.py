@@ -1103,6 +1103,77 @@ class OperationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(store.night_control(scope,stamp),(False,0))
             finally:store.close()
 
+    async def test_house_advice_temperature_optout(self):
+        from datetime import datetime, timezone
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from jarvis.proactive.manager import ProactiveAssistanceManager
+        from jarvis.models.proactive import ProactiveCandidate, ProactiveSuggestionKind
+        now=datetime.now(timezone.utc)
+        store=Mock()
+        store.is_suppressed.return_value=False
+        store.rate_preference.return_value=('standard',0)
+        manager=ProactiveAssistanceManager(store,Mock(expiry_hours=2),None,clock=lambda:now)
+        manager._shared_advice=Mock(return_value=True)
+        disabled=set()
+        manager._cooling_home=SimpleNamespace(adaptive_preferences=SimpleNamespace(_disabled_categories=disabled))
+        ids=('binary_sensor.a','sensor.temp')
+        manager._permitted=Mock(return_value=set(ids))
+        subject='cooling-window:'+ids[0]
+        record=manager._suggestion(ProactiveCandidate(ProactiveSuggestionKind.ATTENTION,subject,
+            'Check the opening?', 'Observed cooling.',0.9,ids),None,now)
+        store.get.return_value=record
+        manager._review_pins[subject]=(record.created_at,'cooling',('hash',))
+        manager._window_samples[ids[0]]=()
+        manager._room_signals=Mock(return_value=({},()))
+        reader=SimpleNamespace(container=manager._cooling_home)
+        def join():
+            choices={'rain':{'rain_forecast_in_minutes':5},'cooling_1':{'window_open':True}}
+            return manager._combine_rooms(reader,[],now,choices,{'rain':(ids,'episode')},
+                {'cooling_1':(ids,'episode',choices['cooling_1'],None,None)}, {})
+        self.assertEqual(join(),{'cooling_1':((),('rain',))})
+        manager._room_detail[subject]=(' Rain is forecast soon.',0,None,ids)
+        self.assertTrue(manager._visible(record,now))
+        disabled.add('temperature')
+        self.assertFalse(join())
+        self.assertFalse(manager._visible(record,now))
+        manager._room_detail.clear()
+        self.assertTrue(manager._visible(record,now))
+        manager.mark_delivered(record.suggestion_id,'notification')
+        store.record_advice.assert_not_called()
+        self.assertFalse(manager._notices)
+
+    async def test_house_advice_separates_feedback_and_observation(self):
+        from jarvis.proactive.store import SQLiteProactiveStore
+        from jarvis.proactive.manager import ProactiveAssistanceManager
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        with TemporaryDirectory() as folder:
+            path=Path(folder)/'test.sqlite'
+            db=SQLiteProactiveStore(path)
+            db.record_advice('notice','rain',('hash',),100)
+            db.record_advice('notice','rain',('hash',),200)
+            db.record_outcome('notice','closed')
+            db.record_outcome('notice','open')
+            self.assertTrue(db.rate_advice('notice',False))
+            self.assertFalse(db.rate_advice('notice',True))
+            db.close()
+            db=SQLiteProactiveStore(path)
+            try:
+                row,=db.advice_history(300)
+                self.assertEqual(row[3:],(100,'closed',0))
+                self.assertEqual(ProactiveAssistanceManager._advice_totals([row[:3]+row[4:]]),
+                                 {'rain':dict(delivered=1,closed=1,useful=0,unhelpful=1)})
+                self.assertFalse(db.advice_history(100+30*86400))
+                db.expire_nights(100+30*86400)
+                self.assertFalse(db.advice_history(300))
+                db.record_advice('test','electricity',('hash',),100)
+                self.assertTrue(db.save_rating('price','test',[],False,None,100))
+                self.assertEqual(db.advice_history(101)[0][-1],1)
+                db.clear()
+                self.assertFalse(db.advice_history(101))
+            finally:db.close()
+
     async def test_evening_threshold_preserves_precision(self):
         from jarvis.assistant_sources import SourceTools
         from jarvis.proactive.manager import ProactiveAssistanceManager

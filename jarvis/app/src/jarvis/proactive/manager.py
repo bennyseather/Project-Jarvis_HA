@@ -40,7 +40,9 @@ class ProactiveAssistanceManager:
         self._window_samples = {}
         self._window_until = {}
         self._cooling_home = None
+        self._room_detail={}
         self._advice = {}
+        self._review_pins={}
         self._evening_notice=None
         self._import_cache = None
         self._notices = {}
@@ -161,11 +163,11 @@ class ProactiveAssistanceManager:
                     f'{name} — closed for at least 30 minutes. Room {temp:g} °C, heating set to {target:g} °C and idle.',
                     'After the cooling notice the contact reported closed. Two room readings remain below the heating target.')
 
-    def _permitted(self,container,now,*,stopping=False):
+    def _permitted(self,container,now,*,stopping=False,explicit=False):
         home=getattr(container,'situational_intelligence',None)
         guard=getattr(container,'stewardship',None)
         if (not self.policy.enabled or not home or not home.policy.enabled or not guard
-                or not guard.policy.enabled or not stopping and self.policy.is_quiet(now)):return frozenset()
+                or not guard.policy.enabled or not stopping and not explicit and self.policy.is_quiet(now)):return frozenset()
         mode=guard.current_mode(now)
         if mode and mode.name!='home' and not stopping:return frozenset()
         return frozenset(container.proactive_allowed_entities).difference(mode.excluded_entities if mode else ())
@@ -304,7 +306,7 @@ class ProactiveAssistanceManager:
                     f'{names[key]} — reported open for at least {minutes} minutes. '
                     'It was closed this hour on the previous three days.',
                     'The same contact was closed during this local hour on three consecutive days.'))
-            if rain and rain[1]>next_review:
+            if rain and rain[1]>next_review and not self._store.is_suppressed('insight:'+rain[0]):
                 weather,at=rain
                 options.setdefault('rain',((key,weather),opened,
                     dict(open_minutes=minutes,rain_forecast_in_minutes=int((at-now).total_seconds()//60)),
@@ -395,6 +397,13 @@ class ProactiveAssistanceManager:
             return change,(f"Shared evening heating suggestion for {name} — mark as "
                            f"{'useful' if useful else 'unhelpful'} for future advice. "
                            "Keep feedback for up to 30 days from delivery. No device changes.")
+        if kind in ('cooling','unusual','rain','high_import'):
+            if (not self._shared_advice(container) or kind=='cooling' and 'temperature' in container.adaptive_preferences._disabled_categories
+                    or not self._store.feedback_available(token)):return
+            subject={'cooling':'room cooling','rain':'rain','unusual':'opening','high_import':'electricity import'}[kind]
+            return (dict(advice_token=token,useful=useful),
+                    f"Shared {subject} advice — mark as {'useful' if useful else 'unhelpful'} for future suggestions. "
+                    "Keep feedback up to 30 days from delivery. No device changes.")
         topic=self.rating_topic(container,kind,r.source_ids[0])
         if not topic:return
         now=self._clock()
@@ -932,9 +941,138 @@ class ProactiveAssistanceManager:
                      and not self.paused(container,'electricity',rate))
                 and basis==self._evening_basis(container,area,name,key,now))
 
+    def _review_sources(self,reader,rows,now,*,explicit=False):
+        """Rebind anonymous receipts to permitted entities before counting or learning."""
+        if not self._shared_advice(reader.container):return {}
+        allowed=self._permitted(reader.container,now,explicit=explicit)
+        home=reader.container.situational_intelligence
+        active={}
+        for e in home._assembler.assemble(rows,captured_at=now).entities:
+            key=e.entity_id
+            if (key not in allowed or e.state in ('unknown','unavailable')
+                    or self._store.is_suppressed('insight:'+key)
+                    or self._store.is_suppressed('cooling-window:'+key)):continue
+            active[key]=self._signature(repr((key,e.area_id,e.friendly_name,e.device_class)))
+        return active
+
+    def _home_history(self,reader,rows,now,*,sample=False,explicit=False):
+        import json
+        records=self._store.advice_history(now.timestamp())
+        if not records:return []
+        keys={v:k for k,v in self._review_sources(reader,rows,now,explicit=explicit).items()}
+        raw={r['entity_id']:r for r in rows}
+        history=[]
+        for token,kind,encoded,stamp,result,rating in records:
+            if kind=='cooling' and 'temperature' in reader.container.adaptive_preferences._disabled_categories:continue
+            pins=json.loads(encoded)
+            if not pins or not all(pin in keys for pin in pins):continue
+            key=keys[pins[0]]
+            if (sample and not result and kind in ('cooling','rain','unusual')
+                    and 900<=now.timestamp()-stamp<=3600):
+                row=raw[key]
+                observed=reader.instant(row.get('last_reported') or row.get('last_updated'))
+                if (observed and stamp+900<=observed.timestamp()<=now.timestamp()<=observed.timestamp()+600
+                        and row.get('state') in ('on','off')):
+                    result='closed' if row['state']=='off' else 'open'
+                    self._store.record_outcome(token,result)
+            history.append((token,kind,key,result,rating))
+        return history
+
+    @staticmethod
+    def _advice_totals(history):
+        totals={}
+        for _,kind,_,result,rating in history:
+            group=totals.setdefault(kind,dict(delivered=0,useful=0,unhelpful=0))
+            group['delivered']+=1
+            if rating is not None:group['useful' if rating else 'unhelpful']+=1
+            if result:group[result]=group.get(result,0)+1
+        return totals
+
+    def advice_review(self,reader,rows,now):
+        history=self._home_history(reader,rows,now,explicit=True)
+        totals=self._advice_totals(history)
+        if (self._shared_advice(reader.container) and self._permitted(reader.container,now,explicit=True)
+                and self._store.has_evening_checks(now.timestamp())):
+            for record in reader.night_records(rows,now).values():
+                item=record['facts']
+                checks=item.get('followups')
+                if checks and not (item['paused'] or item['disputed']):
+                    group=totals.setdefault('evening',dict(delivered=0,useful=0,unhelpful=0,recovered=0,still_cold=0))
+                    group['delivered']+=checks['notices']
+                    for k in ('useful','unhelpful','recovered','still_cold'):group[k]+=checks[k]
+        return totals
+
+    def _pin_advice(self,reader,rows,now,record,kind,ids):
+        pins=self._review_sources(reader,rows,now)
+        if pins and kind=='cooling' and 'temperature' in reader.container.adaptive_preferences._disabled_categories:return
+        if all(k in pins for k in ids):
+            self._review_pins[record.subject]=(record.created_at,kind,tuple(pins[k] for k in ids))
+
+    def _shared_advice(self,container):
+        from jarvis.household_speaker import shared_knowledge_enabled
+        return (self.policy.notification_enabled and self._learning(container)
+                and shared_knowledge_enabled(container.companion.profile._data))
+
+    def _cooling_learning(self,container):
+        return self._shared_advice(container) and 'temperature' not in container.adaptive_preferences._disabled_categories
+
+    def _room_signals(self,reader,rows,now,sample,tariff):
+        """Only anonymous, permitted observations. Activity never establishes identity."""
+        container=reader.container
+        if not self._shared_advice(container):return {},()
+        allowed=self._permitted(container,now)
+        def permitted(key):
+            return key in allowed and not self._store.is_suppressed('insight:'+key)
+        entities=container.situational_intelligence._assembler.assemble(rows,captured_at=now).entities
+        current={r['entity_id']:r for r in rows}
+        signals={}
+        evidence=[]
+        if 'temperature' in container.adaptive_preferences._disabled_categories:return {},()
+        for e in entities:
+            if not permitted(e.entity_id) or e.state in ('unavailable','unknown'):continue
+            row=current[e.entity_id]
+            at=reader.instant(row.get('last_reported') or row.get('last_updated'))
+            if not at or not timedelta(0)<=now-at<=timedelta(minutes=10):continue
+            if (e.area_id==sample[0] and e.domain=='binary_sensor' and e.device_class in ('motion','occupancy')
+                    and e.state=='on' and 'recent_activity' not in signals):
+                signals['recent_activity']=True
+                evidence.append(e.entity_id)
+            if e.domain=='weather' and sum(x.domain=='weather' for x in entities)==1:
+                outside=reader.degrees(e.attributes.get('temperature'),outside=True)
+                if outside is not None and e.attributes.get('temperature_unit')=='°C':
+                    signals['outside_C']=outside
+                    evidence.append(e.entity_id)
+        rate=tariff.get('source')
+        if (rate and permitted(rate) and not self.paused(container,'electricity',rate)
+                and 'first_hour_mean' in tariff):
+            signals.update(first_hour_NOK=round(tariff['first_hour_mean'],3),
+                           later_hour_NOK=round(tariff['cheapest_remaining_hour_today']['mean_NOK_per_kWh'],3))
+            evidence.append(rate)
+        return signals,tuple(sorted(evidence))
+
+    def _combine_rooms(self,reader,rows,now,choices,options,cooling,tariff):
+        """Link only observations of the very same open contact and episode."""
+        joined={}
+        if not self._cooling_learning(reader.container):return joined
+        for kind,(ids,episode,signals,_,_) in cooling.items():
+            if kind not in choices or not signals.get('window_open'):continue
+            source=ids[0]
+            facts,keys=self._room_signals(reader,rows,now,self._window_samples[source],tariff)
+            related=[]
+            for topic in ('rain','unusual'):
+                if topic in choices and options[topic][0][0]==source and options[topic][1]==episode:
+                    related.append(topic)
+                    facts.update(choices.pop(topic))
+            if facts:
+                choices[kind]=dict(signals,context=facts)
+                joined[kind]=(keys,tuple(related))
+        return joined
+
     async def review_windows(self,container,states):
         """One Qwen choice across eligible suggestions. Requested watches remain independent."""
         self._advice={}
+        self._room_detail={}
+        self._review_pins={}
         self._window_until={}
         from jarvis.assistant_single_day import coordinator_for,provider_class,AgendaProvider
         from jarvis.assistant_sources import SourceTools
@@ -958,6 +1096,7 @@ class ProactiveAssistanceManager:
         cooling=self._cooling_options(container,rows,allowed,now)
         reader=SourceTools(owner)
         await self._check_watches(reader,rows,now)
+        history=self._home_history(reader,rows,now,sample=True)
         try:self._follow_evening(reader,rows,now)
         except (AttributeError,KeyError,ValueError,TypeError,OverflowError):
             pass  # Incomplete evidence is never a recovery.
@@ -989,6 +1128,10 @@ class ProactiveAssistanceManager:
             if kind in cooling:
                 choices[kind]=signals
                 continue
+            if kind in ('rain','unusual'):
+                prior=self._store.get(self._signature('cooling-window:'+ids[0])[:24])
+                if (prior and 'notification' in prior.delivered_channels and prior.created_at>=episode
+                        and kind in prior.metadata.get('combined',())):continue
             if self.paused(container,kind,ids[0]):continue
             subject='insight:'+ids[0]+(':evening' if kind=='evening' else '')
             if self._store.is_suppressed(subject):continue
@@ -1000,12 +1143,25 @@ class ProactiveAssistanceManager:
                         and record.status in (ProactiveSuggestionStatus.PENDING,ProactiveSuggestionStatus.SNOOZED)
                         and (kind=='unusual' or record.metadata.get('match')==self._signature(summary))):
                     self._show_advice(record,container,now,summary)
+                    if kind in ('rain','unusual','electricity','routine','high_import'):
+                        self._pin_advice(reader,rows,now,record,kind,ids)
                 continue
             if record and (record.updated_at+timedelta(minutes=self.policy.cooldown_minutes)>now
                            or record.snoozed_until and record.snoozed_until>now):continue
             choices[kind]=signals
         if (not choices or self._window_until or (now<self._retry_after and not cooling)
                 or owner.foreground or owner.clock()-owner.last_activity<10):return
+        if rate_revision!=self._store.rate_preference()[1]:
+            tariff.clear()
+            choices.pop('electricity',None)
+        joined=self._combine_rooms(reader,rows,now,choices,options,cooling,tariff)
+        if not choices:return
+        for kind in choices:
+            category='cooling' if kind in cooling else kind
+            topic=options[kind][0][0]
+            prior=self._advice_totals(r for r in history if r[1:3]==(category,topic))
+            if category in prior:
+                choices[kind]=dict(choices[kind],past=prior[category])
         if not hasattr(owner,'coordinator'):owner.coordinator=coordinator_for(owner)
         coordinator=owner.coordinator
         if coordinator.inferences or coordinator.inference_slots.locked():return
@@ -1013,7 +1169,7 @@ class ProactiveAssistanceManager:
             if not owner.background.slot.acquire(blocking=False):return
             try:
                 if not owner.foreground and owner.clock()-owner.last_activity>=10:
-                    if len(choices)==1 and cooling and next(iter(choices.values())).get('window_open'):
+                    if len(choices)==1 and cooling and not joined and not any('past' in o for o in choices.values()) and next(iter(choices.values())).get('window_open'):
                         name,drop=next(iter(choices.items()))
                         question=owner.provider.window_advice(before=drop['earlier_C'],after=drop['current_C'],
                                                               minutes=drop['minutes_apart'])
@@ -1035,27 +1191,53 @@ class ProactiveAssistanceManager:
         subject=('cooling-window:' if kind in cooling else 'insight:')+ids[0]+(':evening' if kind=='evening' else '')
         if self._permitted(container,self._clock())!=allowed:return
         # The existing single cooling observation uses the just-captured pair.
-        single_window=kind in cooling and len(choices)==1 and choices[kind].get('window_open')
+        single_window=kind in cooling and kind not in joined and 'past' not in choices[kind] and len(choices)==1 and choices[kind].get('window_open')
         latest=rows if single_window else await container.home_assistant.get_states_isolated()
         current=[r for r in latest if r.get('entity_id') in allowed]
         at=self._clock()
         if (owner.foreground or owner.clock()-owner.last_activity<10 or not timedelta(0)<=at-now<=timedelta(seconds=15)
                 or self._permitted(container,at)!=allowed or not usable(current,at)):return
+        combined=()
+        if kind in joined:
+            keys,combined=joined[kind]
+            ids=tuple(dict.fromkeys((*ids,*keys,*(k for topic in combined for k in options[topic][0]))))
         def snapshot(items):
             return {r['entity_id']:(r.get('state'),r.get('last_changed'),r.get('attributes')) for r in items if r['entity_id'] in ids}
         if snapshot(current)!=snapshot(rows):return
+        if any('past' in item for item in choices.values()) and self._home_history(reader,current,at)!=history:return
         if kind in cooling:
+            if any(self._store.is_suppressed('insight:'+key) for key in ids):return
             sample=self._window_samples.get(ids[0])
             if (not sample or sample[3]!=episode or self._store.is_suppressed('insight:'+ids[0])
                     or self.window_samples(container.situational_intelligence,allowed,current,at).get(ids[0],())[:4]!=sample[:4]):return
+            if kind in joined:
+                if not self._cooling_learning(container):return
+                facts,support=self._room_signals(reader,current,at,sample,tariff)
+                extra=''
+                if support!=keys or rate_revision!=self._store.rate_preference()[1]:return
+                if 'first_hour_NOK' in facts:
+                    if tariff['first_hour_start']<=at+timedelta(seconds=self.policy.scan_interval_seconds):return
+                    extra+=' A cheaper electricity hour is ahead.'
+                if 'outside_C' in facts:extra+=f" Outside {facts['outside_C']:g} °C."
+                for topic in combined:
+                    facts.update(options[topic][2])
+                    if topic=='rain':
+                        if self._store.is_suppressed('insight:'+options[topic][0][1]):return
+                        extra+=' Rain is forecast soon.'
+                    else:extra+=' It was closed at this hour on the previous three days.'
+                if choices[kind]['context']!=facts:return
+                self._room_detail[subject]=(extra,rate_revision,tariff.get('source') if 'first_hour_NOK' in facts else None,ids)
             candidate=ProactiveCandidate(ProactiveSuggestionKind.ATTENTION,subject,
-                summary+' '+question,reason,0.9,ids)
+                summary+' '+question,reason,0.9,(ids[0],sample[2]))
             if self.policy.permits_candidate(candidate,suppressed=self._store.is_suppressed(subject)):
                 until=at+timedelta(seconds=self.policy.scan_interval_seconds)
                 self._window_until[subject]=until
-                self._store.upsert(replace(self._suggestion(candidate,None,at),
-                    metadata={'pair':self._signature(repr(sample[:3]))},
-                    expires_at=max(until,at+timedelta(minutes=self.policy.cooldown_minutes))))
+                window_record=replace(self._suggestion(candidate,None,at),
+                    metadata={'pair':self._signature(repr(sample[:3])),'combined':list(combined),'kind':'cooling',
+                              'label':self._signature(sample[1])},
+                    expires_at=max(until,at+timedelta(minutes=self.policy.cooldown_minutes)))
+                self._store.upsert(window_record)
+                self._pin_advice(reader,current,at,window_record,'cooling',window_record.source_ids)
                 self._bound_pending()
             return
         if kind in ('high_import','normal_import'):
@@ -1091,6 +1273,12 @@ class ProactiveAssistanceManager:
                       'label':self._signature(reader.opening_rows(rows).get(ids[0],'')),
                       'match':self._signature(summary)})
         self._store.upsert(record)
+        if kind in ('rain','unusual','electricity','routine','high_import'):
+            self._pin_advice(reader,current,at,record,kind,ids)
+        if kind=='normal_import' and parent:
+            origin=self._signature(parent.suggestion_id+parent.created_at.isoformat())
+            if any(r[:3]==(origin,'high_import',ids[0]) for r in history):
+                self._store.record_outcome(origin,'usual')
         self._show_advice(record,container,now,summary)
         self._bound_pending()
 
@@ -1105,6 +1293,13 @@ class ProactiveAssistanceManager:
 
     def _visible(self,record,now):
         if record.subject.startswith('cooling-window:'):
+            if detail:=self._room_detail.get(record.subject):
+                _,revision,rate,ids=detail
+                if (not set(ids)<=self._permitted(self._cooling_home,now)
+                        or any(self._store.is_suppressed('insight:'+k) for k in ids)
+                        or not self._cooling_learning(self._cooling_home)):return False
+                if revision!=self._store.rate_preference()[1]:return False
+                if rate and self.paused(self._cooling_home,'electricity',rate):return False
             return bool(self._cooling_home and set(record.source_ids)<=self._permitted(self._cooling_home,now)
                         and not self._store.is_suppressed(record.subject)
                         and not self._store.is_suppressed('insight:'+record.source_ids[0]))
@@ -1126,6 +1321,8 @@ class ProactiveAssistanceManager:
                     and not self._store.is_suppressed(record.subject))
 
     def _display(self,record):
+        if detail:=self._room_detail.get(record.subject):
+            return replace(record,message=record.message+detail[0])
         if record.subject.startswith('insight:'):
             return replace(record,message=self._advice[record.subject][2])
         return record
@@ -1407,6 +1604,8 @@ class ProactiveAssistanceManager:
                 continue
             r=self._store.get(identifier)
             if (r and r.created_at==created and 'notification' in r.delivered_channels
+                    and (r.metadata.get('kind')!='cooling' or self._cooling_learning(container)
+                         and not self._store.is_suppressed('insight:'+r.source_ids[0]))
                     and (r.metadata.get('kind')!='evening'
                          or self._evening_valid(container,r.source_ids[0],now,self._evening_notice))
                     and (r.metadata.get('kind')!='overnight' or self.policy.notification_enabled
@@ -1424,7 +1623,10 @@ class ProactiveAssistanceManager:
         record = self._store.get(suggestion_id)
         if record is None or channel in record.delivered_channels:
             return
-        if channel=='notification' and record.subject.startswith('insight:') and self._visible(record,self._clock()):
+        pin=self._review_pins.get(record.subject)
+        if pin and pin[1]=='cooling' and not self._cooling_learning(self._cooling_home):pin=None
+        if (channel=='notification' and (record.subject.startswith('insight:') or pin)
+                and self._visible(record,self._clock())):
             meta=record.metadata
             if (meta.get('comparison') and meta.get('adjustment') and self._night_report
                     and self._night_report[0]==(record.created_at,meta['sources']) and self._night_report[2]):
@@ -1439,6 +1641,9 @@ class ProactiveAssistanceManager:
                     self._store.save_night(binding,meta['direction'],meta['limit'],meta['adjustment'],**self._night_report[2])
                 record=replace(record,metadata={k:v for k,v in meta.items() if k!='adjustment'})
             token=hashlib.sha256((suggestion_id+record.created_at.isoformat()).encode()).hexdigest()
+            if (pin and pin[0]==record.created_at and self._shared_advice(self._cooling_home)
+                    and (pin[1]!='cooling' or self._cooling_learning(self._cooling_home))):
+                self._store.record_advice(token,pin[1],pin[2],self._clock().timestamp())
             if meta.get('kind')=='evening':self._track_evening(token,record,self._clock())
             self._notices[token]=(suggestion_id,record.created_at,self._clock())
             while len(self._notices)>self.policy.maximum_pending:

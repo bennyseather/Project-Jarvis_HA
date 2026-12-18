@@ -64,6 +64,9 @@ class SQLiteProactiveStore:
                 token TEXT PRIMARY KEY, binding TEXT NOT NULL, scope TEXT NOT NULL,
                 stamp REAL NOT NULL, due REAL NOT NULL, threshold REAL NOT NULL,
                 initial INTEGER NOT NULL, later INTEGER, rating INTEGER)""")
+            self._connection.execute("""CREATE TABLE IF NOT EXISTS proactive_advice_history (
+                token TEXT PRIMARY KEY, kind TEXT NOT NULL, sources TEXT NOT NULL, stamp REAL NOT NULL,
+                outcome TEXT, rating INTEGER)""")
             if version < 4:
                 self._connection.execute("UPDATE schema_version SET version=4")
 
@@ -166,6 +169,7 @@ class SQLiteProactiveStore:
             self._connection.execute('DELETE FROM proactive_evening_delays WHERE until_at<=?',(now,))
             self._connection.execute('DELETE FROM proactive_night_controls WHERE paused=0 AND disputed_until<=?',(now,))
             self._connection.execute('DELETE FROM proactive_evening_checks WHERE stamp<=?',(now-30*86400,))
+            self._connection.execute('DELETE FROM proactive_advice_history WHERE stamp<=?',(now-30*86400,))
         cutoff=now-30*86400
         if self._connection.execute('SELECT 1 FROM proactive_night_results WHERE ended<=?',(cutoff,)).fetchone():
             with self._connection:
@@ -189,6 +193,34 @@ class SQLiteProactiveStore:
             FROM proactive_night_results WHERE binding=? AND ended>? AND ended<=?""",
             (binding,now-30*86400,now)).fetchone()
 
+    def record_advice(self,token,kind,sources,stamp):
+        if kind not in ('cooling','rain','unusual','routine','electricity','high_import') or not sources:return
+        with self._connection:
+            self._connection.execute("""INSERT OR IGNORE INTO proactive_advice_history
+                VALUES (?,?,?,?,NULL,NULL)""",(token,kind,json.dumps(sources),stamp))
+            self._connection.execute("""DELETE FROM proactive_advice_history WHERE token IN
+                (SELECT token FROM proactive_advice_history ORDER BY stamp DESC LIMIT -1 OFFSET 128)""")
+
+    def advice_history(self,stamp):
+        return self._connection.execute("""SELECT token,kind,sources,stamp,outcome,rating
+            FROM proactive_advice_history WHERE stamp>? AND stamp<=? ORDER BY stamp DESC""",
+            (stamp-30*86400,stamp)).fetchall()
+
+    def record_outcome(self,token,result):
+        if result not in ('closed','open','usual'):raise ValueError('Unknown outcome')
+        with self._connection:
+            self._connection.execute("""UPDATE proactive_advice_history SET outcome=?
+                WHERE token=? AND outcome IS NULL""",(result,token))
+
+    def feedback_available(self,token):
+        return bool(self._connection.execute("""SELECT 1 FROM proactive_advice_history
+            WHERE token=? AND rating IS NULL""",(token,)).fetchone())
+
+    def rate_advice(self,advice_token,useful):
+        with self._connection:
+            return self._connection.execute("""UPDATE proactive_advice_history SET rating=?
+                WHERE token=? AND rating IS NULL""",(int(useful),advice_token)).rowcount==1
+
     def rate_preference(self):
         row=self._connection.execute('SELECT mode, revision FROM proactive_rate_preference WHERE id=1').fetchone()
         return row or ('standard',0)
@@ -211,6 +243,8 @@ class SQLiteProactiveStore:
         with self._connection:
             self._connection.execute('DELETE FROM proactive_ratings WHERE updated<?',(now-30*86400,))
             if self.ratings(topic,now)[0]!=previous or notice==previous:return False
+            self._connection.execute("UPDATE proactive_advice_history SET rating=? WHERE token=? AND rating IS NULL",
+                                     (int(not days and not pause),notice))
             self._connection.execute("INSERT OR REPLACE INTO proactive_ratings VALUES (?,?,?,?,?)",
                                      (topic,notice,json.dumps(days),until,now))
         return self.ratings(topic,now)==(notice,days,until)
@@ -265,6 +299,7 @@ class SQLiteProactiveStore:
             self._connection.execute("DELETE FROM proactive_night_controls")
             self._connection.execute("DELETE FROM proactive_evening_delays")
             self._connection.execute("DELETE FROM proactive_evening_checks")
+            self._connection.execute("DELETE FROM proactive_advice_history")
 
     def suppress(self, subject: str, created_at: datetime) -> None:
         with self._connection:

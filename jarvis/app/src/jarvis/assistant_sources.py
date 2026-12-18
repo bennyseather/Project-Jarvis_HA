@@ -2149,7 +2149,7 @@ class SourceTools:
                 facts={'scope':scope,'single_exception_verified':False}
                 return result(facts,sources=[self.source('home_assistant',digest(facts))])
             service=getattr(self.container,'situational_intelligence',None)
-            special={'heating_outlook','night_pattern','inspect_overnight','explain_overnight','clarify_topic','thermal_check','today_events','away_events','events_since','opening_duration','energy_use','energy_prices','daily_brief',
+            special={'heating_outlook','night_pattern','review_home_advice','inspect_overnight','explain_overnight','clarify_topic','thermal_check','today_events','away_events','events_since','opening_duration','energy_use','energy_prices','daily_brief',
                      'notice_reason','notice_window','notice_contact'}
             if (a!={'entity_handles':[]} or scope not in special|{'home_overview','recent_changes','bedtime_check','leaving_check','relax_check','routine_advice','lights_on','unknown_devices','exceptions','unfinished_devices'}
                     or not service or not service.policy.enabled):
@@ -2176,6 +2176,9 @@ class SourceTools:
                 query=(state.turn.get('house_context') or {}).get('reference','')
                 if scope=='opening_duration':query=state.turn['text']
                 if scope.startswith('notice_'):details=self.notice_facts(rows,scope,state.turn.get('house_context') or {})
+                elif scope=='review_home_advice':
+                    manager=self.container.proactive_manager
+                    details={'totals':manager.advice_review(self,rows,now)}
                 elif scope=='inspect_overnight':
                     records=self.night_records(rows,now)
                     state.turn['night_refs']={n:digest(item) for n,item in records.items()}

@@ -1,3 +1,7 @@
+## 0.45.214
+
+- Combine related household observations, prioritise competing advice and review measured outcomes separately from feedback.
+
 ## 0.45.213
 
 - Recheck a room after evening advice, consider measured outcomes and confirmed feedback, and review the results on request.
