@@ -1,3 +1,7 @@
+## 0.45.213
+
+- Recheck a room after evening advice, consider measured outcomes and confirmed feedback, and review the results on request.
+
 ## 0.45.212
 
 - Check evening room conditions against shared limits and prior outcomes. Let local Qwen suggest a check, wait or stay quiet without changing settings.

@@ -60,8 +60,58 @@ class SQLiteProactiveStore:
                 binding TEXT PRIMARY KEY, paused INTEGER NOT NULL, disputed_until REAL NOT NULL)""")
             self._connection.execute("""CREATE TABLE IF NOT EXISTS proactive_evening_delays (
                 binding TEXT PRIMARY KEY, until_at REAL NOT NULL)""")
+            self._connection.execute("""CREATE TABLE IF NOT EXISTS proactive_evening_checks (
+                token TEXT PRIMARY KEY, binding TEXT NOT NULL, scope TEXT NOT NULL,
+                stamp REAL NOT NULL, due REAL NOT NULL, threshold REAL NOT NULL,
+                initial INTEGER NOT NULL, later INTEGER, rating INTEGER)""")
             if version < 4:
                 self._connection.execute("UPDATE schema_version SET version=4")
+
+    def begin_evening_check(self,token,binding,scope,stamp,due,limit,cold):
+        """One compact receipt per delivered suggestion. Keep no text or sensor readings."""
+        if not (16<=limit<=23 and stamp<due<=stamp+18*3600):return
+        with self._connection:
+            self._connection.execute("""INSERT OR IGNORE INTO proactive_evening_checks
+                VALUES (?,?,?,?,?,?,?,NULL,NULL)""",(token,binding,scope,stamp,due,limit,int(cold)))
+            self._connection.execute("""DELETE FROM proactive_evening_checks WHERE token IN
+                (SELECT token FROM proactive_evening_checks ORDER BY stamp DESC LIMIT -1 OFFSET 64)""")
+
+    def due_evening_checks(self,now):
+        return self._connection.execute("""SELECT token,binding,due,threshold FROM proactive_evening_checks
+            WHERE due BETWEEN ? AND ? AND later IS NULL""",(now-2700,now)).fetchall()
+
+    def finish_evening_check(self,token,now,cold):
+        with self._connection:
+            return self._connection.execute("""UPDATE proactive_evening_checks SET later=?
+                WHERE token=? AND due BETWEEN ? AND ? AND later IS NULL""",
+                (int(cold),token,now-2700,now)).rowcount==1
+
+    def has_evening_checks(self,now):
+        return bool(self._connection.execute("""SELECT 1 FROM proactive_evening_checks
+            WHERE stamp>? AND stamp<=? LIMIT 1""",(now-30*86400,now)).fetchone())
+
+    def evening_results(self,binding,now,limit=None):
+        rows=self._connection.execute("""SELECT initial,later,rating,due,threshold
+            FROM proactive_evening_checks WHERE binding=? AND stamp>? AND stamp<=?""",
+            (binding,now-30*86400,now)).fetchall()
+        if limit is not None:rows=[r for r in rows if r[4]==limit]
+        if not rows:return
+        return dict(notices=len(rows),recovered=sum(a==1 and b==0 for a,b,*_ in rows),
+                    still_cold=sum(a==b==1 for a,b,*_ in rows),
+                    cooled=sum(a==0 and b==1 for a,b,*_ in rows),
+                    stayed_above=sum(a==b==0 for a,b,*_ in rows),
+                    waiting=sum(b is None and due>=now-2700 for _,b,_,due,_ in rows),
+                    unknown=sum(b is None and due<now-2700 for _,b,_,due,_ in rows),
+                    useful=sum(r[2]==1 for r in rows),unhelpful=sum(r[2]==0 for r in rows))
+
+    def evening_unrated(self,token,binding):
+        return bool(self._connection.execute("""SELECT 1 FROM proactive_evening_checks
+            WHERE token=? AND binding=? AND rating IS NULL""",(token,binding)).fetchone())
+
+    def rate_evening(self,evening_token,binding,useful):
+        with self._connection:
+            return self._connection.execute("""UPDATE proactive_evening_checks SET rating=?
+                WHERE token=? AND binding=? AND rating IS NULL""",(int(useful),evening_token,binding)).rowcount==1
 
     def evening_delays(self,now):
         return {row[0] for row in self._connection.execute(
@@ -84,7 +134,7 @@ class SQLiteProactiveStore:
 
     def night_version(self,binding,scope,now):
         import hashlib
-        data=(binding,scope,self.night_control(scope,now),self.night_result(binding,now))
+        data=(binding,scope,self.night_control(scope,now),self.night_result(binding,now),self.evening_results(binding,now))
         return hashlib.sha256(repr(data).encode()).hexdigest()
 
     def change_night(self,binding,scope,operation,version,now):
@@ -101,6 +151,10 @@ class SQLiteProactiveStore:
             elif operation=='forget_comparison':
                 self._connection.execute('DELETE FROM proactive_night_results WHERE binding=?',(binding,))
             else:raise ValueError('Unknown learning operation')
+            if operation=='forget_comparison':
+                self._connection.execute('DELETE FROM proactive_evening_checks WHERE binding=?',(binding,))
+            elif operation in ('dispute_advice','pause_learning'):
+                self._connection.execute('UPDATE proactive_evening_checks SET due=0 WHERE scope=? AND later IS NULL',(scope,))
             if paused or until:
                 self._connection.execute('UPDATE proactive_night_controls SET paused=?, disputed_until=? WHERE binding=?',
                                          (int(paused),until,scope))
@@ -111,6 +165,7 @@ class SQLiteProactiveStore:
         with self._connection:
             self._connection.execute('DELETE FROM proactive_evening_delays WHERE until_at<=?',(now,))
             self._connection.execute('DELETE FROM proactive_night_controls WHERE paused=0 AND disputed_until<=?',(now,))
+            self._connection.execute('DELETE FROM proactive_evening_checks WHERE stamp<=?',(now-30*86400,))
         cutoff=now-30*86400
         if self._connection.execute('SELECT 1 FROM proactive_night_results WHERE ended<=?',(cutoff,)).fetchone():
             with self._connection:
@@ -209,6 +264,7 @@ class SQLiteProactiveStore:
             self._connection.execute("DELETE FROM proactive_night_results")
             self._connection.execute("DELETE FROM proactive_night_controls")
             self._connection.execute("DELETE FROM proactive_evening_delays")
+            self._connection.execute("DELETE FROM proactive_evening_checks")
 
     def suppress(self, subject: str, created_at: datetime) -> None:
         with self._connection:

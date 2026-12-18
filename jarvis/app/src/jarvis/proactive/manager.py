@@ -387,6 +387,14 @@ class ProactiveAssistanceManager:
         if set(records)!={token}:return
         r=records[token]
         kind=r.metadata['kind']
+        if kind=='evening':
+            area,name,*_=self._evening_notice[0]
+            binding=self.night_binding(r.source_ids[0],self.night_label(area,name))
+            if not self._store.evening_unrated(token,binding):return
+            change=dict(evening_token=token,binding=binding,useful=useful)
+            return change,(f"Shared evening heating suggestion for {name} — mark as "
+                           f"{'useful' if useful else 'unhelpful'} for future advice. "
+                           "Keep feedback for up to 30 days from delivery. No device changes.")
         topic=self.rating_topic(container,kind,r.source_ids[0])
         if not topic:return
         now=self._clock()
@@ -762,11 +770,56 @@ class ProactiveAssistanceManager:
             if stamp and record.created_at<=stamp<=at:
                 self._show_advice(record,container,at,name+' —')
 
+    def _track_evening(self,token,record,now):
+        from jarvis.assistant_sources import ZONE
+        area,name,limit,_,_=self._evening_notice[0]
+        binding=self.night_binding(record.source_ids[0],self.night_label(area,name))
+        due=now.astimezone(ZONE)+timedelta(minutes=45)
+        # Late suggestions get a morning check, never an overnight interruption.
+        if due.hour>=22:due=(due+timedelta(days=1)).replace(hour=7,minute=0,second=0,microsecond=0)
+        self._store.begin_evening_check(token,binding,self.night_scope(area),now.timestamp(),
+                                        due.timestamp(),limit,self._evening_initial)
+
+    @staticmethod
+    def _evening_temperature(reader,row):
+        raw=row['attributes'].get('current_temperature') if row['entity_id'].startswith('climate.') else row['state']
+        return reader.degrees(raw,precise=True)
+
+    def _follow_evening(self,reader,rows,now):
+        """Sample only the same unambiguous source on a later permitted home scan."""
+        container=reader.container
+        stamp=now.timestamp()
+        due=self._store.due_evening_checks(stamp)
+        if not due or not self._evening_learning(container,now):return
+        topology=container.situational_intelligence._assembler
+        snapshot=topology.assemble(rows,captured_at=now)
+        indexed={r['entity_id']:r for r in rows}
+        for name in topology._area_names.values():
+            room=reader.night_room(rows,now,name,snapshot=snapshot)
+            if not room or room[1]!=name:continue
+            area,_,sources=room
+            key=sources['room']
+            binding=self.night_binding(key,self.night_label(area,name))
+            if not self.night_learning_allowed(container,key,now,area):continue
+            if self._store.is_suppressed('insight:'+key+':evening'):continue
+            row=indexed[key]
+            seen=reader.instant(row.get('last_reported') or row.get('last_updated'))
+            if (not seen or not 0<=stamp-seen.timestamp()<=900
+                    or row.get('state') in (None,'unavailable','unknown')):continue
+            value=self._evening_temperature(reader,row)
+            if value is None:continue
+            for token,expected,start,limit in due:
+                if expected==binding and start<=seen.timestamp():
+                    self._store.finish_evening_check(token,stamp,value<limit)
+
     def _evening_enabled(self,container,now):
         from jarvis.assistant_sources import ZONE
+        return 16<=now.astimezone(ZONE).hour<22 and self._evening_learning(container,now)
+
+    def _evening_learning(self,container,now):
         from jarvis.household_speaker import shared_knowledge_enabled
         owner=getattr(container,'companion',None)
-        return (16<=now.astimezone(ZONE).hour<22 and self.policy.notification_enabled
+        return (self.policy.notification_enabled
                 and owner and owner.policy.data.get('enabled')
                 and owner.policy.data.get('conversation_mode')=='qwen_assistant'
                 and self._learning(container) and 'temperature' not in container.adaptive_preferences._disabled_categories
@@ -811,7 +864,7 @@ class ProactiveAssistanceManager:
             if limit is None:
                 heat=indexed.get(sources.get('heating'))
                 if not heat or heat['state']!='heat':continue
-                limit=reader.degrees(heat['attributes'].get('temperature'))
+                limit=reader.degrees(heat['attributes'].get('temperature'),precise=True)
             if limit is None or not 16<=limit<=23:continue
             windows=tuple(sorted(e.entity_id for e in snapshot.entities if e.area_id==area
                           and e.domain=='binary_sensor' and e.attributes.get('device_class')=='window'))
@@ -851,6 +904,8 @@ class ProactiveAssistanceManager:
         summary=(f"{name} now {facts['room_now']:g} °C. Below the {basis[0]} of {limit:g} °C on "
                  f"{facts['below_last_five']} of 5 nights. Forecast outdoor low {facts['outside_low']:g} °C.")
         signals={k:v for k,v in facts.items() if k not in ('subject','local_time','cheaper_at','cheaper_price')}
+        prior_checks=self._store.evening_results(self.night_binding(key,self.night_label(area,name)),now.timestamp(),limit)
+        if prior_checks:signals['followups']=prior_checks
         signals['basis']=basis[0]
         signals['room_above_limit_C']=round(facts['room_now']-limit,2)
         signals['forecast_low_above_limit_C']=round(facts['outside_low']-limit,2)
@@ -903,6 +958,9 @@ class ProactiveAssistanceManager:
         cooling=self._cooling_options(container,rows,allowed,now)
         reader=SourceTools(owner)
         await self._check_watches(reader,rows,now)
+        try:self._follow_evening(reader,rows,now)
+        except (AttributeError,KeyError,ValueError,TypeError,OverflowError):
+            pass  # Incomplete evidence is never a recovery.
         try:await self._check_night(reader,rows,now)
         except (OSError,RuntimeError,TimeoutError,ValueError,KeyError,TypeError,AttributeError,OverflowError):
             pass  # A missing night report must not block other suggestions.
@@ -1019,7 +1077,12 @@ class ProactiveAssistanceManager:
         if kind=='evening':
             if (not self._evening_valid(container,ids[0],at,evening)
                     or self._evening_rooms(reader,current,at).get(ids[0])!=evening[0]):return
+            check_key=self.night_binding(ids[0],self.night_label(*evening[0][:2]))
+            if self._store.evening_results(check_key,at.timestamp(),evening[0][2])!=choices[kind].get('followups'):return
             self._evening_notice=evening
+            reading=self._evening_temperature(reader,next(r for r in current if r['entity_id']==ids[0]))
+            if reading is None:return
+            self._evening_initial=reading<evening[0][2]
         if kind=='routine' and not self._routine_enabled(container):return
         candidate=ProactiveCandidate(ProactiveSuggestionKind.ATTENTION,subject,question,reason,0.9,ids)
         if not self.policy.permits_candidate(candidate,suppressed=self._store.is_suppressed(subject)):return
@@ -1376,6 +1439,7 @@ class ProactiveAssistanceManager:
                     self._store.save_night(binding,meta['direction'],meta['limit'],meta['adjustment'],**self._night_report[2])
                 record=replace(record,metadata={k:v for k,v in meta.items() if k!='adjustment'})
             token=hashlib.sha256((suggestion_id+record.created_at.isoformat()).encode()).hexdigest()
+            if meta.get('kind')=='evening':self._track_evening(token,record,self._clock())
             self._notices[token]=(suggestion_id,record.created_at,self._clock())
             while len(self._notices)>self.policy.maximum_pending:
                 del self._notices[next(iter(self._notices))]

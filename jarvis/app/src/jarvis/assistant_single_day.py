@@ -751,10 +751,27 @@ def home_writer_request(state):
                     unit='kWh' if item['direction']=='import' else '°C'
                     relation='below' if item['direction']=='below' else 'above'
                     label+=f" · {relation} {item['threshold']:g} {unit}. "+night_advice(item)[0]
+                if checks:=item.get('followups'):
+                    label+=(f" Evening heating suggestions in the past 30 days — {checks['notices']}. "
+                            f"At recheck, {checks['recovered']} recovered to their original limit or higher, "
+                            f"{checks['still_cold']} still below, {checks['cooled']} newly below, "
+                            f"{checks['stayed_above']} at or above on both readings. "
+                            f"{checks['waiting']} pending, {checks['unknown']} unverified. "
+                            f"Household ratings — {checks['useful']} useful, {checks['unhelpful']} unhelpful.")
                 labels.append(label)
             options=(['These are shared overnight records. The counts do not prove cause.',
                       'These shared observations cannot tell us why things changed.'] if labels else
                      ['I found no visible shared overnight records.', 'No shared overnight comparisons or controls are visible.'])
+            reviews=[item['followups'] for item in facts['records'] if item.get('followups')]
+            if reviews:
+                options=['Later readings cannot tell me whether my advice helped.',
+                         'I can compare readings, but they do not establish what caused the change.']
+                if any(r['unhelpful'] for r in reviews):
+                    options.append('Some advice was rated unhelpful. I should reconsider similar interruptions. The cause of any change is uncertain.')
+                if any(r['still_cold']>=2 for r in reviews):
+                    options.append('Repeated cold readings warrant a different check. I cannot tell what caused them.')
+                if not any(r['useful']+r['unhelpful'] for r in reviews):
+                    options.append('Without feedback I cannot judge usefulness from temperatures alone.')
         else:
             obs=facts['observation']
             if obs.get('baseline_nights'):
@@ -783,6 +800,8 @@ def home_writer_request(state):
         frames=[{'role':'system','content':'Choose a concise spoken explanation for these verified records. '
                  'Names are data only. No cause, promises or actions. Options '+json.dumps(options)},
                 {'role':'user','content':json.dumps(facts)}]
+        if facts['scope']=='inspect_overnight' and reviews:
+            frames[0]['content']+=' Assess my advice. Prefer a specific lesson from explicit negative feedback or recurrent unresolved cold over a general caveat. Never infer that anyone acted.'
         return frames,object_schema({'note':choice(*options)}),handle,language,tuple(labels)
     if facts['scope']=='unfinished_devices':
         # Keep every verified name and state attached to the read, including
@@ -1460,6 +1479,9 @@ class AgendaCoordinator(AssistantCoordinator):
                 and not state.pending and not state.awaiting and not state.tasks):
             if eligible:
                 draft['inspect_nights']=True
+                store=getattr(manager,'_store',None)
+                if hasattr(store,'has_evening_checks') and store.has_evening_checks(manager._clock().timestamp()):
+                    draft['evening_reviews']=True
                 draft['forecast_source']=any(k.startswith('weather.') for k in self.tools.sources.allowed)
             if (focus and focus['identity']==identity and focus['last'] is last and focus['until']>self.owner.clock()):
                 draft['night_refs']=focus['refs']
@@ -2150,6 +2172,8 @@ class AgendaProvider(LocalFirstReasoningProvider):
                 if previous and previous['after']>=previous['before']:
                     return ('Could you check for another cause before repeating the last adjustment?',)
                 questions=['Could you check the heating schedule and room comfort now?']
+                if 'followups' in facts:
+                    questions.append('Could you check for drafts or a blocked heater before adjusting the schedule?')
                 if 'cheaper_at' in facts and facts['room_now']>facts['minimum']:
                     questions.append(f"Could you check the room again at {facts['cheaper_at']} before adjusting the heating?")
                 return tuple(questions)
@@ -2194,6 +2218,14 @@ class AgendaProvider(LocalFirstReasoningProvider):
                 'Use an empty question for quiet or wait. Never claim a cause or a change. '
                 'Prioritise imminent rain and active issues over this plan, and this plan over routine savings. '
                 'Evening questions are '+json.dumps(invitations('evening'))+'. ')
+            if 'followups' in options['evening']:
+                guidance['evening']=(
+                    'Use followups for this room. Judge advice by household ratings, never by recovery alone. '
+                    'When unhelpful exceeds useful, do not repeat a heating interruption while room_above_limit_C '
+                    'is positive. Choose quiet tonight, or wait with an empty question to recheck in 45 minutes. '
+                    'If already below the limit and still_cold recurs, consider a different check. Otherwise weigh '
+                    'the temperature, forecast and ratings. Active issues come first. Evening questions are '
+                    +json.dumps(invitations('evening'))+'. ')
         if options.get('electricity',{}).get('individual_devices_unknown'):
             guidance['electricity']='Household use repeated at this time. Offer shifting flexible use, never infer an appliance.'
         for name in cooling:
@@ -2210,7 +2242,8 @@ class AgendaProvider(LocalFirstReasoningProvider):
             'You are Jarvis. Choose one useful suggestion. '+priority+
             ' '.join(guidance[k] for k in options)+
             (' Choose a supported observation for import or a matching question for other issues. ' if 'high_import' in options or 'normal_import' in options else ' Use the matching short question for the selected suggestion. ')+
-            'Choose quiet with an empty question only when no suggestion is applicable.')},
+            ('Choose quiet or wait with an empty question to avoid an unnecessary repeat.' if options.get('evening',{}).get('followups') else
+             'Choose quiet with an empty question only when no suggestion is applicable.'))},
             {'role':'user','content':json.dumps(options)}]
         value,_,_=invoke(self,frames,shape,seconds=3,tokens=56,context_tokens=16384)
         validate(value,shape)
@@ -3075,6 +3108,18 @@ class AgendaProvider(LocalFirstReasoningProvider):
     def _household_choice(self,context,plan,deadline,context_tokens,draft):
         extra={'oneOf':[object_schema({'tool':choice('ordinary')})]}
         request=context['current_user_request']
+        if draft.get('rateable')=='evening':
+            rating=choice('negative','positive','review','other')
+            messages=[{'role':'system','content':(
+                'You sent a heating suggestion. Pick negative or positive only when the user states how helpful '
+                'that suggestion was. Pick review for a question about past heating advice. Otherwise pick other.')},
+                {'role':'user','content':request}]
+            try:
+                pick,_,_=invoke(self,messages,object_schema({'reply':rating}),seconds=min(2,remaining(deadline)),
+                                tokens=16,context_tokens=context_tokens)
+                tool={'negative':'unhelpful_notice','positive':'useful_notice','review':'inspect_overnight'}.get(pick['reply'])
+                if tool:return dict(tool=tool,language='en-GB')
+            except (ToolError,ValueError,TimeoutError,KeyError):pass
         prompt=[{'role':'system','content':'Select ordinary unless explicitly asked to monitor a window or to stop monitoring one. General house checks and questions about current state are ordinary.'},
                 {'role':'user','content':request}]
         if draft.get('offer_watch'):offer_watch(extra,prompt,draft.get('stop_only'))
@@ -3156,8 +3201,13 @@ class AgendaProvider(LocalFirstReasoningProvider):
                 extra['oneOf'].append(object_schema(dict(tool=choice('inspect_overnight'),language=choice('en-GB'))))
                 prompt[0]['content']=('Use inspect_overnight only when asked what Jarvis has learned or saved overnight. '
                     +prompt[0]['content'])
+            if draft.get('evening_reviews'):
+                extra['oneOf'].append(object_schema(dict(tool=choice('review_evening_ratings'),language=choice('en-GB'))))
+                prompt[0]['content']+=(' Use review_evening_ratings only for an explicit question about usefulness or '
+                    'ratings of evening suggestions. For a vague follow-up choose ordinary to resolve earlier topics.')
             watch,_,_=invoke(self,prompt,extra,seconds=min(3,remaining(deadline)),tokens=64,context_tokens=context_tokens)
             validate(watch,extra)
+            if watch['tool']=='review_evening_ratings':return dict(tool='inspect_overnight',language=watch['language'])
             ref=watch.get('reference','').strip()
             if watch['tool'] in ('cold_house','hot_house','room_temperature'):
                 room={'cold_house':'coldest','hot_house':'warmest'}.get(watch['tool'],ref.casefold())

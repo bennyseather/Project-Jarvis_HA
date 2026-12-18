@@ -1103,6 +1103,57 @@ class OperationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(store.night_control(scope,stamp),(False,0))
             finally:store.close()
 
+    async def test_evening_threshold_preserves_precision(self):
+        from jarvis.assistant_sources import SourceTools
+        from jarvis.proactive.manager import ProactiveAssistanceManager
+        for raw,cold in [(16.96,True),(17.00,False),(17.04,False)]:
+            self.assertEqual(SourceTools.degrees(raw),17.0)
+            for row in [dict(entity_id='sensor.study',state=str(raw)),
+                        dict(entity_id='climate.study',state='heat',attributes={'current_temperature':raw})]:
+                value=ProactiveAssistanceManager._evening_temperature(SourceTools,row)
+                self.assertEqual(value,raw)
+                self.assertEqual(value<17,cold)
+        for invalid in (None,True,'nan','inf','unknown','56','-6'):
+            self.assertIsNone(SourceTools.degrees(invalid,precise=True))
+
+    async def test_evening_tracking_retention_feedback_and_forget(self):
+        from jarvis.proactive.store import SQLiteProactiveStore
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        now=1800000000
+        with TemporaryDirectory() as folder:
+            path=Path(folder)/'test.sqlite'
+            store=SQLiteProactiveStore(path)
+            store.begin_evening_check('n','binding','area',now,now+2700,17,True)
+            store.close()
+            store=SQLiteProactiveStore(path)
+            try:
+                started=store.night_version('binding','area',now)
+                self.assertFalse(store.finish_evening_check('n',now,False))
+                self.assertFalse(store.evening_results('other',now))
+                self.assertFalse(store.evening_results('binding',now,18))
+                self.assertTrue(store.finish_evening_check('n',now+2700,False))
+                self.assertFalse(store.finish_evening_check('n',now+2710,True))
+                self.assertFalse(store.rate_evening('n','other',False))
+                self.assertTrue(store.rate_evening('n','binding',False))
+                self.assertFalse(store.rate_evening('n','binding',True))
+                current=now+2800
+                review=store.evening_results('binding',current)
+                self.assertEqual((review['recovered'],review['unhelpful'],review['useful']),(1,1,0))
+                self.assertFalse(store.change_night('binding','area','forget_comparison',started,current))
+                version=store.night_version('binding','area',current)
+                self.assertTrue(store.change_night('binding','area','forget_comparison',version,current))
+                self.assertIsNone(store.evening_results('binding',current))
+                for n in range(3):
+                    store.begin_evening_check(str(n),'binding','area',now,now+2700,17,False)
+                version=store.night_version('binding','area',now)
+                self.assertTrue(store.change_night('binding','area','pause_learning',version,now))
+                self.assertFalse(store.due_evening_checks(now+2701))
+                self.assertEqual(store.evening_results('binding',now+2701)['unknown'],3)
+                store.expire_nights(now+30*86400)
+                self.assertIsNone(store.evening_results('binding',now+2701))
+            finally:store.close()
+
     async def test_evening_wait_and_quiet_after_restart(self):
         from jarvis.proactive.store import SQLiteProactiveStore
         from tempfile import TemporaryDirectory

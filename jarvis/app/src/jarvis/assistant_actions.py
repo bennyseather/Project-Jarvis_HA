@@ -1428,6 +1428,8 @@ class ActionTools:
             elif 'visit' in details:
                 service=self.container.stewardship
                 saved=service.policy.enabled and service.store.update_tips(details,service._clock())
+            elif 'evening_token' in details:
+                saved=manager._store.rate_evening(**details)
             elif 'notice' in details:
                 saved=manager._store.save_rating(**details,now=manager._clock().timestamp())
             elif 'overnight' in details:
@@ -1695,6 +1697,14 @@ class ActionTools:
         if request['value'] in ('useful_notice','unhelpful_notice'):
             preview=manager.rating_preview(self.container,request['token'],request['value']=='useful_notice')
             if not preview:raise ToolError('notice_unavailable','Choose a recent unrated household suggestion.')
+            if 'evening_token' in preview[0]:
+                self.sources.require_household()
+                rows=await asyncio.wait_for(self.container.home_assistant.get_states_isolated(),3)
+                allowed=manager._permitted(self.container,manager._clock())
+                rooms=manager._evening_rooms(self.sources,[r for r in rows if r.get('entity_id') in allowed],manager._clock())
+                if (not manager._evening_notice or manager._evening_notice[0] not in rooms.values()
+                        or manager.rating_preview(self.container,request['token'],request['value']=='useful_notice')!=preview):
+                    raise ToolError('notice_unavailable','Review the current household suggestion again.')
             return preview
         rows=await asyncio.wait_for(self.container.home_assistant.get_states_isolated(),3)
         if request['value'] in ('dispute_advice','forget_comparison','pause_learning','resume_learning'):
@@ -1702,7 +1712,7 @@ class ActionTools:
             current=self.sources.night_review(rows,manager._clock(),request)
             item=current['facts']
             op=request['value']
-            if ((op=='forget_comparison' and not item.get('previous'))
+            if ((op=='forget_comparison' and not (item.get('previous') or item.get('followups')))
                     or (op=='pause_learning' and item['paused']) or (op=='resume_learning' and not item['paused'])
                     or (op=='dispute_advice' and item['disputed'])):
                 raise ToolError('review_required','Review the available overnight records and current settings.')
@@ -1710,6 +1720,8 @@ class ActionTools:
                      'forget_comparison':'Delete the saved overnight comparison only. Keep existing controls and Home Assistant history.',
                      'pause_learning':'Pause overnight learning and tips until resumed. Keep prior results until normal expiry.',
                      'resume_learning':'Allow overnight learning and tips again, subject to existing privacy and advice controls.'}[op]
+            if op=='forget_comparison' and item.get('followups'):
+                summary='Delete this saved comparison, evening follow-ups and their ratings. Keep controls and Home Assistant history.'
             return (dict(night_control=op,binding=current['binding'],scope=current['scope'],version=current['version']),
                     f"Shared household setting for {item['subject']} — {summary} No device changes.")
         if request['value'] in ('overnight_above','overnight_below','stop_overnight','compare_above','compare_below','compare_import','stop_comparison'):

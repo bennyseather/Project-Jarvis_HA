@@ -1529,11 +1529,11 @@ class SourceTools:
         return matches[0]
 
     @staticmethod
-    def degrees(value,*,outside=False):
+    def degrees(value,*,outside=False,precise=False):
         if isinstance(value,bool):return None
         try:v=float(value)
         except (ValueError,TypeError,OverflowError):return None
-        if (-60 if outside else -5)<=v<=55:return round(v,1)
+        if (-60 if outside else -5)<=v<=55:return v if precise else round(v,1)
 
     async def temperature_sample(self,key,at):
         # Only an actual measurement near the same local hour. A recorder's
@@ -1873,7 +1873,7 @@ class SourceTools:
         if 'heating' not in sources:return facts,None
         heater=by_id[sources['heating']]
         attrs=heater['attributes']
-        target=self.degrees(attrs.get('temperature'))
+        target=self.degrees(attrs.get('temperature'),precise=passive_prices is not None)
         if heater['state']!='heat' or target is None or not fresh(heater):return facts,None
         facts['setpoint']=target
         topology=self.container.situational_intelligence._assembler
@@ -1977,8 +1977,15 @@ class SourceTools:
             scope=manager.night_scope(area)
             paused,until=store.night_control(scope,now.timestamp())
             saved=store.night_result(binding,now.timestamp())
-            if not subject and not (paused or until or saved):continue
+            # Explicit review can display retained results even while new learning is paused.
+            checks=None
+            if (area is not None and not store.is_suppressed('insight:'+key+':evening')
+                    and not store.is_suppressed('insight:'+key)
+                    and not store.is_suppressed('insight:'+key+':overnight')):
+                checks=store.evening_results(binding,now.timestamp())
+            if not subject and not (paused or until or saved or checks):continue
             row=dict(subject=name,paused=paused,disputed=bool(until))
+            if checks:row['followups']=checks
             if saved:
                 direction,limit,change,earlier,later,_=saved
                 if (direction=='import')!=(area is None):continue
