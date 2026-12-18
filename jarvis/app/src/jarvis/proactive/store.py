@@ -67,6 +67,10 @@ class SQLiteProactiveStore:
             self._connection.execute("""CREATE TABLE IF NOT EXISTS proactive_advice_history (
                 token TEXT PRIMARY KEY, kind TEXT NOT NULL, sources TEXT NOT NULL, stamp REAL NOT NULL,
                 outcome TEXT, rating INTEGER)""")
+            self._connection.execute("""CREATE TABLE IF NOT EXISTS proactive_optional_advice (
+                token TEXT PRIMARY KEY, scope TEXT NOT NULL)""")
+            self._connection.execute("""CREATE TABLE IF NOT EXISTS proactive_advice_trials (
+                scope TEXT PRIMARY KEY, started REAL NOT NULL, ended REAL, binding TEXT NOT NULL)""")
             if version < 4:
                 self._connection.execute("UPDATE schema_version SET version=4")
 
@@ -170,6 +174,8 @@ class SQLiteProactiveStore:
             self._connection.execute('DELETE FROM proactive_night_controls WHERE paused=0 AND disputed_until<=?',(now,))
             self._connection.execute('DELETE FROM proactive_evening_checks WHERE stamp<=?',(now-30*86400,))
             self._connection.execute('DELETE FROM proactive_advice_history WHERE stamp<=?',(now-30*86400,))
+            self._connection.execute('DELETE FROM proactive_advice_trials WHERE started<=?',(now-30*86400,))
+            self._connection.execute('DELETE FROM proactive_optional_advice WHERE token NOT IN (SELECT token FROM proactive_advice_history)')
         cutoff=now-30*86400
         if self._connection.execute('SELECT 1 FROM proactive_night_results WHERE ended<=?',(cutoff,)).fetchone():
             with self._connection:
@@ -193,13 +199,44 @@ class SQLiteProactiveStore:
             FROM proactive_night_results WHERE binding=? AND ended>? AND ended<=?""",
             (binding,now-30*86400,now)).fetchone()
 
-    def record_advice(self,token,kind,sources,stamp):
+    def advice_trials(self,stamp):
+        return {scope:(start,end) for scope,start,end in self._connection.execute(
+            'SELECT scope,started,ended FROM proactive_advice_trials WHERE started>? AND started<=?',
+            (stamp-30*86400,stamp))}
+
+    def trial_bindings(self,stamp):
+        return {scope:json.loads(binding) for scope,binding in self._connection.execute(
+            'SELECT scope,binding FROM proactive_advice_trials WHERE started>? AND started<=?',
+            (stamp-30*86400,stamp))}
+
+    def change_advice_trial(self,trial_scope,operation,started,stamp,binding=None):
+        with self._connection:
+            if operation=='restore_advice' and started is not None:
+                return self._connection.execute("""UPDATE proactive_advice_trials SET ended=?
+                    WHERE scope=? AND started=? AND ended IS NULL AND started<=? AND started>?""",
+                    (stamp,trial_scope,started,stamp,stamp-7*86400)).rowcount==1
+            if operation!='try_quieter' or started is not None or not binding:return False
+            return self._connection.execute("""INSERT INTO proactive_advice_trials
+                SELECT ?,?,NULL,? WHERE NOT EXISTS (
+                    SELECT 1 FROM proactive_advice_trials WHERE ended IS NULL AND started>?)
+                ON CONFLICT(scope) DO UPDATE SET started=excluded.started,ended=NULL,binding=excluded.binding
+                WHERE started<=?""",(trial_scope,stamp,json.dumps(binding),stamp-7*86400,stamp-30*86400)).rowcount==1
+
+    def optional_advice(self,stamp):
+        return self._connection.execute("""SELECT scope,a.token,a.stamp,a.rating FROM proactive_optional_advice
+            JOIN proactive_advice_history a USING(token) WHERE a.stamp>? AND a.stamp<=?
+            ORDER BY a.stamp DESC,a.token""",(stamp-30*86400,stamp)).fetchall()
+
+    def record_advice(self,token,kind,sources,stamp,*,scope=None):
         if kind not in ('cooling','rain','unusual','routine','electricity','high_import') or not sources:return
         with self._connection:
-            self._connection.execute("""INSERT OR IGNORE INTO proactive_advice_history
+            inserted=self._connection.execute("""INSERT OR IGNORE INTO proactive_advice_history
                 VALUES (?,?,?,?,NULL,NULL)""",(token,kind,json.dumps(sources),stamp))
+            if scope and inserted.rowcount:
+                self._connection.execute('INSERT OR IGNORE INTO proactive_optional_advice VALUES (?,?)',(token,scope))
             self._connection.execute("""DELETE FROM proactive_advice_history WHERE token IN
                 (SELECT token FROM proactive_advice_history ORDER BY stamp DESC LIMIT -1 OFFSET 128)""")
+            self._connection.execute('DELETE FROM proactive_optional_advice WHERE token NOT IN (SELECT token FROM proactive_advice_history)')
 
     def advice_history(self,stamp):
         return self._connection.execute("""SELECT token,kind,sources,stamp,outcome,rating
@@ -300,6 +337,8 @@ class SQLiteProactiveStore:
             self._connection.execute("DELETE FROM proactive_evening_delays")
             self._connection.execute("DELETE FROM proactive_evening_checks")
             self._connection.execute("DELETE FROM proactive_advice_history")
+            self._connection.execute("DELETE FROM proactive_optional_advice")
+            self._connection.execute("DELETE FROM proactive_advice_trials")
 
     def suppress(self, subject: str, created_at: datetime) -> None:
         with self._connection:

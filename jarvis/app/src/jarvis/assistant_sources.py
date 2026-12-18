@@ -2179,6 +2179,13 @@ class SourceTools:
                 elif scope=='review_home_advice':
                     manager=self.container.proactive_manager
                     details={'totals':manager.advice_review(self,rows,now)}
+                    adjustments=manager.advice_adjustments(self,rows,now)
+                    if adjustments:
+                        info,ref,_,_=adjustments[0]
+                        details['adjustment']={k:v for k,v in info.items() if k!='binding'}
+                        if current_calendar_access.get().write and info['status'] in ('available','active'):
+                            state.turn['advice_option']=dict(token=ref,operation=(
+                                'try_quieter' if info['status']=='available' else 'restore_advice'))
                 elif scope=='inspect_overnight':
                     records=self.night_records(rows,now)
                     state.turn['night_refs']={n:digest(item) for n,item in records.items()}

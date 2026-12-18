@@ -815,8 +815,9 @@ class AssistantCoordinator:
             target=args.get('pending_or_job_handle')
             pending=state.pending.get(target)
             if pending and pending['kind'] in ('plan_preference','electricity_alerts','household_followup','stewardship') and (state.last_answer or {}).get('reviewed_pending_handles')==[target]:
-                if pending['kind']=='stewardship':
-                    proposal={'reviewed_kind':'stewardship','effect':'discard the one displayed pending proposal only'}
+                if (pending['kind']=='stewardship' or pending['kind']=='household_followup'
+                        and 'trial_scope' in pending['payload']['details']):
+                    proposal={'reviewed_kind':pending['kind'],'effect':'discard the one displayed pending proposal only'}
                 else:
                     proposal.update(reviewed_kind=pending['kind'],reviewed_change=pending['summary'])
             if (pending and pending['kind']=='home' and pending['payload'].get('light_review')
@@ -882,6 +883,10 @@ class AssistantCoordinator:
                 and state.turn.get('suggestion_call')==args):
             proposal.update(preview_only=True,shared_overnight_subject=state.turn['followup_target']['reference'])
         if (name=='assistant_settings' and args.get('setting')=='household_followup'
+                and args.get('value') in ('try_quieter','restore_advice') and args==state.turn.get('suggestion_call')):
+            proposal.update(preview_only=True,offered_priority_change=(
+                'quieter seven-day trial' if args['value']=='try_quieter' else 'restoring normal priority'))
+        if (name=='assistant_settings' and args.get('setting')=='household_followup'
                 and args.get('value') in ('overnight_above','overnight_below','stop_overnight','compare_below','compare_above','compare_import','stop_comparison')
                 and state.turn.get('suggestion_call')==args):
             target=state.turn['followup_target']
@@ -911,7 +916,8 @@ class AssistantCoordinator:
             cached[key]=await self.inference(checker,request=state.turn['text'],operation='household_suggestion' if plan_preview else 'lighting_suggestion' if preview else name,proposal=proposal,
                 recent_user_statements=[{'text':r['text'],'recorded_at':r['recorded_at']} for r in state.utterances[-5:-1]],
                 trusted_now=self.owner.now().astimezone(ZoneInfo('Europe/Oslo')).isoformat(),
-                operation_description='Discard only this proposal. A standalone No is a request to discard it.' if name=='action_cancel' and proposal.get('reviewed_kind')=='heat' else
+                operation_description='Discard only this proposal. A standalone No is a request to discard it.' if name=='action_cancel' and (proposal.get('reviewed_kind')=='heat' or proposal.get('reviewed_kind')=='household_followup' and 'effect' in proposal) else
+                    'Preview the offered change to shared suggestion priority only. Separate approval required.' if 'offered_priority_change' in proposal else
                     'Review a change to the selected shared overnight learning record only.' if 'shared_overnight_subject' in proposal else
                     'Preview a shared comparison setting only. No device change.' if name=='assistant_settings' and proposal.get('value') in ('compare_above','compare_below','compare_import','stop_comparison') else
                     'Preview cancelling the overnight temperature watch only.' if name=='assistant_settings' and proposal.get('value')=='stop_overnight' else

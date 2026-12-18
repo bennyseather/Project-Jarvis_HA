@@ -1123,7 +1123,7 @@ class OperationTests(unittest.IsolatedAsyncioTestCase):
         record=manager._suggestion(ProactiveCandidate(ProactiveSuggestionKind.ATTENTION,subject,
             'Check the opening?', 'Observed cooling.',0.9,ids),None,now)
         store.get.return_value=record
-        manager._review_pins[subject]=(record.created_at,'cooling',('hash',))
+        manager._review_pins[subject]=(record.created_at,'cooling',('hash',),None)
         manager._window_samples[ids[0]]=()
         manager._room_signals=Mock(return_value=({},()))
         reader=SimpleNamespace(container=manager._cooling_home)
@@ -1142,6 +1142,40 @@ class OperationTests(unittest.IsolatedAsyncioTestCase):
         manager.mark_delivered(record.suggestion_id,'notification')
         store.record_advice.assert_not_called()
         self.assertFalse(manager._notices)
+
+    async def test_house_advice_trial_bounds(self):
+        from jarvis.proactive.store import SQLiteProactiveStore
+        from jarvis.proactive.manager import ProactiveAssistanceManager as Manager
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        mild=dict(current_C=19,earlier_C=20)
+        self.assertTrue(Manager._optional('cooling',mild))
+        for change in [dict(current_C=17),dict(earlier_C=21),dict(context={'rain_forecast_in_minutes':5})]:
+            self.assertFalse(Manager._optional('cooling',{**mild,**change}))
+        for kind in ('rain','high_import','evening','heating','still_cool','unusual'):
+            self.assertFalse(Manager._optional(kind,{}))
+        with TemporaryDirectory() as folder:
+            path=Path(folder)/'test.sqlite'
+            db=SQLiteProactiveStore(path)
+            db.record_advice('n','cooling',('a','b'),100,scope='s')
+            db.record_advice('n','cooling',('a','b'),100,scope='other')
+            self.assertTrue(db.change_advice_trial('s','try_quieter',None,110,{'pins':['a','b']}))
+            db.close()
+            db=SQLiteProactiveStore(path)
+            try:
+                self.assertEqual(db.optional_advice(120),[('s','n',100,None)])
+                self.assertEqual(db.advice_trials(120),{'s':(110,None)})
+                self.assertEqual(db.trial_bindings(120),{'s':{'pins':['a','b']}})
+                self.assertFalse(db.change_advice_trial('s','try_quieter',None,125,{'pins':['a','b']}))
+                self.assertFalse(db.change_advice_trial('s','restore_advice',109,125))
+                self.assertFalse(db.change_advice_trial('s','restore_advice',110,110+7*86400))
+                self.assertTrue(db.change_advice_trial('s','restore_advice',110,125))
+                self.assertFalse(db.change_advice_trial('s','restore_advice',110,135))
+                self.assertEqual(db.advice_trials(145)['s'],(110,125))
+                db.expire_nights(110+30*86400)
+                self.assertFalse(db.advice_trials(145))
+                self.assertFalse(db.optional_advice(145))
+            finally:db.close()
 
     async def test_house_advice_separates_feedback_and_observation(self):
         from jarvis.proactive.store import SQLiteProactiveStore

@@ -1428,6 +1428,8 @@ class ActionTools:
             elif 'visit' in details:
                 service=self.container.stewardship
                 saved=service.policy.enabled and service.store.update_tips(details,service._clock())
+            elif 'trial_scope' in details:
+                saved=manager._store.change_advice_trial(**details,stamp=manager._clock().timestamp())
             elif 'advice_token' in details:
                 saved=manager._store.rate_advice(**details)
             elif 'evening_token' in details:
@@ -1718,6 +1720,15 @@ class ActionTools:
                     raise ToolError('notice_unavailable','Review the current household suggestion again.')
             return preview
         rows=await asyncio.wait_for(self.container.home_assistant.get_states_isolated(),3)
+        if request['value'] in ('try_quieter','restore_advice'):
+            self.sources.require_household()
+            self.write_access()
+            at=manager._clock()
+            allowed=manager._permitted(self.container,at,explicit=True).intersection(self.sources.allowed)
+            preview=manager.advice_preview(self.sources,[r for r in rows if r.get('entity_id') in allowed],
+                                           at,request['token'],request['value'])
+            if not preview:raise ToolError('review_required','Review current shared advice first.')
+            return preview
         if request['value'] in ('dispute_advice','forget_comparison','pause_learning','resume_learning'):
             self.write_access()
             current=self.sources.night_review(rows,manager._clock(),request)

@@ -1002,11 +1002,128 @@ class ProactiveAssistanceManager:
                     for k in ('useful','unhelpful','recovered','still_cold'):group[k]+=checks[k]
         return totals
 
+    @staticmethod
+    def _advice_period(at):
+        from jarvis.assistant_sources import ZONE
+        return ('00–06','06–12','12–18','18–24')[at.astimezone(ZONE).hour//6]
+
+    def _advice_scope(self,kind,pins,at):
+        return self._signature(repr((kind,tuple(pins),self._advice_period(at))))
+
+    @staticmethod
+    def _optional(kind,signals):
+        # Never lower priority for rain, larger drops, cold rooms or requested checks.
+        return (kind=='electricity' or kind=='cooling' and signals['current_C']>=18
+                and round(signals['earlier_C']-signals['current_C'],2)<2
+                and 'rain_forecast_in_minutes' not in signals.get('context',{}))
+
+    def _trial_context(self,reader,rows,now,choices,cooling,options):
+        active={s for s,(start,end) in self._store.advice_trials(now.timestamp()).items()
+                if end is None and now.timestamp()<start+7*86400}
+        optional=self._store.optional_advice(now.timestamp())
+        if not optional and not active:return {}
+        pins=self._review_sources(reader,rows,now)
+        context={}
+        for name,facts in choices.items():
+            kind='cooling' if name in cooling else name
+            if not self._optional(kind,facts):continue
+            if kind=='cooling' and not self._cooling_learning(reader.container):continue
+            ids=options[name][0]
+            if not all(k in pins for k in ids):continue
+            scope=self._advice_scope(kind,[pins[k] for k in ids],now)
+            ratings=[r for s,_,_,r in optional if s==scope]
+            if ratings or scope in active:
+                context[name]=dict(same_source_and_time=dict(useful=ratings.count(1),unhelpful=ratings.count(0)),
+                                   trial_lower_priority=scope in active)
+        return context
+
+    def advice_adjustments(self,reader,rows,now):
+        """Compare optional notices for one unchanged set of sources in a local time band."""
+        from jarvis.assistant_sources import ZONE
+        stamp=now.timestamp()
+        trials=self._store.advice_trials(stamp)
+        samples=self._store.optional_advice(stamp)
+        if not samples and not trials:return []
+        if len({r['entity_id'] for r in rows})!=len(rows):return []
+        import json
+        keys={v:k for k,v in self._review_sources(reader,rows,now,explicit=True).items()}
+        if not keys:return []
+        records=self._store.advice_history(stamp)
+        pins={token:json.loads(encoded) for token,_,encoded,_,_,_ in records}
+        visible={t:(k,key) for t,k,key,_,_ in self._home_history(reader,rows,now,explicit=True)}
+        names={r['entity_id']:str(r.get('attributes',{}).get('friendly_name') or '') for r in rows}
+        groups={}
+        for scope,token,when,rating in samples:
+            if token in visible:groups.setdefault(scope,[]).append((token,when,rating))
+        # The approval outlives individual receipts. Rebind it independently so a full
+        # history can never strand an active trial without the restore operation.
+        bindings=self._store.trial_bindings(stamp)
+        for scope in bindings:groups.setdefault(scope,[])
+        results=[]
+        for scope,events in groups.items():
+            binding=bindings.get(scope)
+            if binding:
+                if not all(p in keys for p in binding['pins']):continue
+                kind=binding['kind']
+                if kind=='cooling' and not self._cooling_learning(reader.container):continue
+                key=keys[binding['pins'][0]]
+                period=binding['period']
+            else:
+                token,when,_=events[0]
+                kind,key=visible[token]
+                period=self._advice_period(datetime.fromtimestamp(when,ZONE))
+            name=' '.join(names[key].split())
+            if not name or len(name)>64 or kind not in ('cooling','electricity'):continue
+            label='mild cooling' if kind=='cooling' else 'price tips'
+            start,end=trials.get(scope,(None,None))
+            boundary=start if start is not None else stamp
+            before=[(t,r) for _,t,r in events if boundary-7*86400<t<=boundary]
+            down={datetime.fromtimestamp(t,ZONE).date() for t,r in before if r==0}
+            if start is None and (len(down)<3 or any(r==1 for _,r in before)):continue
+            active=start is not None and end is None and stamp<start+7*86400
+            after=[r for _,t,r in events if start is not None and start<t<min(end or stamp+1,start+7*86400)]
+            def report(values):
+                return dict(sent=len(values),useful=values.count(1),unhelpful=values.count(0))
+            status='available' if start is None else 'active' if active else 'restored' if end else 'expired'
+            info=dict(label=f'{name} · {label} · {period} local',status=status,kind=kind,negative_days=len(down),
+                      before=report([r for _,r in before]),after=report(after))
+            if binding:
+                info.update(before=binding['before'],negative_days=binding['negative_days'])
+                info['until']=datetime.fromtimestamp(end or start+7*86400,ZONE).strftime('%d %b %H:%M')
+                if len(records)>=128 and records[-1][3]>=start:
+                    info['partial_trial']=True
+            else:
+                binding=dict(kind=kind,pins=pins[token],period=period,before=info['before'],negative_days=len(down))
+            info['binding']=binding
+            ref=self._signature(repr((scope,events,info,start,end)))
+            results.append((info,ref,scope,start))
+        if sum(1 for info,_,_,_ in results if info['status']=='active')>1:return []
+        return sorted(results,key=lambda x:(x[0]['status']!='active',x[0]['status']!='available'))
+
+    def advice_preview(self,reader,rows,now,ref,operation):
+        for info,current,scope,start in self.advice_adjustments(reader,rows,now):
+            if current!=ref:continue
+            if operation=='try_quieter' and info['status']=='available':
+                if any(end is None and now.timestamp()<begin+7*86400
+                       for begin,end in self._store.advice_trials(now.timestamp()).values()):return
+                change=('Give these shared suggestions lower priority for 7 days, then automatically restore normal priority. '
+                        'Mild cooling means at least 18 °C, a drop below 2 °C and no linked rain warning. '
+                        if info['kind']=='cooling' else
+                        'Give these shared price tips lower priority for 7 days, then automatically restore normal priority. ')
+            elif operation=='restore_advice' and info['status']=='active':
+                change='End this shared trial now and restore normal priority. '
+            else:return
+            return (dict(trial_scope=scope,operation=operation,started=start,binding=info['binding']),
+                    info['label']+' — '+change+'Keep trial history up to 30 days. No device or safety alert changes.')
+
     def _pin_advice(self,reader,rows,now,record,kind,ids):
         pins=self._review_sources(reader,rows,now)
         if pins and kind=='cooling' and 'temperature' in reader.container.adaptive_preferences._disabled_categories:return
         if all(k in pins for k in ids):
-            self._review_pins[record.subject]=(record.created_at,kind,tuple(pins[k] for k in ids))
+            binding=tuple(pins[k] for k in ids)
+            optional=kind=='electricity' or record.metadata.get('optional_cooling')
+            scope=self._advice_scope(kind,binding,now) if optional else None
+            self._review_pins[record.subject]=(record.created_at,kind,binding,scope)
 
     def _shared_advice(self,container):
         from jarvis.household_speaker import shared_knowledge_enabled
@@ -1156,8 +1273,11 @@ class ProactiveAssistanceManager:
             choices.pop('electricity',None)
         joined=self._combine_rooms(reader,rows,now,choices,options,cooling,tariff)
         if not choices:return
+        context=self._trial_context(reader,rows,now,choices,cooling,options)
         for kind in choices:
+            if kind in context:choices[kind]=dict(choices[kind],**context[kind])
             category='cooling' if kind in cooling else kind
+            if category=='cooling' and not self._optional(category,choices[kind]):continue
             topic=options[kind][0][0]
             prior=self._advice_totals(r for r in history if r[1:3]==(category,topic))
             if category in prior:
@@ -1169,7 +1289,7 @@ class ProactiveAssistanceManager:
             if not owner.background.slot.acquire(blocking=False):return
             try:
                 if not owner.foreground and owner.clock()-owner.last_activity>=10:
-                    if len(choices)==1 and cooling and not joined and not any('past' in o for o in choices.values()) and next(iter(choices.values())).get('window_open'):
+                    if len(choices)==1 and cooling and not joined and not context and not any('past' in o for o in choices.values()) and next(iter(choices.values())).get('window_open'):
                         name,drop=next(iter(choices.items()))
                         question=owner.provider.window_advice(before=drop['earlier_C'],after=drop['current_C'],
                                                               minutes=drop['minutes_apart'])
@@ -1191,7 +1311,7 @@ class ProactiveAssistanceManager:
         subject=('cooling-window:' if kind in cooling else 'insight:')+ids[0]+(':evening' if kind=='evening' else '')
         if self._permitted(container,self._clock())!=allowed:return
         # The existing single cooling observation uses the just-captured pair.
-        single_window=kind in cooling and kind not in joined and 'past' not in choices[kind] and len(choices)==1 and choices[kind].get('window_open')
+        single_window=kind in cooling and kind not in joined and kind not in context and 'past' not in choices[kind] and len(choices)==1 and choices[kind].get('window_open')
         latest=rows if single_window else await container.home_assistant.get_states_isolated()
         current=[r for r in latest if r.get('entity_id') in allowed]
         at=self._clock()
@@ -1204,6 +1324,7 @@ class ProactiveAssistanceManager:
         def snapshot(items):
             return {r['entity_id']:(r.get('state'),r.get('last_changed'),r.get('attributes')) for r in items if r['entity_id'] in ids}
         if snapshot(current)!=snapshot(rows):return
+        if context!=self._trial_context(reader,current,at,choices,cooling,options):return
         if any('past' in item for item in choices.values()) and self._home_history(reader,current,at)!=history:return
         if kind in cooling:
             if any(self._store.is_suppressed('insight:'+key) for key in ids):return
@@ -1234,6 +1355,7 @@ class ProactiveAssistanceManager:
                 self._window_until[subject]=until
                 window_record=replace(self._suggestion(candidate,None,at),
                     metadata={'pair':self._signature(repr(sample[:3])),'combined':list(combined),'kind':'cooling',
+                              'optional_cooling':self._optional('cooling',choices[kind]),
                               'label':self._signature(sample[1])},
                     expires_at=max(until,at+timedelta(minutes=self.policy.cooldown_minutes)))
                 self._store.upsert(window_record)
@@ -1643,7 +1765,9 @@ class ProactiveAssistanceManager:
             token=hashlib.sha256((suggestion_id+record.created_at.isoformat()).encode()).hexdigest()
             if (pin and pin[0]==record.created_at and self._shared_advice(self._cooling_home)
                     and (pin[1]!='cooling' or self._cooling_learning(self._cooling_home))):
-                self._store.record_advice(token,pin[1],pin[2],self._clock().timestamp())
+                stamp=self._clock()
+                scope=pin[3] if self._advice_period(stamp)==self._advice_period(record.created_at) else None
+                self._store.record_advice(token,pin[1],pin[2],stamp.timestamp(),scope=scope)
             if meta.get('kind')=='evening':self._track_evening(token,record,self._clock())
             self._notices[token]=(suggestion_id,record.created_at,self._clock())
             while len(self._notices)>self.policy.maximum_pending:

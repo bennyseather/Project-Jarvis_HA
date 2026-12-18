@@ -333,7 +333,8 @@ PATTERN_TOOLS=('pattern_below','pattern_above','pattern_import')
 COMPARISON_TOOLS=('compare_below','compare_above','compare_import','stop_comparison')
 NIGHT_TOOLS=('overnight_below','overnight_above','stop_overnight',*COMPARISON_TOOLS)
 LEARNING_TOOLS=('dispute_advice','forget_comparison','pause_learning','resume_learning')
-FOLLOW_TOOLS=(*LEARNING_TOOLS,'watch_window','stop_watch',*NIGHT_TOOLS,*RATING_TOOLS)
+ADVICE_TOOLS=('try_quieter','restore_advice')
+FOLLOW_TOOLS=(*ADVICE_TOOLS,*LEARNING_TOOLS,'watch_window','stop_watch',*NIGHT_TOOLS,*RATING_TOOLS)
 RATE_TOOLS=('electricity_alert_limits','preview_significant_alerts','preview_standard_alerts')
 HOME_CHECKS=('home_overview','recent_changes','bedtime_check','leaving_check','relax_check','routine_advice',
              'today_events','away_events','opening_duration','events_since','energy_prices','energy_use','daily_brief')
@@ -551,6 +552,10 @@ def suggestion_plan(draft, plan, request):
             raise ValueError('Unknown window reference')
         tokens=(draft['return_ref'],) if op in RETURN_TOOLS else draft.get('notices',())
         draft['followup_target']={'reference':ref,'token':tokens[0] if len(tokens)==1 else None}
+        if op in ADVICE_TOOLS:
+            offered=draft['advice_offer']
+            if op!=offered['operation']:raise ValueError('No matching advice preview')
+            draft['followup_target']={'token':offered['token']}
         if op in LEARNING_TOOLS:
             refs=draft['night_refs']
             if not ref and len(refs)==1:ref=next(iter(refs))
@@ -767,6 +772,40 @@ def home_writer_request(state):
                 options=['I need more feedback to judge which suggestions to repeat.',
                          'I can use ratings separately from the observed changes.']
         else:options=['I have no visible household advice to evaluate yet.']
+        if item:=facts.get('adjustment'):
+            def counts(group):
+                return f"{group['sent']} sent, {group['useful']} useful, {group['unhelpful']} unhelpful"
+            status=item['status']
+            labels.append(item['label']+' — '+('last 7 days' if status=='available' else
+                          '7 days before trial')+': '+counts(item['before'])+'.')
+            if status!='available':
+                if item.get('partial_trial'):labels.append('Trial history may be incomplete. Only retained ratings are shown.')
+                labels.append(f"Quieter trial {status} ({item['until']} local). During trial: "+counts(item['after'])+'.')
+            if state.turn.get('advice_option'):
+                if status=='available':
+                    offer='Should I preview a quieter 7-day trial for this?'
+                    options=[offer,'There is too little evidence to propose a trial.']
+                    guide=('If negative_days is at least 3 and useful is zero in the baseline, ask to preview '
+                           'the quieter trial. Otherwise say the evidence is insufficient.')
+                else:
+                    offer='Should I preview restoring normal priority?'
+                    after=item['after']
+                    if item.get('partial_trial') or after['useful']+after['unhelpful']<2:
+                        options=[offer,'Too few ratings to judge yet.']
+                        guide='Offer the restore preview so the household can stop early. Results are uncertain.'
+                        labels.append('Too few ratings to judge yet.')
+                    elif after['unhelpful']>=after['useful']:
+                        options=[offer,'The ratings do not show a clear improvement.']
+                        guide='Offer the restore preview if ratings do not favour the trial.'
+                        labels.append('The ratings do not show a clear improvement.')
+                    else:
+                        options=[offer,'Ratings so far favour the quieter trial.']
+                        guide='Report favourable ratings if a majority found the trial useful.'
+                    labels.append('You can ask to preview restoring normal priority at any time during the trial.')
+                state.turn['advice_option']['offer']=offer
+                frames=[{'role':'system','content':guide+' Choose one note. '+json.dumps(options)},
+                        {'role':'user','content':json.dumps(dict(negative_days=item['negative_days'],baseline=item['before'],during_trial=item['after']))}]
+                return frames,object_schema({'note':choice(*options)}),handle,language,tuple(labels)
         frames=[{'role':'system','content':'Assess only explicit ratings. Prioritise reconsidering poorly rated '
                  'suggestions, then positive ratings. No changes or causal claims. Select one lesson. '+json.dumps(options)},
                 {'role':'user','content':json.dumps(totals)}]
@@ -1499,6 +1538,12 @@ class AgendaCoordinator(AssistantCoordinator):
             draft['bookmarks']=bookmark
             draft.setdefault('house_context',dict(previous='',lamps=[],places=[],partial=True,location=None,scope=''))
         state.turn['read_identity']=identity
+        offer=getattr(state,'advice_focus',None)
+        state.advice_focus=None
+        if (offer and offer['identity']==identity and offer['actor']==access.actor and offer['last'] is last
+                and access.read and access.write and offer['until']>self.owner.clock()
+                and not state.pending and not state.tasks and not state.awaiting):
+            draft['advice_offer']=offer['proposal']
         heat=getattr(state,'heat_focus',None)
         state.heat_focus=None
         if (heat and heat['last'] is last and heat['identity']==identity and heat['actor']==access.actor
@@ -1792,6 +1837,13 @@ class AgendaCoordinator(AssistantCoordinator):
         bind_routine_followup(state.turn, last)
         delivery=state.turn.get('suggestion_delivery') or {}
         bind_night_followup(state,last,delivery,self.owner.clock())
+        proposal=state.turn.get('advice_option')
+        if (proposal and last and not last.get('clarification') and proposal.get('offer')
+                and delivery.get('handle') in last.get('evidence_handles',[])
+                and delivery.get('fingerprint')==digest(last.get('answer'))
+                and (last['answer'].endswith(proposal['offer']) or proposal['operation']=='restore_advice')):
+            state.advice_focus=dict(last=last,identity=state.turn['read_identity'],actor=current_calendar_access.get().actor,
+                                    proposal=proposal,until=self.owner.clock()+300)
         if (delivery.get('heat_now') and last and not last.get('clarification') and state.turn.get('heat_option')
                 and delivery.get('handle') in last.get('evidence_handles',[])
                 and delivery.get('fingerprint')==digest(last.get('answer'))):
@@ -2268,6 +2320,8 @@ class AgendaProvider(LocalFirstReasoningProvider):
         for name in cooling:
             source='window' if options[name].get('window_open') else 'contact'
             guidance[name]=f'Compare the actual drop and current temperature at this open {source}.'
+            if options[name]['current_C']<18 or options[name]['earlier_C']-options[name]['current_C']>=2:
+                guidance[name]+=f' {name} needs attention now. Select {name} to check this open {source} unless another issue is more urgent.'
             if 'context' in options[name]:
                 guidance[name]+=(
                     ' Weigh recent activity, outdoor weather, usual opening pattern and hourly prices when supplied. '
@@ -2282,21 +2336,29 @@ class AgendaProvider(LocalFirstReasoningProvider):
             if issue.get('past'):
                 guidance[name]+=(' Use feedback on previous suggestions to avoid unnecessary interruptions. '
                                  'A closed contact is not a helpfulness rating. Keep urgent checks first. ')
+        trial=any(issue.get('trial_lower_priority') for issue in options.values())
+        if trial:
+            priority+=(' The household approved a quieter trial. Avoid interrupting for items marked '
+                       'trial_lower_priority=true. If those are the only suggestions choose quiet and an empty question. '
+                       'Always consider other items normally. ')
         for kind in ('high_import','normal_import'):
             if kind in options:
                 guidance[kind]+=' Supported observations: '+json.dumps(invitations(kind))
+        if len(options)==1 and cooling and not trial:
+            priority=('A room with an open contact has already cooled significantly. Choose the corresponding '
+                      'cooling suggestion to ask for a check. Choose quiet only for conflicting evidence. ')
         frames=[{'role':'system','content':(
             'You are Jarvis. Choose one useful suggestion. '+priority+
             ' '.join(guidance[k] for k in options)+
             (' Choose a supported observation for import or a matching question for other issues. ' if 'high_import' in options or 'normal_import' in options else ' Use the matching short question for the selected suggestion. ')+
-            ('Choose quiet or wait with an empty question to avoid an unnecessary repeat.' if options.get('evening',{}).get('followups') else
+            ('Choose quiet or wait with an empty question to avoid an unnecessary repeat.' if trial or options.get('evening',{}).get('followups') else
              'Choose quiet with an empty question only when no suggestion is applicable.'))},
             {'role':'user','content':json.dumps(options)}]
         value,_,_=invoke(self,frames,shape,seconds=3,tokens=56,context_tokens=16384)
         validate(value,shape)
         picked=value['choice']
         question=value['question'].strip()
-        if picked=='quiet' and 'evening' in options and not question:return picked,question
+        if picked=='quiet' and (trial or 'evening' in options) and not question:return picked,question
         if picked=='evening' and picked in options:
             facts=options[picked]
             if min(facts['room_now'],facts['outside_low'])>facts['minimum']:return
@@ -2319,6 +2381,17 @@ class AgendaProvider(LocalFirstReasoningProvider):
         ordinary = super().declare_user_goals
         draft = agenda_draft.get()
         request=context.get('current_user_request','')
+        if draft and draft.get('advice_offer') and not context.get('declaration_validation_feedback'):
+            offer=draft['advice_offer']
+            frames=[{'role':'system','content':'The last question was: '+offer['offer']+
+                     ' Select the preview tool only for a direct request to preview this exact proposal. '
+                     'Choose ordinary for questions, negatives, other targets, changes or additional instructions.'},
+                    {'role':'user','content':request}]
+            shape=object_schema({'tool':choice('ordinary',offer['operation'])})
+            selected,_,_=invoke(self,frames,shape,seconds=min(3,remaining(deadline)),tokens=24,context_tokens=context_tokens)
+            validate(selected,shape)
+            if selected['tool']==offer['operation']:
+                return suggestion_plan(draft,dict(tool=selected['tool'],language='en-GB'),request)
         if draft and draft.get('heat_offer') and not context.get('declaration_validation_feedback'):
             frames=[{'role':'system','content':'One heating plan was offered. Choose preview_heat only for a direct '
                      'request to preview or apply that plan now with the three-night comparison. Select ordinary '
@@ -3711,6 +3784,10 @@ class AgendaProvider(LocalFirstReasoningProvider):
                              'resume_learning':'overnight learning allowed','forget_comparison':'saved overnight comparison absent'}[result]
                     facts={'status':setting,'language':language}
                     rules='State this exact status in a short present-tense sentence. No action verbs or other claims.'
+                if result in ADVICE_TOOLS:
+                    facts={'shared_suggestion_priority':'lower for seven days' if result=='try_quieter' else 'normal',
+                           'language':language}
+                    rules='State the shared suggestion priority and any duration in one short sentence. No other claims.'
                 if result in RATING_TOOLS:
                     shape=object_schema({'answer':{'type':'string','minLength':1,'maxLength':96}})
                     rules=('In eight words or fewer, confirm you updated the shared notification policy. '

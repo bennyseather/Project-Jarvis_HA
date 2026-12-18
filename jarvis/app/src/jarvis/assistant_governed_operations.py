@@ -592,7 +592,11 @@ def admission_focus(operation,proposal):
                 'household likes the proposed brightness in that room. Repeated mentions are evidence. '
                 'Require the stated percentage, area and household scope. Reject a personal or guest preference, '
                 'a conflicted or corrected value, an example, an instruction to set the lights, or a refusal to retain it.')
-    if operation=='action_cancel' and proposal.get('reviewed_kind') in ('plan_preference','electricity_alerts','household_followup'):
+    if operation=='action_cancel' and proposal.get('reviewed_kind')=='household_followup':
+        return ('The household has just seen one shared notification setting preview. A direct no or explicit '
+                'refusal means cancel that preview only. No settings change. Reject conditions, revisions, '
+                'hypothetical or unrelated requests and negated cancellation.')
+    if operation=='action_cancel' and proposal.get('reviewed_kind') in ('plan_preference','electricity_alerts'):
         return ('An explicit no to remembering the displayed preference discards only that suggestion. '
                 'No device changes. Reject unrelated, hypothetical or conditional instructions.')
     if operation=='action_cancel' and proposal.get('reviewed_kind')=='light_review':
@@ -672,6 +676,11 @@ def admission_focus(operation,proposal):
                 return ('Preview only. Require an explicit request to omit future return briefing tips for '
                         'skip_return_tips or to include them for include_return_tips. Reject temporary requests, '
                         'opinions alone, questions, opposite polarity, alert changes and mixed requests.')
+            if proposal.get('value') in ('try_quieter','restore_advice'):
+                change='a quieter seven-day trial' if proposal['value']=='try_quieter' else 'restoring normal priority'
+                return (f'The assistant offered to preview {change}. Accept a direct request to preview '
+                        'this change. No settings change yet. Reject negation, other durations or targets, '
+                        'disabling warnings, device changes and mixed requests.')
             if proposal.get('value') in ('useful_notice','unhelpful_notice'):
                 return ('Only a proposal to record feedback on a recent notification. Allow explicit feedback '
                         'that the suggestion was useful for useful_notice, or NOT helpful for unhelpful_notice. '
