@@ -1143,6 +1143,72 @@ class OperationTests(unittest.IsolatedAsyncioTestCase):
         store.record_advice.assert_not_called()
         self.assertFalse(manager._notices)
 
+    async def test_assistant_performance_scope_and_retention(self):
+        from jarvis.request_timing import AssistantPerformance
+        now=[10.]
+        tracker=AssistantPerformance(lambda:now[0])
+        tracker.record('one',2.,'unavailable',{'queue':5.,'model':2.,'reads':1.,'source_error':True,
+            'model_error':True,'home_failed':True,'text':'not for retention'})
+        tracker.record('one',4.,'success',{'probe':True})
+        tracker.record('one',4.,'forbidden',{})
+        tracker.record('one',4.,'cancelled',{})
+        tracker.record('one',8.,'success',{'home_recovered':True})
+        tracker.record('other',1.,'success',{})
+        row=tracker.summary('one')
+        self.assertEqual((row['requests'],row['median'],row['p95'],row['slow'],row['failed']),(2,5.,8.,1,1))
+        self.assertEqual(row['slow_peak_seconds'],dict(queue=5.,model=2.,reads=1.,overhead=0.,server=0.))
+        self.assertEqual([row[k] for k in ('source_error','model_error','home_failed','home_recovered')],[1]*4)
+        self.assertNotIn('not for retention',str(tracker.samples))
+        self.assertEqual(tracker.summary('other')['requests'],1)
+        for i in range(101):tracker.record('other',9.,'success',{})
+        self.assertEqual(len(tracker.samples),100)
+        self.assertEqual(tracker.summary('one')['requests'],0)
+        now[0]+=86400
+        self.assertEqual(tracker.summary('other')['requests'],0)
+
+    async def test_assistant_performance_queue_deadline(self):
+        import asyncio
+        from jarvis.assistant_runtime import measured_admission, ModelSlots
+        stages={}
+        for gate in (asyncio.Semaphore(1),ModelSlots(1)):
+            await gate.acquire()
+            before=stages.get('queue',0)
+            with self.assertRaises(TimeoutError):
+                await asyncio.wait_for(measured_admission(gate,stages),timeout=.035)
+            self.assertGreater(stages['queue'],before)
+            self.assertTrue(gate.locked())
+            gate.release()
+            await asyncio.wait_for(measured_admission(gate,stages),timeout=1)
+            self.assertTrue(gate.locked())
+            gate.release()
+
+    async def test_assistant_performance_bounded_reads(self):
+        from types import SimpleNamespace as NS
+        from unittest.mock import AsyncMock
+        from jarvis.assistant_sources import SourceTools
+        from jarvis.assistant_protocol import ToolError
+        from jarvis.assistant_runtime import _job
+        good=[dict(entity_id='sensor.test',state='21')]
+        async def exercise(sequence,reason=None):
+            read=AsyncMock(side_effect=sequence)
+            reader=NS(container=NS(home_assistant=NS(get_states=read)),allowed={'sensor.test'},require_household=lambda:None)
+            state=NS(generation=1,context_revision=1,turn={})
+            stages={}
+            token=_job.set(dict(performance=stages))
+            try:
+                if reason:
+                    with self.assertRaises(ToolError) as exc:await SourceTools.checked_states(reader,state)
+                    self.assertEqual(exc.exception.code,reason)
+                else:self.assertEqual(await SourceTools.checked_states(reader,state),good)
+                self.assertEqual(read.await_count,len(sequence))
+                return stages
+            finally:_job.reset(token)
+        self.assertEqual(await exercise([[],good]),dict(home_recovered=True))
+        self.assertEqual(await exercise([TimeoutError(),[{}]],'home_read_exhausted'),dict(home_failed=True))
+        for bad in [[dict(entity_id='sensor.other',state='21')],[dict(entity_id='sensor.test',state='unknown')]]:
+            self.assertEqual(await exercise([TimeoutError(),bad],'home_read_exhausted'),dict(home_failed=True))
+        self.assertFalse(await exercise([PermissionError()],'home_access_changed'))
+
     async def test_house_advice_trial_bounds(self):
         from jarvis.proactive.store import SQLiteProactiveStore
         from jarvis.proactive.manager import ProactiveAssistanceManager as Manager

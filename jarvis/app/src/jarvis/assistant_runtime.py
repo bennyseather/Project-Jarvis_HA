@@ -49,6 +49,15 @@ _job = ContextVar('assistant_job', default=None)
 private_results = ContextVar('assistant_private_results', default=False)
 
 
+async def measured_admission(slots,stages):
+    """Charge even interrupted waits. Only the successful caller owns a slot."""
+    queued=time.monotonic()
+    try:
+        await slots.acquire()
+    finally:
+        if stages is not None:stages['queue']=stages.get('queue',0.)+(time.monotonic()-queued)
+
+
 class ModelSlots:
     """Give new questions the next free model turn, with bounded overtaking."""
     def __init__(self, capacity):
@@ -105,6 +114,8 @@ class AssistantCoordinator:
         # Admit the native profile's multi-call declaration as one model job.
         # Independent conversations can still advance while a chat awaits inference.
         self.inference_slots = ModelSlots(1 if native_scope_enabled(self) else 2)
+        from jarvis.request_timing import AssistantPerformance
+        self.performance=AssistantPerformance()
         self.inferences=set()
         self.active={}
         self.work=OrderedDict()
@@ -618,13 +629,15 @@ class AssistantCoordinator:
 
     async def execute_work(self,token,state,text,key,source,lock,row):
         _job.set(row)
+        started=time.monotonic()
+        stages=row['performance']={}
         def slow():
             row['slow']=True
             self.mark_background(state,row)
         timer=asyncio.get_running_loop().call_later(self.background_after,slow)
         try:
             async def queued():
-                await self.slots.acquire()
+                await measured_admission(self.slots,stages)
                 row['has_slot']=True
                 try:
                     return await self.turn(text,key,source,state)
@@ -662,6 +675,7 @@ class AssistantCoordinator:
         if row['announced']:
             self.work[row['id']]=row;self.save_work(row)
         self.active.pop(token,None)
+        self.performance.record(row['owner'],started,row['result_status'],stages)
         return out
 
     async def wait_work(self,work_id,key,source,*,timeout_seconds=25):
@@ -716,14 +730,22 @@ class AssistantCoordinator:
         # Cancelling a coroutine does not stop its blocking HTTP thread. Keep
         # the inference slot until that bounded call actually returns, so
         # repeated Stop/new-question cycles cannot create unlimited workers.
-        await self.inference_slots.acquire()
+        stages=(_job.get() or {}).get('performance')
+        await measured_admission(self.inference_slots,stages)
+        running=time.monotonic()
         task=asyncio.create_task(asyncio.to_thread(method,**kwargs))
         self.inferences.add(task)
         def done(future):
             self.inferences.discard(future);self.inference_slots.release()
             if not future.cancelled():future.exception()
         task.add_done_callback(done)
-        return await asyncio.shield(task)
+        try:
+            return await asyncio.shield(task)
+        except (ConnectionError,TimeoutError):
+            if stages is not None:stages['model_error']=True
+            raise
+        finally:
+            if stages is not None:stages['model']=stages.get('model',0.)+(time.monotonic()-running)
 
     async def admit_tool(self,name,args,state):
         job=_job.get()
@@ -1675,10 +1697,16 @@ class AssistantCoordinator:
                         from jarvis.assistant_outcomes import require_new_source_attempt
                         require_new_source_attempt(name,args,outcome_ids,state)
                     await self.admit_tool(name,args,state)
-                    if getattr(self.provider,'assistant_primary_queries',False):
-                        from jarvis.assistant_queries import ReadInvocation
-                        value=await self.tools.execute(name,args,state,invocation=ReadInvocation.current(state,outcome_ids))
-                    else:value=await self.tools.execute(name,args,state)
+                    stages=(_job.get() or {}).get('performance')
+                    timed=stages is not None and self.tools.is_source_read(name,args)
+                    dispatched=time.monotonic()
+                    try:
+                        if getattr(self.provider,'assistant_primary_queries',False):
+                            from jarvis.assistant_queries import ReadInvocation
+                            value=await self.tools.execute(name,args,state,invocation=ReadInvocation.current(state,outcome_ids))
+                        else:value=await self.tools.execute(name,args,state)
+                    finally:
+                        if timed:stages['reads']=stages.get('reads',0.)+(time.monotonic()-dispatched)
                     if name=='docs_read' and state.turn.get('primary_focus_enabled') and outcome_ids:
                         # Compare only after the catalogue has checked the current revision.
                         from jarvis.assistant_outcomes import require_new_source_attempt
@@ -1743,6 +1771,9 @@ class AssistantCoordinator:
                     error['safe_recovery'] = (
                         'Documentation discovery and reading are unavailable for this turn. '
                         'Choose from the remaining tools or report this source limitation if it blocks your declared work.')
+                stages=(_job.get() or {}).get('performance')
+                if stages is not None and self.tools.is_source_read(name,args):
+                    if value.get('status')=='unavailable':stages['source_error']=True
                 state.last_trace.append({'tool':name,'status':value.get('status'),'seconds':round(time.monotonic()-begin,4)})
                 if ((getattr(self.provider,'assistant_continue_after_prose',False)
                         or getattr(self.provider,'assistant_native_draft_recovery',False))

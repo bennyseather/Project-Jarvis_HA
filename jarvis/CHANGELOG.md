@@ -1,3 +1,7 @@
+## 0.45.216
+
+- Measure local request stages, let Qwen explain delays and verify bounded Home Assistant read recovery.
+
 ## 0.45.215
 
 - Review recurring feedback by source and time, preview a seven-day quieter trial and compare ratings with an option to restore normal priority.

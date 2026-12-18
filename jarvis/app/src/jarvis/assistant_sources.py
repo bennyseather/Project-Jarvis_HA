@@ -2110,31 +2110,70 @@ class SourceTools:
     async def checked_states(self,state):
         """Retry just an idempotent state read, never the surrounding turn."""
         client=self.container.home_assistant
+        from jarvis.assistant_runtime import _job
+        stages=(_job.get() or {}).get('performance')
+        probe=state.turn.get('home_check')=='check_performance'
         transient=(ConnectionError,TimeoutError)
         if callable(getattr(type(client),'get_states_isolated',None)):
             from websockets.exceptions import ConnectionClosed
             transient+=(ConnectionClosed,)
         read=client.get_states_isolated if callable(getattr(type(client),'get_states_isolated',None)) else client.get_states
         allowed=self.allowed
+        def readable():
+            guard=getattr(self.container,'stewardship',None)
+            mode=guard.current_mode(self.owner.now().astimezone(ZONE)) if guard else None
+            return allowed.difference(mode.excluded_entities if mode else ())
+        permitted=readable()
         stamp=(state.generation,state.context_revision,current_calendar_access.get())
         for attempt in range(2):
             self.require_household()
-            if allowed!=self.allowed or stamp!=(state.generation,state.context_revision,current_calendar_access.get()):
+            if allowed!=self.allowed or permitted!=readable() or stamp!=(state.generation,state.context_revision,current_calendar_access.get()):
                 raise ToolError('home_access_changed','Home access changed. Please ask again.',status='forbidden')
             try:
-                rows=await asyncio.wait_for(read(),5)
+                rows=await asyncio.wait_for(read(),.85 if probe else 5)
+                # A completed socket exchange alone is not a successful state read.
+                if not isinstance(rows,list) or not rows or any(
+                        not isinstance(r,dict) or not isinstance(r.get('entity_id'),str)
+                        or not isinstance(r.get('state'),str) for r in rows):
+                    raise ConnectionError('Invalid state snapshot')
+                if (probe or attempt) and not any(r['entity_id'] in permitted
+                        and r['state'].strip().lower() not in ('','unavailable','unknown') for r in rows):
+                    raise ConnectionError('No usable permitted reading')
             except PermissionError:
                 raise ToolError('home_access_changed','Home Assistant refused the read. Check the account permissions.',status='forbidden') from None
             except transient:
                 if attempt:
+                    if stages is not None:stages['home_failed']=True
                     raise ToolError('home_read_exhausted','Home Assistant did not respond after two attempts. Check its connection, then resume the check.',status='unavailable') from None
                 state.turn['home_read_retry']=True
                 await asyncio.sleep(.25)
                 continue
             self.require_household()
-            if allowed!=self.allowed or stamp!=(state.generation,state.context_revision,current_calendar_access.get()):
+            if allowed!=self.allowed or permitted!=readable() or stamp!=(state.generation,state.context_revision,current_calendar_access.get()):
                 raise ToolError('home_access_changed','Home access changed. Please ask again.',status='forbidden')
+            if attempt and stages is not None:stages['home_recovered']=True
             return rows
+
+    async def performance_check(self,state):
+        from jarvis.assistant_runtime import _job
+        job=_job.get()
+        coordinator=self.owner.coordinator
+        scope=coordinator.work_scope(state.binding)
+        if not job or job.get('owner')!=scope or not self.allowed:
+            raise ToolError('household_read_forbidden','A permitted household session is required.',status='forbidden')
+        job['performance']['probe']=True
+        connection='ok'
+        try:
+            await self.checked_states(state)
+            if state.turn.get('home_read_retry'):connection='retry'
+        except ToolError as exc:
+            if exc.code!='home_read_exhausted':raise
+            connection='failed'
+        self.require_household()
+        if coordinator.work_scope(coordinator.binding(state.binding[1],state.binding[2]))!=scope:
+            raise ToolError('home_access_changed','Home access changed. Please ask again.',status='forbidden')
+        facts=dict(scope='check_performance',performance=coordinator.performance.summary(scope),connection=connection)
+        return result(facts,sources=[self.source('local_performance',digest(facts))])
 
     async def home_read(self, a, state):
         if state.turn.get('home_check'):
@@ -2149,6 +2188,8 @@ class SourceTools:
                 facts={'scope':scope,'single_exception_verified':False}
                 return result(facts,sources=[self.source('home_assistant',digest(facts))])
             service=getattr(self.container,'situational_intelligence',None)
+            if scope=='check_performance' and a=={'entity_handles':[]} and service and service.policy.enabled:
+                return await self.performance_check(state)
             special={'heating_outlook','night_pattern','review_home_advice','inspect_overnight','explain_overnight','clarify_topic','thermal_check','today_events','away_events','events_since','opening_duration','energy_use','energy_prices','daily_brief',
                      'notice_reason','notice_window','notice_contact'}
             if (a!={'entity_handles':[]} or scope not in special|{'home_overview','recent_changes','bedtime_check','leaving_check','relax_check','routine_advice','lights_on','unknown_devices','exceptions','unfinished_devices'}

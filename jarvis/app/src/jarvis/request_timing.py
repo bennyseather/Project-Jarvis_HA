@@ -25,6 +25,42 @@ async def session_slot(lock,timeout=2):
     try:yield
     finally:lock.release()
 
+class AssistantPerformance:
+    """Last 100 completed jobs in RAM, partitioned by the coordinator's access digest."""
+    def __init__(self,clock=time.monotonic):
+        self.clock=clock
+        self.samples=deque(maxlen=100)
+
+    def record(self,scope,started,status,stages):
+        if status in ('cancelled','forbidden') or stages.get('probe'):return
+        now=self.clock()
+        elapsed=now-started
+        if not math.isfinite(elapsed) or elapsed<0:return
+        # Copy only fixed counters. Neither job objects nor tool results belong here.
+        self.samples.append((now,scope,dict(
+            total=elapsed,failed=status not in ('success','clarification_required'),
+            queue=stages.get('queue',0.),model=stages.get('model',0.),reads=stages.get('reads',0.),
+            overhead=stages.get('overhead',0.),server=stages.get('server',0.),
+            model_error=bool(stages.get('model_error')),source_error=bool(stages.get('source_error')),
+            home_failed=bool(stages.get('home_failed')),home_recovered=bool(stages.get('home_recovered')))))
+
+    def summary(self,scope):
+        now=self.clock()
+        while self.samples and now-self.samples[0][0]>=86400:self.samples.popleft()
+        jobs=[row for _,owner,row in self.samples if owner==scope]
+        slow=[r for r in jobs if r['total']>=5]
+        times=sorted(r['total'] for r in jobs)
+        from statistics import median
+        middle=round(median(times),2) if times else None
+        p95=round(times[math.ceil(.95*len(times))-1],2) if times else None
+        counts={key:sum(r[key] for r in jobs) for key in
+                ('failed','model_error','source_error','home_failed','home_recovered')}
+        # Stage timings can overlap. Report them as observations, never a sum or a GPU diagnosis.
+        peaks={key:round(max((r[key] for r in slow),default=0.),2) for key in ('queue','model','reads','overhead','server')}
+        return dict(requests=len(jobs),median=middle,p95=p95,slow=len(slow),
+                    slow_peak_seconds=peaks,**counts)
+
+
 class RequestTiming:
     def __init__(self,clock=time.monotonic):self.clock=clock;self.samples=deque(maxlen=100)
     def record(self,started,status):

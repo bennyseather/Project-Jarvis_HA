@@ -101,15 +101,18 @@ class JobTests(unittest.IsolatedAsyncioTestCase):
         state=Session((),0)
         with calendar_scope(dict(actor='a',read=True,write=True)):
             try:
-                for failure,code,count in [(TimeoutError(),None,2),(ConnectionError(),'home_read_exhausted',2),
-                                           (PermissionError(),'home_access_changed',1)]:
-                    read=AsyncMock(side_effect=[failure,ConnectionError() if code else []])
+                good=[dict(entity_id=next(iter(sources.allowed)),state='on')]
+                for failure,retry,code,count in [(TimeoutError(),good,None,2),
+                                                 (TimeoutError(),[],'home_read_exhausted',2),
+                                                 (ConnectionError(),ConnectionError(),'home_read_exhausted',2),
+                                                 (PermissionError(),good,'home_access_changed',1)]:
+                    read=AsyncMock(side_effect=[failure,retry])
                     sources.container.home_assistant.get_states=read
                     if code:
                         with self.assertRaises(ToolError) as error:await sources.checked_states(state)
                         self.assertEqual(error.exception.code,code)
                     else:
-                        self.assertEqual(await sources.checked_states(state),[])
+                        self.assertEqual(await sources.checked_states(state),good)
                     self.assertEqual(read.await_count,count)
             finally:
                 sources.container.home_assistant.get_states=original
