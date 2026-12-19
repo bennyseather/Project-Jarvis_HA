@@ -1422,7 +1422,10 @@ class ActionTools:
             out=self.receipt(state,'reminder_saved',{'owner':payload['row']['owner'],'text':payload['row']['text'],'due':payload['row']['due']})
         elif kind=='household_followup':
             manager=self.container.proactive_manager
-            if 'night_control' in details:
+            if 'node_family' in details:
+                saved=manager._store.start_node_check(details['binding'],details['node_family'],details['before'],
+                                                      details['previous'],manager._clock().timestamp())
+            elif 'night_control' in details:
                 saved=manager._store.change_night(details['binding'],details['scope'],details['night_control'],details['version'],
                                                   manager._clock().timestamp())
             elif 'visit' in details:
@@ -1690,6 +1693,15 @@ class ActionTools:
     async def followup_review(self,request):
         self.write_access()
         manager=self.container.proactive_manager
+        if request['value'] in ('plan_gpu_repair','plan_service_repair','plan_resource_repair'):
+            self.sources.require_household()
+            rows=await asyncio.wait_for(self.container.home_assistant.get_states_isolated(),3)
+            self.sources.require_household()
+            self.write_access()
+            preview=manager.node_preview(self.container,rows,manager._clock(),request['value'].split('_')[1])
+            if not preview:
+                raise ToolError('review_required','No matching fault in fresh permitted node readings. Check node health again.')
+            return preview
         if request['value'] in ('skip_return_tips','include_return_tips'):
             self.sources.require_household()
             service=self.container.stewardship

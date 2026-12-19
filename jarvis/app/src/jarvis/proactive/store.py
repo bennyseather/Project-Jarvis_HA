@@ -71,8 +71,42 @@ class SQLiteProactiveStore:
                 token TEXT PRIMARY KEY, scope TEXT NOT NULL)""")
             self._connection.execute("""CREATE TABLE IF NOT EXISTS proactive_advice_trials (
                 scope TEXT PRIMARY KEY, started REAL NOT NULL, ended REAL, binding TEXT NOT NULL)""")
+            self._connection.execute("""CREATE TABLE IF NOT EXISTS proactive_node_check (
+                binding TEXT PRIMARY KEY, family TEXT NOT NULL, baseline TEXT NOT NULL,
+                started REAL NOT NULL, sampled REAL NOT NULL, outcome TEXT NOT NULL, cleared REAL)""")
             if version < 4:
                 self._connection.execute("UPDATE schema_version SET version=4")
+
+    def node_check(self,binding,now):
+        row=self._connection.execute(
+            "SELECT family,baseline,started,sampled,outcome,cleared FROM proactive_node_check "
+            "WHERE binding=? AND started<=? AND started>?",(binding,now,now-7*86400)).fetchone()
+        return dict(family=row[0],before=json.loads(row[1]),started=row[2],sampled=row[3],outcome=row[4],cleared=row[5]) if row else None
+
+    def start_node_check(self,binding,family,before,previous,now):
+        # Only a freshly confirmed preview can replace a comparison.
+        with self._connection as db:
+            db.execute("DELETE FROM proactive_node_check WHERE started<=?",(now-7*86400,))
+            current=self.node_check(binding,now)
+            if (current and current['started'])!=previous:return False
+            if current and now<=current['started']:return False
+            db.execute("INSERT OR REPLACE INTO proactive_node_check VALUES(?,?,?,?,?,?,NULL)",
+                       (binding,family,json.dumps(before),now,now,'waiting'))
+            return True
+
+    def sample_node_check(self,sample,now):
+        with self._connection as db:
+            db.execute("DELETE FROM proactive_node_check WHERE started<=?",(now-7*86400,))
+            if not sample or sample['stamp']>now:return
+            case=self.node_check(sample['binding'],now)
+            if not case or sample['stamp']<=case['sampled']:return
+            # Clear only after distinct samples. Continued or new faults break the streak.
+            outcome=('persistent' if set(case['before']).intersection(sample['issues']) else
+                     'other_warning' if sample['issues'] else
+                     'clear' if case['outcome'] in ('improving','clear') else 'improving')
+            cleared=sample['stamp'] if outcome=='clear' else case['cleared']
+            db.execute("UPDATE proactive_node_check SET sampled=?,outcome=?,cleared=? WHERE binding=? AND started=?",
+                       (sample['stamp'],outcome,cleared,sample['binding'],case['started']))
 
     def begin_evening_check(self,token,binding,scope,stamp,due,limit,cold):
         """One compact receipt per delivered suggestion. Keep no text or sensor readings."""
@@ -339,6 +373,7 @@ class SQLiteProactiveStore:
             self._connection.execute("DELETE FROM proactive_advice_history")
             self._connection.execute("DELETE FROM proactive_optional_advice")
             self._connection.execute("DELETE FROM proactive_advice_trials")
+            self._connection.execute("DELETE FROM proactive_node_check")
 
     def suppress(self, subject: str, created_at: datetime) -> None:
         with self._connection:

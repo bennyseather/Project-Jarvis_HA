@@ -2182,6 +2182,10 @@ class SourceTools:
             raise ToolError('home_access_changed','Home access changed. Please ask again.',status='forbidden')
         facts=dict(scope='check_performance',performance=coordinator.performance.summary(scope),connection=connection)
         if connection!='failed' and (node:=self.node_status(rows,self.owner.now())):
+            manager=self.container.proactive_manager
+            if hasattr(manager,'node_outcome'):
+                outcome=manager.node_outcome(self.container,rows,self.owner.now())
+                if outcome:node['comparison']=outcome
             facts['node']=node
         return result(facts,sources=[self.source('local_performance',digest(facts))])
 

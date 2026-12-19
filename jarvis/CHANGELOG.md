@@ -1,3 +1,7 @@
+## 0.45.218
+
+- Investigate node faults, preview manual repair plans and track recovery with permission. No automatic repairs.
+
 ## 0.45.217
 
 - Read permitted Jarvis Node metrics, flag recurring issues in briefings and let Qwen recommend a diagnostic check.

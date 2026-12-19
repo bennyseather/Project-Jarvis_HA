@@ -1187,6 +1187,49 @@ class ProactiveAssistanceManager:
                 joined[kind]=(keys,tuple(related))
         return joined
 
+    def node_comparison(self,container,rows,now):
+        from jarvis.household_speaker import shared_knowledge_enabled
+        allowed=self._permitted(container,now,explicit=True)
+        if not allowed or not shared_knowledge_enabled(container.companion.profile._data):return None
+        return self.node_monitor.comparison(container,rows,allowed,now)
+
+    def node_outcome(self,container,rows,now):
+        sample=self.node_comparison(container,rows,now)
+        if not sample or sample['stamp']>now.timestamp():return
+        case=self._store.node_check(sample['binding'],now.timestamp())
+        if not case:return
+        status=case['outcome']
+        if sample['stamp']<case['sampled'] or sample['stamp']<=case['started']:status='waiting'
+        elif set(case['before']).intersection(sample['issues']):status='persistent'
+        elif sample['issues']:status='other_warning'
+        elif status!='clear':status='improving'
+        return dict(before=case['before'],status=status,prior_clear=case['cleared'] is not None,
+                    one_clear=case['outcome']=='improving')
+
+    def node_preview(self,container,rows,now,family):
+        sample=self.node_comparison(container,rows,now)
+        if not sample or sample['stamp']>now.timestamp():return
+        issues=sample['issues']
+        if family=='gpu' and any(k.endswith(' monitoring') for k in issues):
+            plan=('Check the loaded NVIDIA driver against the installed driver and library. If only the loaded '
+                  'driver is older, seek separate approval for a manual reboot. Local AI may be interrupted. '
+                  'If needed, restore the last working driver and library pair.')
+        elif family=='service' and any(k in issues for k in ('Voice service','Ollama')):
+            plan=('Check the affected local listener and its logs before requesting a supervised service restart. '
+                  'Active requests could be interrupted. Keep the last working service configuration for rollback.')
+        elif family=='resource' and any(k in ('CPU','RAM','Storage') or k.endswith((' load',' VRAM')) for k in issues):
+            plan=('Compare idle and busy readings before requesting a change to nonessential workload schedules. '
+                  'Background work could be delayed. Restore the prior schedule if pressure persists.')
+        else:return
+        binding=sample['binding']
+        prior=self._store.node_check(binding,now.timestamp())
+        details=dict(node_family=family,binding=binding,before=issues,previous=prior and prior['started'])
+        summary=('Approval only tracks shared readings for seven days. No system changes. '
+                 'Two clear scans required. Warnings: '+', '.join(issues)+'. '+plan)
+        if prior:summary+=' This replaces the last comparison.'
+        summary+=' Ask for a node health check to see the result.'
+        return details,summary
+
     async def review_windows(self,container,states):
         """One Qwen choice across eligible suggestions. Requested watches remain independent."""
         self._advice={}
@@ -1207,6 +1250,8 @@ class ProactiveAssistanceManager:
             return
         rows=[r for r in states if isinstance(r,dict) and r.get('entity_id') in allowed]
         self.node_monitor.inspect(container,rows,allowed,now,scan=True)
+        if hasattr(self._store,'sample_node_check'):
+            self._store.sample_node_check(self.node_comparison(container,rows,now),now.timestamp())
         def usable(rows,at):
             facts,_=container.situational_intelligence.household_check(rows,allowed,at,'home_overview')
             return (len({r['entity_id'] for r in rows})==len(rows) and not facts['partial']

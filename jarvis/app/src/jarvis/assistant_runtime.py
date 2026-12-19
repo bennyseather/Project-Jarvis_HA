@@ -838,7 +838,7 @@ class AssistantCoordinator:
             pending=state.pending.get(target)
             if pending and pending['kind'] in ('plan_preference','electricity_alerts','household_followup','stewardship') and (state.last_answer or {}).get('reviewed_pending_handles')==[target]:
                 if (pending['kind']=='stewardship' or pending['kind']=='household_followup'
-                        and 'trial_scope' in pending['payload']['details']):
+                        and ('trial_scope' in pending['payload']['details'] or 'node_family' in pending['payload']['details'])):
                     proposal={'reviewed_kind':pending['kind'],'effect':'discard the one displayed pending proposal only'}
                 else:
                     proposal.update(reviewed_kind=pending['kind'],reviewed_change=pending['summary'])
@@ -927,6 +927,11 @@ class AssistantCoordinator:
             if args.get('operation')=='cancel':
                 active=self.owner.container.stewardship.store.active()
                 if active:proposal.update(active_mode=active.name)
+        if (name=='assistant_settings' and args.get('setting')=='household_followup'
+                and args.get('value') in ('plan_gpu_repair','plan_service_repair','plan_resource_repair')
+                and args==state.turn.get('suggestion_call')):
+            proposal.update(preview_only=True,maintenance_plan=args['value'].split('_')[1],
+                            effect='Show the requested manual repair plan. No execution, tracking or settings change.')
         key=digest([name,proposal])
         cached=state.turn.setdefault('admissions',{})
         if key not in cached:
@@ -939,6 +944,7 @@ class AssistantCoordinator:
                 recent_user_statements=[{'text':r['text'],'recorded_at':r['recorded_at']} for r in state.utterances[-5:-1]],
                 trusted_now=self.owner.now().astimezone(ZoneInfo('Europe/Oslo')).isoformat(),
                 operation_description='Discard only this proposal. A standalone No is a request to discard it.' if name=='action_cancel' and (proposal.get('reviewed_kind')=='heat' or proposal.get('reviewed_kind')=='household_followup' and 'effect' in proposal) else
+                    'Preview a manual repair plan only. No system changes.' if 'maintenance_plan' in proposal else
                     'Preview the offered change to shared suggestion priority only. Separate approval required.' if 'offered_priority_change' in proposal else
                     'Review a change to the selected shared overnight learning record only.' if 'shared_overnight_subject' in proposal else
                     'Preview a shared comparison setting only. No device change.' if name=='assistant_settings' and proposal.get('value') in ('compare_above','compare_below','compare_import','stop_comparison') else

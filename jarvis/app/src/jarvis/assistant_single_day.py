@@ -334,7 +334,8 @@ COMPARISON_TOOLS=('compare_below','compare_above','compare_import','stop_compari
 NIGHT_TOOLS=('overnight_below','overnight_above','stop_overnight',*COMPARISON_TOOLS)
 LEARNING_TOOLS=('dispute_advice','forget_comparison','pause_learning','resume_learning')
 ADVICE_TOOLS=('try_quieter','restore_advice')
-FOLLOW_TOOLS=(*ADVICE_TOOLS,*LEARNING_TOOLS,'watch_window','stop_watch',*NIGHT_TOOLS,*RATING_TOOLS)
+NODE_PLANS=('plan_gpu_repair','plan_service_repair','plan_resource_repair')
+FOLLOW_TOOLS=(*NODE_PLANS,*ADVICE_TOOLS,*LEARNING_TOOLS,'watch_window','stop_watch',*NIGHT_TOOLS,*RATING_TOOLS)
 RATE_TOOLS=('electricity_alert_limits','preview_significant_alerts','preview_standard_alerts')
 HOME_CHECKS=('home_overview','recent_changes','bedtime_check','leaving_check','relax_check','routine_advice',
              'today_events','away_events','opening_duration','events_since','energy_prices','energy_use','daily_brief')
@@ -800,11 +801,31 @@ def home_writer_request(state):
             lines.extend(node['readings'])
             if node['repeated']:
                 lines.append('Repeated on separate scans: '+', '.join(node['repeated'])+'.')
+            if comparison:=node.get('comparison'):
+                lines.append('Approved comparison against '+', '.join(comparison['before'])+'.')
+                lines.append({
+                    'waiting':'Waiting for a newer node reading.',
+                    'persistent':'A tracked warning is still present.',
+                    'other_warning':'The original warning is absent but another warning remains.',
+                    'improving':('One clear scheduled scan recorded. One more is still needed for verification.'
+                                 if comparison['one_clear'] else
+                                 'Current readings are clear. Verification requires two clear scheduled scans.'),
+                    'clear':'Two clear scans and the current reading verify recovery. The cause is unconfirmed.'
+                }[comparison['status']])
+                if comparison['prior_clear'] and comparison['status']=='persistent':
+                    lines.append('This warning returned after a clear period.')
             issues=node['issues']
             if any(k.endswith(' monitoring') for k in issues):
                 lines.append('Missing GPU readings do not establish a card failure.')
-                advice.extend(['Check the NVIDIA monitoring service and driver compatibility.',
-                               'Check the GPU telemetry and driver versions before changing anything.'])
+                if (sum(k.endswith(' monitoring') for k in issues)==2 and
+                        'Ollama reachable.' in node['readings']):
+                    advice.extend([
+                        'Both cards lack data while Ollama responds. Check for a driver and monitoring library mismatch.',
+                        'A shared monitoring problem is possible. Compare the loaded NVIDIA driver with the installed library.'])
+                    lines.append('The node sensors do not report driver versions.')
+                else:
+                    advice.extend(['Check the NVIDIA monitoring service and driver compatibility.',
+                                   'Check the GPU telemetry and driver versions before changing anything.'])
             if 'feed' in issues:
                 advice.append('Check the Jarvis Node integration and its last update.')
             if 'NVMe' in issues:advice.append('Review the drive health warning before further work.')
@@ -1591,8 +1612,16 @@ class AgendaCoordinator(AssistantCoordinator):
                 and home and home.policy.enabled and access.actor and access.read and access.write
                 and not state.pending and not state.awaiting and not state.tasks):
             draft['return_ref']=last['return_ref']
+        if (last.get('node_report') and last.get('clock',0)+300>self.owner.clock()
+                and home and home.policy.enabled and access.actor and access.read and access.write
+                and not state.pending and not state.awaiting and not state.tasks):
+            draft['node_followup']=True
         if eligible and home and home.policy.enabled and access.read:
             draft['offer_home_check']=True
+            registry=getattr(getattr(home,'_assembler',None),'_registry',{})
+            stamp='sensor.jarvis_ai_node_last_update'
+            if stamp in self.tools.sources.allowed and registry.get(stamp,{}).get('platform')=='jarvis_node':
+                draft['offer_node']=True
             service=getattr(self.owner.container,'stewardship',None)
             if access.write and getattr(getattr(service,'policy',None),'enabled',False):
                 draft['offer_mode']='end' if service.store.active() else 'start'
@@ -1746,6 +1775,8 @@ class AgendaCoordinator(AssistantCoordinator):
             draft['review_kind']=state.pending[reviewed[0]]['kind']
             pending=state.pending[reviewed[0]]
             if pending['payload'].get('heat'):draft['heat_pending']=True
+            if pending['kind']=='household_followup' and 'node_family' in pending['payload']['details']:
+                draft['node_pending']=True
             if pending['kind']=='household_followup' and 'visit' in pending['payload']['details']:
                 draft['return_setting']=True
             check=pending['payload'].get('light_review') or {}
@@ -1933,6 +1964,10 @@ class AgendaCoordinator(AssistantCoordinator):
         if pending and (state.last_answer or {}).get('clarification'):
             state.last_answer['calendar_member_request'] = pending
         last = state.last_answer
+        if (last and state.turn.get('home_check')=='check_performance' and not last.get('clarification')
+                and delivery.get('handle') in last.get('evidence_handles',[])
+                and delivery.get('fingerprint')==digest(last.get('answer'))):
+            last['node_report']=True
         if last and state.turn.get('explained_plan') and not last.get('clarification'):
             last['explained_plan']=state.turn['explained_plan']
         if last and state.turn.get('unfinished_plan') and not last.get('clarification'):
@@ -2055,6 +2090,7 @@ class AgendaCoordinator(AssistantCoordinator):
                 for key,p in state.pending.items():
                     if p['kind'] in ('electricity_alerts','household_followup') and p['created_turn_id']==state.turn.get('id'):
                         kind='return_setting' if 'visit' in p['payload'].get('details',{}) else p['kind']
+                        if call.get('value') in NODE_PLANS:kind='node_review'
                         options['routine_review']=(key,None,p['summary'],state.turn['request_plan']['reply_language'],kind)
                         if (kind=='household_followup' and call.get('value','').startswith('compare_')
                                 and state.turn.get('comparison_question')):
@@ -2567,6 +2603,19 @@ class AgendaProvider(LocalFirstReasoningProvider):
                 if selected:return selected
             except (ToolError,ValueError,TimeoutError):
                 pass
+        if draft and draft.get('node_followup') and not context.get('declaration_validation_feedback'):
+            shape=object_schema({'tool':choice('ordinary','check_performance',*NODE_PLANS)})
+            frames=[{'role':'system','content':'Following a Jarvis computer report choose check_performance for a '
+                     'new technical check or recovery question. For an explicit request to preview a manual '
+                     'repair plan choose plan_gpu_repair for NVIDIA telemetry, plan_service_repair for unavailable '
+                     'listeners or plan_resource_repair for high usage. Ordinary for other topics, changes, '
+                     'unclear subjects or immediate actions. Never execute repairs.'},
+                    {'role':'user','content':request}]
+            try:
+                pick,_,_=invoke(self,frames,shape,seconds=min(3,remaining(deadline)),tokens=32,context_tokens=context_tokens)
+                validate(pick,shape)
+                if pick['tool']!='ordinary':return suggestion_plan(draft,dict(tool=pick['tool'],language='en-GB'),request)
+            except (ToolError,ValueError,TimeoutError):pass
         if (current_calendar_access.get().read and context.get('last_answer')
                 and not any(context.get(key) for key in ('declaration_validation_feedback','pending_actions','awaiting_user_detail'))
                 and not context['last_answer'].get('clarification') and (not draft or draft.get('after_answer'))):
@@ -2606,6 +2655,7 @@ class AgendaProvider(LocalFirstReasoningProvider):
                 if pick['tool'] in RATING_TOOLS:
                     return suggestion_plan(draft,dict(tool=pick['tool'],language='en-GB'),request)
             except (ToolError,ValueError,TimeoutError):pass
+
         if (draft and (draft.get('thermal_available') or draft.get('import_limit') or draft.get('comparison_active')) and not draft.get('resume')
                 and not any(context.get(k) for k in ('pending_actions','awaiting_user_detail','declaration_validation_feedback'))):
             selected=self._household_choice(context,{'tool':'ordinary'},deadline,context_tokens,draft)
@@ -2763,6 +2813,7 @@ class AgendaProvider(LocalFirstReasoningProvider):
                    'plan_preference':'request to remember a personal exception for future plans (save only)',
                    'home':'reviewed lights-off proposal','planning_report':'dated preparation update'}[kind]
             if draft.get('heat_pending'):topic='one-room thermostat adjustment and three-night comparison'
+            if draft.get('node_pending'):topic='tracking the reviewed node readings only, no repair execution'
             if draft.get('return_setting'):topic='shared return briefing tips preference change'
             if draft.get('plan_review'):topic='reviewed household plan'
             rule=('Choose action_cancel when the user says no or asks to cancel this proposal. Choose ordinary for revisions, questions, ambiguity or additional tasks.'
@@ -3482,6 +3533,15 @@ class AgendaProvider(LocalFirstReasoningProvider):
                 prompt[0]['content']+=(' Use check_performance for questions about Jarvis response speed, failed requests '
                     'or Jarvis service health, computer monitoring, GPU readings, CPU, RAM, storage or Ollama diagnostics. '
                     'Never for home conditions, advice usefulness, changes or unrelated tasks.')
+            if draft.get('offer_node'):
+                prompt[0]['content']+=' Use check_performance to investigate node faults or verify recovery after maintenance.'
+                if draft.get('offer_watch'):
+                    extra['oneOf'].append(object_schema(dict(tool=choice(*NODE_PLANS),language=choice('en-GB'))))
+                    prompt[0]['content']+=(' Diagnosis, investigate why, verify recovery and status checks ALWAYS use '
+                        'check_performance for the Jarvis computer. Only an explicit request to preview a repair plan '
+                        'uses a planning tool. Preview a repair plan for Ollama or voice service = plan_service_repair. '
+                        'Preview a plan for NVIDIA readings = plan_gpu_repair. Preview a plan for high CPU, RAM or storage '
+                        'usage = plan_resource_repair. Never execute changes.')
             if draft.get('home_reviews'):
                 extra['oneOf'].append(object_schema(dict(tool=choice('review_home_advice'),language=choice('en-GB'))))
                 prompt[0]['content']+=(' Use review_home_advice to evaluate past household suggestions and their '
@@ -3850,6 +3910,10 @@ class AgendaProvider(LocalFirstReasoningProvider):
                     action='apply the setting'
                     if language=='en-GB':
                         shape=object_schema({'reply':choice('Apply this setting?', 'Shall I apply this change?')})
+                if kind=='node_review':
+                    action='track the approved readings only'
+                    shape=object_schema({'reply':choice('Track this plan without making system changes?',
+                                                        'Approve read-only tracking for this plan?')})
                 if kind=='activity':action=('switch off only the proposed devices while leaving the room with '
                                              'playback and recent motion alone. Never identify a person. Exact lists are')
                 frames=[{'role':'system','content':f'Ask permission to {action} shown below. One short question in the requested language. The exact review follows automatically. No change has happened.'},
@@ -3924,6 +3988,10 @@ class AgendaProvider(LocalFirstReasoningProvider):
                 facts={'receipt':'assistant_policy_changed','setting':result,'language':language}
                 rules=('Confirm you updated the Jarvis notification policy for the window closure watch. No other claims.'
                        if result=='watch_window' else 'Confirm the Jarvis notification policy setting for the window watch was updated to off. No other claims.')
+                if result in NODE_PLANS:
+                    shape=object_schema({'answer':choice('Read-only tracking is on. No system changes.',
+                                                         'Tracking is active. No repair has been applied.')})
+                    rules='Report only the confirmed tracking setting. No changes to services or drivers.'
                 if result in NIGHT_TOOLS:
                     facts['shared_overnight_temperature_watch']='off' if result=='stop_overnight' else 'on'
                     rules=('State the shared overnight temperature watch setting in one short sentence, '

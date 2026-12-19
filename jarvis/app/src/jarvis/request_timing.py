@@ -97,6 +97,16 @@ class NodeMonitor:
             if status!=ok:issues.add(label if status==bad else 'feed')
         return scope,captured,lines,issues
 
+    @classmethod
+    def comparison(cls,container,rows,allowed,now):
+        """A comparable, fresh observation for one permitted node. No names or raw state."""
+        from jarvis.assistant_protocol import digest
+        snap=cls.snapshot(container,rows,allowed,now)
+        if not snap:return
+        (device,ids),stamp,lines,issues=snap
+        if not stamp or 'feed' in issues or not lines:return
+        return dict(binding=digest((device,sorted(ids))),stamp=stamp.timestamp(),issues=sorted(issues))
+
     def inspect(self,container,rows,allowed,now,*,scan=False):
         # Only scheduled samples count. Asking twice cannot create a recurring incident.
         read=self.snapshot(container,rows,allowed,now)

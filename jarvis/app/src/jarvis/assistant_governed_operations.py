@@ -642,6 +642,13 @@ def admission_focus(operation,proposal):
             'the wording of a single reply does not request a saved change.')
     if operation=='assistant_settings' and proposal.get('operation')=='preview_change':
         if proposal.get('setting')=='household_followup':
+            if proposal.get('value') in ('plan_gpu_repair','plan_service_repair','plan_resource_repair'):
+                return ('Require an explicit request for a repair PLAN or preview, not just the problem. '
+                        'Reject investigate why, what is wrong, status, cause and verification questions. '
+                        'GPU covers NVIDIA or missing graphics readings. Service covers local listeners. '
+                        'Resource covers high load or capacity. Require a matching target. '
+                        'It is only a preview. A request to leave the system unchanged is compatible. '
+                        'Reject immediate changes, device instructions, approvals, unrelated or cancelled requests.')
             if proposal.get('shared_overnight_subject'):
                 if proposal.get('value')=='dispute_advice':
                     return ('The proposed effect is only an offer to review corrective feedback about the last '

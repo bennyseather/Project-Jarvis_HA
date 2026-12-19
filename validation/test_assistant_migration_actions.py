@@ -1143,6 +1143,39 @@ class OperationTests(unittest.IsolatedAsyncioTestCase):
         store.record_advice.assert_not_called()
         self.assertFalse(manager._notices)
 
+    def test_node_comparison_receipt_and_distinct_scans(self):
+        import tempfile
+        from pathlib import Path
+        from jarvis.proactive.store import SQLiteProactiveStore
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/'local.sqlite3'
+            store=SQLiteProactiveStore(path)
+            try:
+                self.assertTrue(store.start_node_check('scope','gpu',['GPU'],None,100))
+                self.assertFalse(store.start_node_check('scope','gpu',['GPU'],None,101))
+                def observe(t,issues,scope='scope'):
+                    store.sample_node_check(dict(stamp=t,issues=issues,binding=scope),t)
+                    return store.node_check('scope',t)['outcome']
+                self.assertEqual(observe(100,[]),'waiting')
+                self.assertEqual(observe(110,[],'changed'),'waiting')
+                self.assertEqual(observe(130,['GPU']),'persistent')
+                self.assertEqual(observe(180,[]),'improving')
+                self.assertEqual(observe(180,[]),'improving')
+                self.assertEqual(observe(230,['CPU']),'other_warning')
+                self.assertEqual(observe(280,[]),'improving')
+                self.assertEqual(observe(330,[]),'clear')
+            finally:store.close()
+            store=SQLiteProactiveStore(path)
+            try:
+                self.assertEqual(store.node_check('scope',331)['outcome'],'clear')
+                self.assertIsNone(store.node_check('other',331))
+                self.assertEqual(observe(400,['GPU']),'persistent')
+                self.assertEqual(store.node_check('scope',401)['cleared'],330)
+                self.assertIsNone(store.node_check('scope',100+7*86400))
+                store.clear()
+                self.assertIsNone(store.node_check('scope',410))
+            finally:store.close()
+
     def test_node_monitor_independent_gpu_permissions(self):
         from datetime import datetime,timedelta,timezone
         from types import SimpleNamespace
