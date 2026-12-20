@@ -799,6 +799,26 @@ def home_writer_request(state):
             lines.append('No verified node readings are available here.')
         if node:=facts.get('node'):
             lines.extend(node['readings'])
+            if recovery:=node.get('recovery'):
+                reasons={
+                    'empty':'Qwen was not loaded', 'restart':'the computer restarted',
+                    'unknown':'node status could not be verified', 'offline':'Ollama was unavailable',
+                    'occupied':'a different model was loaded', 'limited':'full GPU placement was not confirmed',
+                    'load_failed':'Qwen did not finish loading', 'probe_failed':'the answer check failed',
+                    'slow':'the answer check took at least five seconds',
+                    'unverified':'the model changed during verification', 'checking':'verification is pending'}
+                current=recovery['state']
+                if last:=recovery.get('last'):
+                    lines.append('Last local model incident: '+reasons[last['fault']]+'.')
+                    if last['resolved']:
+                        lines.append('Qwen passed verification after that incident.')
+                if current=='ready':
+                    lines.append('Qwen is ready. It passed a local answer check in under five seconds.')
+                    if not node['issues']:
+                        options.append('No manual action is indicated by the current checks.')
+                else:
+                    lines.append('Qwen readiness is unconfirmed: '+reasons[current]+'.')
+                    advice.append('Check the model service and its GPU placement before making changes.')
             if node['repeated']:
                 lines.append('Repeated on separate scans: '+', '.join(node['repeated'])+'.')
             if comparison:=node.get('comparison'):
@@ -850,6 +870,12 @@ def home_writer_request(state):
                 {'role':'user','content':json.dumps(dict(request=state.turn['text'],measurements=lines))}]
         fields={'finding':choice(*findings)}
         checks={chr(65+i):line for i,line in enumerate(advice)}
+        if facts['connection']=='failed' and not checks:
+            # Both reads failed. Qwen only needs the current failure and its
+            # options here. Keep the complete timing history in the reply.
+            frames=[{'role':'system','content':'You are Jarvis. Both Home Assistant reads failed. '
+                     'Choose the most useful next check by letter. '+json.dumps(findings)},
+                    {'role':'user','content':state.turn['text']}]
         if checks:
             frames[0]['content']+=(' Separately choose the most specific next computer check by letter. '
                 'For missing GPU readings prioritise telemetry. Checks: '+json.dumps(checks))

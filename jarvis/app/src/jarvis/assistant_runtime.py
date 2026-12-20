@@ -113,7 +113,8 @@ class AssistantCoordinator:
         self.slots = asyncio.Semaphore(2)
         # Admit the native profile's multi-call declaration as one model job.
         # Independent conversations can still advance while a chat awaits inference.
-        self.inference_slots = ModelSlots(1 if native_scope_enabled(self) else 2)
+        self.inference_slots = (getattr(self.provider,'recovery_slots',None)
+                                or ModelSlots(1 if native_scope_enabled(self) else 2))
         from jarvis.request_timing import AssistantPerformance
         self.performance=AssistantPerformance()
         self.inferences=set()

@@ -4196,4 +4196,147 @@ class FinishTests(unittest.IsolatedAsyncioTestCase):
             await self.runtime.admit_tool('action_confirm',{'pending_handle':handle,'user_confirmation_quote':'yes'},self.state)
 
 
+class RecoveryTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        from jarvis.request_timing import LocalRecovery
+        from jarvis.proactive.store import SQLiteProactiveStore
+        from jarvis.providers.local_first_provider import LocalFirstReasoningProvider,LocalReasoningPolicy
+        self.store=SQLiteProactiveStore(':memory:')
+        self.addCleanup(self.store.close)
+        self.policy=LocalReasoningPolicy(model='qwen3.5:9b-q4_K_M',context_tokens=16384,
+            assistant_profile='qwen9b_primary_v10',fallback_to_openai=False,url='http://localhost:10550')
+        self.provider=LocalFirstReasoningProvider(self.policy,Mock())
+        self.tick=100
+        self.watch=LocalRecovery(self.provider,self.store,lambda:self.tick)
+        self.provider.node_residency=Mock(return_value=(1000,'resident'))
+        self.provider.check_local_answer=Mock(return_value=1.3)
+        self.provider._post=Mock(return_value={'done':True})
+
+    async def test_unloaded_then_recovered_and_restarted(self):
+        self.provider.node_residency.side_effect=[(1000,'empty'),(1000,'empty'),(1000,'resident'),(1001,'resident'),
+                                                   (1100,'resident'),(1100,'resident'),(1100,'resident')]
+        await self.watch.check()
+        self.assertEqual(self.watch.report(),dict(state='ready',last=dict(fault='empty',resolved=True)))
+        payload=self.provider._post.call_args.args[1]
+        self.assertEqual((payload['model'],payload['messages'],payload['options']['num_ctx'],payload['keep_alive']),
+                         (self.policy.model,[],16384,-1))
+        await self.watch.check()
+        self.assertEqual(self.provider.check_local_answer.call_count,1)
+        await self.watch.check()
+        self.assertEqual(self.provider.check_local_answer.call_count,2)
+        self.assertEqual(self.watch.report()['last']['fault'],'restart')
+        self.provider._post.assert_called_once()
+        self.tick+=91
+        self.assertEqual(self.watch.report(),{'state':'unknown'})
+
+    async def test_unavailable_busy_or_other_model_does_not_trigger_inference(self):
+        for status in ('unknown','occupied','offline','limited'):
+            self.provider.node_residency.return_value=(1,status)
+            await self.watch.check()
+            self.assertEqual(self.watch.status,status)
+        self.provider.node_residency.return_value=(1,'empty')
+        await self.watch.check(busy=True)
+        self.provider._post.assert_not_called()
+        self.provider.check_local_answer.assert_not_called()
+        self.assertFalse(self.watch.report()['last']['resolved'])
+
+    async def test_failed_warm_and_backoff(self):
+        self.provider.node_residency.return_value=(1000,'empty')
+        self.provider._post.return_value={'done':False}
+        await self.watch.check()
+        await self.watch.check()
+        self.assertEqual(self.watch.status,'load_failed')
+        self.provider._post.assert_called_once()
+        self.tick+=31
+        self.provider.node_residency.return_value=(1000,'resident')
+        await self.watch.check()
+        self.assertEqual(self.watch.status,'ready')
+        self.assertTrue(self.watch.report()['last']['resolved'])
+
+    async def test_slow_wrong_and_interrupted_checks_never_ready(self):
+        self.provider.check_local_answer.side_effect=[5.0,ValueError(),1.3]
+        await self.watch.check()
+        self.assertEqual(self.watch.status,'slow')
+        self.tick+=31
+        await self.watch.check()
+        self.assertEqual(self.watch.status,'probe_failed')
+        self.tick+=61
+        self.provider.node_residency.side_effect=[(1000,'resident'),(1000,'resident'),(1100,'resident')]
+        await self.watch.check()
+        self.assertEqual(self.watch.status,'unverified')
+        self.assertFalse(self.watch.report()['last']['resolved'])
+
+    async def test_probe_requires_correct_completed_local_output(self):
+        del self.provider.check_local_answer
+        result={'model':self.policy.model,'done':True,'message':{'role':'assistant','content':'{"answer":41}'}}
+        self.provider._post.return_value=result
+        await self.watch.check()
+        self.assertEqual(self.watch.status,'probe_failed')
+        result['message']['content']='{"answer":42}'
+        self.tick+=31
+        await self.watch.check()
+        self.assertEqual(self.watch.status,'ready')
+        self.assertEqual(self.provider._post.call_args.args[1]['options']['num_ctx'],16384)
+
+    async def test_arrival_during_poll_and_changed_residency(self):
+        import asyncio,threading
+        started,finish=threading.Event(),threading.Event()
+        def pending():
+            started.set()
+            self.assertTrue(finish.wait(3))
+            return 1000,'empty'
+        self.provider.node_residency.side_effect=pending
+        task=asyncio.create_task(self.watch.check())
+        self.assertTrue(await asyncio.to_thread(started.wait,2))
+        await self.watch.slots.acquire()
+        finish.set()
+        await task
+        self.assertTrue(self.watch.slots.locked())
+        self.watch.slots.release()
+        self.provider.node_residency.side_effect=[(1000,'empty'),(1000,'occupied')]
+        await self.watch.check()
+        self.assertEqual(self.watch.status,'occupied')
+        self.provider._post.assert_not_called()
+        self.provider.check_local_answer.assert_not_called()
+
+    async def test_cancelled_probe_retains_slot_until_thread_returns(self):
+        import asyncio,threading
+        started,finish=threading.Event(),threading.Event()
+        def probe():
+            started.set()
+            finish.wait(3)
+            return 1.2
+        self.provider.check_local_answer.side_effect=probe
+        task=asyncio.create_task(self.watch.check())
+        self.assertTrue(await asyncio.to_thread(started.wait,2))
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertTrue(self.watch.slots.locked())
+        finish.set()
+        await asyncio.wait_for(self.watch.slots.acquire(),2)
+        self.watch.slots.release()
+        self.assertNotEqual(self.watch.status,'ready')
+
+    def test_history_is_bounded_and_clearable(self):
+        self.store.record_recovery('empty',False,100)
+        self.assertIsNone(self.store.last_recovery(100+7*86400))
+        self.store.clear()
+        self.assertIsNone(self.store.last_recovery(101))
+
+    def test_proxy_checks_freshness_before_reloading(self):
+        from datetime import datetime,timezone
+        import json
+        del self.provider.node_residency
+        state=dict(timestamp=datetime.now(timezone.utc).isoformat(),uptime_seconds=65,
+            services={'ollama':True},inference=dict(model='None loaded',processor='Idle'))
+        with patch('urllib.request.build_opener') as opened:
+            body=opened.return_value.open.return_value.__enter__.return_value
+            body.read.side_effect=lambda limit:json.dumps(state).encode()
+            self.assertEqual(self.provider.node_residency()[1],'empty')
+            state['inference']=dict(model=self.policy.model,processor='GPU')
+            self.assertEqual(self.provider.node_residency()[1],'resident')
+            state['timestamp']='2020-01-01T00:00:00+00:00'
+            with self.assertRaises(ValueError):self.provider.node_residency()
+
 if __name__=='__main__':unittest.main()

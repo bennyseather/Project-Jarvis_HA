@@ -1395,6 +1395,9 @@ class LocalFirstReasoningProvider:
                 self._recovery_scheduled = False
 
     def _schedule_recovery(self):
+        if getattr(self, "_supervised_recovery", False):
+            # The single bridge monitor owns retries and checks for competing models.
+            return
         # One bounded background readiness check per cooldown, never a replay
         # of the user's prompt and never a service restart or model download.
         with self._state_lock:
@@ -1409,7 +1412,47 @@ class LocalFirstReasoningProvider:
             with self._state_lock:
                 self._recovery_scheduled = False
 
-    def warm(self):
+    def node_residency(self):
+        """Check the configured Jarvis proxy only. Never forward a token on redirects."""
+        from datetime import datetime
+        from urllib.request import build_opener, HTTPRedirectHandler, ProxyHandler
+        class NoRedirect(HTTPRedirectHandler):
+            def redirect_request(self, *args):
+                return None
+
+        headers = {"Authorization": "Bearer " + self.policy.token} if self.policy.token else {}
+        request = Request(self.policy.url.rstrip("/") + "/v1/status", headers=headers)
+        with build_opener(ProxyHandler({}), NoRedirect()).open(request, timeout=5) as response:
+            data = json.loads(response.read(262144))
+        stamp = datetime.fromisoformat(data["timestamp"])
+        uptime = data["uptime_seconds"]
+        if (stamp.tzinfo is None or abs(time.time() - stamp.timestamp()) > 45
+                or type(uptime) is not int or uptime < 0):
+            raise ValueError("Unverified node sample")
+        boot = stamp.timestamp() - uptime
+        if data["services"]["ollama"] is not True:
+            return boot, "offline"
+        inference = data["inference"]
+        if inference["model"] == "None loaded" and inference["processor"] == "Idle":
+            return boot, "empty"
+        if inference["model"] != self.policy.model:
+            return boot, "unknown" if inference["model"] == "Unknown" else "occupied"
+        return boot, "resident" if inference["processor"] == "GPU" else "limited"
+
+    def check_local_answer(self):
+        """Use the normal structured local transport with a synthetic task, never a user turn."""
+        from jarvis.assistant_primary import invoke
+        schema = {"type": "object", "properties": {"answer": {"type": "integer"}},
+                  "required": ["answer"], "additionalProperties": False}
+        frames = [{"role": "user", "content": "What is 17 plus 25? Return the answer as an integer."}]
+        started = time.monotonic()
+        answer, _, _ = invoke(self, frames, schema, seconds=12, tokens=24,
+                              context_tokens=self.policy.context_tokens)
+        if answer != {"answer": 42}:
+            raise ValueError("Incorrect readiness answer")
+        return time.monotonic() - started
+
+    def warm(self, *, load_timeout=30):
         """Prepare exactly the inference context used by normal requests."""
         if not self._warm_lock.acquire(timeout=30):
             return {"ready": False, "provider": "ollama", "model": self.policy.model}
@@ -1432,7 +1475,7 @@ class LocalFirstReasoningProvider:
                         "keep_alive": -1,
                         "options": {"num_ctx": self.policy.context_tokens},
                     },
-                    timeout_seconds=30,
+                    timeout_seconds=load_timeout,
                 )
                 if payload.get("done") is not True:
                     raise RuntimeError("Local warm-up did not finish")
@@ -1441,7 +1484,7 @@ class LocalFirstReasoningProvider:
                     self._local_unavailable_until = 0.0
             return {"ready": True, "provider": "ollama", "model": models[-1]}
         except Exception as exc:
-            self.logger.warning(f"Local reasoning warm-up deferred: {exc}")
+            self.logger.warning(f"Local reasoning warm-up deferred: {type(exc).__name__}")
             return {"ready": False, "provider": "ollama", "model": self.policy.model}
         finally:
             self._warm_lock.release()

@@ -20,6 +20,9 @@ async def main():
     try: await asyncio.Event().wait()
     finally:
         server.stop()
+        if task := getattr(app.container, "recovery_task", None):
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
         if app.container.timeline_task is not None:
             app.container.timeline_task.cancel()
         if app.container.proactive_task is not None:

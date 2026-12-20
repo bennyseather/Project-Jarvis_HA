@@ -25,6 +25,102 @@ async def session_slot(lock,timeout=2):
     try:yield
     finally:lock.release()
 
+class LocalRecovery:
+    """One bridge worker. Only a missing approved model may be loaded automatically."""
+
+    def __init__(self, provider, store, clock=time.monotonic, slots=None):
+        from jarvis.assistant_runtime import ModelSlots
+        self.slots = slots or ModelSlots(1)
+        self.provider, self.store, self.clock = provider, store, clock
+        self.boot = None
+        self.status = "checking"
+        self.observed = None
+        self.retry_at = 0
+        self.delay = 30
+        self.verified = None
+
+    def _inspect(self, admitted=False):
+        try:
+            boot, status = self.provider.node_residency()
+        except Exception:
+            return "unknown", None, None
+        restart = self.boot is not None and abs(boot - self.boot) > 10
+        if status not in ("resident", "empty"):
+            return status, boot, status
+        now = self.clock()
+        if (status == "resident" and not restart and self.status == "ready"
+                and self.verified is not None and 0 <= now - self.verified < 3600):
+            return "ready", boot, None
+        if not restart and now < self.retry_at:
+            return ("empty" if status == "empty" else "checking"), boot, None
+        if not admitted:
+            return "pending", boot, status
+        cause = "empty" if status == "empty" else "restart" if restart else None
+        if status == "empty" and not self.provider.warm(load_timeout=75)["ready"]:
+            return "load_failed", boot, cause
+        try:
+            seconds = self.provider.check_local_answer()
+        except Exception:
+            return "probe_failed", boot, cause
+        if not 0 <= seconds < 5:
+            return "slow", boot, cause
+        try:
+            after, status = self.provider.node_residency()
+        except Exception:
+            return "unknown", boot, cause
+        if abs(after - boot) > 10 or status != "resident":
+            return "unverified", after, cause
+        return "verified", boot, cause
+
+    async def check(self, busy=False, container=None):
+        status, boot, cause = await asyncio.to_thread(self._inspect)
+        if status == "pending":
+            coordinator = getattr(getattr(container, "companion", None), "coordinator", None)
+            if busy or self.slots.locked() or getattr(coordinator, "active", None):
+                status, cause = ("empty" if cause == "empty" else "checking"), None
+            else:
+                # No waiting ahead of foreground work. Re-read status under the same
+                # slot, and keep it until the thread exits even on bridge shutdown.
+                await self.slots.acquire()
+                task = asyncio.create_task(asyncio.to_thread(self._inspect, True))
+                def finished(future):
+                    self.slots.release()
+                    if not future.cancelled():
+                        future.exception()
+                task.add_done_callback(finished)
+                status, boot, cause = await asyncio.shield(task)
+        now = self.clock()
+        if boot is not None:
+            self.boot = boot
+        self.observed = now
+        if status == "verified":
+            self.verified = now
+            self.retry_at, self.delay = 0, 30
+            status = "ready"
+        elif status in ("load_failed", "probe_failed", "slow", "unverified"):
+            self.retry_at, self.delay = now + self.delay, min(300, self.delay * 2)
+        elif status in ("checking", "empty") and now < self.retry_at:
+            # Preserve the failed check during the cooldown. Do not retry on every user turn.
+            return
+        previous, self.status = self.status, status
+        if previous != status or cause == "restart":
+            self.store.record_recovery(cause or status, status == "ready", time.time())
+
+    async def watch(self, container):
+        while True:
+            try:
+                await self.check(container=container)
+            except Exception as exc:
+                self.status = "unknown"
+                container.logger.warning("Local recovery check deferred: " + type(exc).__name__)
+            await asyncio.sleep(30)
+
+    def report(self):
+        if self.observed is None or not 0 <= self.clock() - self.observed < 90:
+            return {"state": "unknown"}
+        return {"state": self.status, "last": self.store.last_recovery(time.time())}
+
+
 class NodeMonitor:
     """Use only the registered Jarvis Node device and its timestamp, never a control API."""
     def __init__(self):

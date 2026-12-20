@@ -202,6 +202,9 @@ class JarvisApplication:
             try:
                 await self.keep_running()
             finally:
+                if task := getattr(self.container, "recovery_task", None):
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
                 if self.container.timeline_task is not None:
                     self.container.timeline_task.cancel()
                 if self.container.proactive_task is not None:
@@ -820,7 +823,19 @@ class JarvisApplication:
         self.container.logger.info("Provider startup checks are connectivity-only.")
         local_provider = self.container.local_reasoning_provider
         if local_provider is not None:
-            if getattr(getattr(local_provider, "policy", None), "assistant_profile", None) == "qwen9b_primary_v10":
+            policy = getattr(local_provider, "policy", None)
+            primary = getattr(policy, "assistant_profile", None) == "qwen9b_primary_v10"
+            if primary and (policy.token or policy.url.rstrip("/").endswith(":10550")):
+                from jarvis.request_timing import LocalRecovery
+                if getattr(self.container, "recovery_task", None) is None:
+                    coordinator = getattr(getattr(self.container, "companion", None), "coordinator", None)
+                    recovery = LocalRecovery(local_provider, self.container.proactive_store,
+                                             slots=getattr(coordinator, "inference_slots", None))
+                    local_provider.recovery_slots = recovery.slots
+                    self.container.local_recovery = recovery
+                    local_provider._supervised_recovery = True
+                    self.container.recovery_task = asyncio.create_task(recovery.watch(self.container))
+            elif primary:
                 # The bridge starts after this bounded local check. Avoid racing its
                 # first request against the model load. No user query is replayed.
                 await asyncio.to_thread(local_provider.warm)

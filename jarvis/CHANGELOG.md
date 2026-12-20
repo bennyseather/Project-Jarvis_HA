@@ -1,3 +1,7 @@
+## 0.45.219
+
+- Restore the approved idle local model, verify its answers and report recent recovery status.
+
 ## 0.45.218
 
 - Investigate node faults, preview manual repair plans and track recovery with permission. No automatic repairs.

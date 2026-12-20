@@ -74,8 +74,29 @@ class SQLiteProactiveStore:
             self._connection.execute("""CREATE TABLE IF NOT EXISTS proactive_node_check (
                 binding TEXT PRIMARY KEY, family TEXT NOT NULL, baseline TEXT NOT NULL,
                 started REAL NOT NULL, sampled REAL NOT NULL, outcome TEXT NOT NULL, cleared REAL)""")
+            self._connection.execute("""CREATE TABLE IF NOT EXISTS local_model_recovery (
+                id INTEGER PRIMARY KEY CHECK(id=1), fault TEXT NOT NULL, detected REAL NOT NULL, resolved REAL)""")
             if version < 4:
                 self._connection.execute("UPDATE schema_version SET version=4")
+
+    def record_recovery(self, fault, ready, now):
+        """One operational incident. No chat, identity, sensor data or action permission."""
+        with self._connection as db:
+            db.execute("DELETE FROM local_model_recovery WHERE detected<=?", (now-7*86400,))
+            if fault in {"empty", "restart", "unknown", "offline", "occupied", "limited",
+                         "load_failed", "probe_failed", "unverified", "slow"}:
+                db.execute("""INSERT INTO local_model_recovery VALUES(1,?,?,NULL)
+                    ON CONFLICT(id) DO UPDATE SET fault=excluded.fault, detected=excluded.detected,
+                    resolved=NULL WHERE resolved IS NOT NULL""", (fault, now))
+            if ready:
+                db.execute("UPDATE local_model_recovery SET resolved=? WHERE resolved IS NULL AND detected<=?", (now,now))
+
+    def last_recovery(self, now):
+        row=self._connection.execute(
+            "SELECT fault,resolved FROM local_model_recovery WHERE detected<=? AND detected>?",
+            (now,now-7*86400)).fetchone()
+        if row:
+            return {"fault":row[0], "resolved":row[1] is not None}
 
     def node_check(self,binding,now):
         row=self._connection.execute(
@@ -374,6 +395,7 @@ class SQLiteProactiveStore:
             self._connection.execute("DELETE FROM proactive_optional_advice")
             self._connection.execute("DELETE FROM proactive_advice_trials")
             self._connection.execute("DELETE FROM proactive_node_check")
+            self._connection.execute("DELETE FROM local_model_recovery")
 
     def suppress(self, subject: str, created_at: datetime) -> None:
         with self._connection:

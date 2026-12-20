@@ -2183,6 +2183,13 @@ class SourceTools:
         facts=dict(scope='check_performance',performance=coordinator.performance.summary(scope),connection=connection)
         if connection!='failed' and (node:=self.node_status(rows,self.owner.now())):
             manager=self.container.proactive_manager
+            recovery=getattr(self.container,'local_recovery',None)
+            if recovery and any(line.startswith('Ollama ') for line in node['readings']):
+                # Only a fresh and permitted Ollama metric can accompany recovery history.
+                status=recovery.report()
+                if 'Ollama reachable.' not in node['readings']:
+                    status={'state':'offline' if 'Ollama unreachable.' in node['readings'] else 'unknown'}
+                node['recovery']=status
             if hasattr(manager,'node_outcome'):
                 outcome=manager.node_outcome(self.container,rows,self.owner.now())
                 if outcome:node['comparison']=outcome
