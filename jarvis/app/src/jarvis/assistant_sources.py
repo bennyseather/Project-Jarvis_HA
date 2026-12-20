@@ -2192,8 +2192,26 @@ class SourceTools:
                 raise ToolError('home_access_changed','Home access changed. Please ask again.',status='forbidden')
             if state.turn['home_check']=='test_startup_patch':
                 facts=dict(scope='test_startup_patch',patch=patch,trial=monitor.trial if monitor else 'unavailable')
+                if monitor and monitor.patch_ref and hasattr(monitor.store,'recovery_comparison'):
+                    import sqlite3
+                    try:
+                        facts['observations']=monitor.store.recovery_comparison(monitor.patch_ref,time.time())
+                    except sqlite3.Error:
+                        facts['observations']=None
                 return result(facts,sources=[self.source('local_performance',digest(facts))])
             stats=coordinator.performance.evaluation(scope,active_poll=monitor.interval if monitor else None)
+            history = coordinator.performance
+            if history.store and not stats.get('incomplete') and getattr(
+                    getattr(self.container,'proactive_manager',None),'policy',None) and self.container.proactive_manager.policy.enabled:
+                import sqlite3
+                from jarvis.assistant_runtime import investigation_options
+                try:
+                    evidence, options = investigation_options(history.store.problem_history(scope,history.wall()))
+                    key = history.store.investigation(scope,evidence)
+                    if key in options:
+                        stats['automatic_review'] = options[key]
+                except sqlite3.Error:
+                    stats['incomplete'] = True
             facts=dict(scope='review_performance',evaluation=stats,trials=improvement_trials(stats))
             return result(facts,sources=[self.source('local_performance',digest(facts))])
         connection='ok'

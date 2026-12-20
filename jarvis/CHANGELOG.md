@@ -1,3 +1,7 @@
+## 0.45.224
+
+- Report waiting startup trials, compare observed recovery times and reliability, and investigate recurring issues locally.
+
 ## 0.45.223
 
 - Test a local startup interval patch in isolation and allow administrator opt-in with monitored rollback.

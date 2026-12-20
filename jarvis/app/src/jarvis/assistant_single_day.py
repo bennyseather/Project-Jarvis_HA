@@ -756,6 +756,8 @@ def improvement_review(facts,request,handle,language):
     if stats['slow']>=2:lines.append('Slow replies recurred.')
     history=stats.get('history',{})
     if stats.get('incomplete'):lines.append('Recent problem history may be incomplete.')
+    if stats.get('automatic_review'):
+        lines.append('Automatic review of recurring issues here over seven days. '+stats['automatic_review'])
     if history.get('priority'):
         lines.append('Up to seven days here, ranked by count then time over 5 s: '+
                      ', '.join(f"{r['category']} ({r['count']}, {r['excess']:g} s over)" for r in history['priority'])+'.')
@@ -780,6 +782,8 @@ def improvement_review(facts,request,handle,language):
         for i,option in enumerate(options):
             key=topic if topic in ('poll_5','poll_10') else topic+str(i+1)
             findings[key]=(test+'\nFor approval: '+option+' No change was made.')
+    if stats.get('automatic_review') and not findings:
+        findings['review']='The suggested test needs approval. No change was made.'
     if not findings:
         findings['observe']=('There is no supported test result yet. More timing evidence is needed. '
                              'No change was made.')
@@ -806,14 +810,26 @@ def startup_review(facts,handle,language):
                f"Risk: {patch['extra']} extra status check in this test. Failed verification restores 30 s."]
         status={'inactive':'For approval in the Jarvis add-on configuration, set startup_recovery_approval to '
                            +patch['reference']+' and restart the add-on.',
-                'armed':'Approved interval enabled. No matching outage observed yet.',
-                'pending':'Recovery verification is pending.',
+                'armed':'The approved startup interval is on standby. No matching outage observed yet.',
+                'pending':'The startup check is in progress. Recovery verification is pending.',
                 'verified':'The local readiness check passed after using the approved interval.',
                 'rolled_back':'Verification failed or was interrupted. The normal schedule is back in effect.',
                 'unavailable':'The recovery monitor is unavailable.'}
         lines.append(status[facts['trial']])
+        if facts.get('observations', []) is None:
+            lines.append('Startup measurements are incomplete.')
+        for entry in facts.get('observations') or []:
+            def describe(sample):
+                timing = '' if sample['median'] is None else f", median {sample['median']:g} s to readiness"
+                return f"{sample['ready']} of {sample['total']} ready{timing}"
+            label = entry['state'] if entry['state'] != 'waiting' else 'no matched comparison yet'
+            lines.append(f"Observed {entry['phase']} startups over seven days, from first offline check. "
+                         f"30 s polling: {describe(entry['before'])}. 10 s polling: {describe(entry['after'])}. "
+                         f"Result: {label}. Different outages can affect this comparison.")
         findings={'caution':'A real startup comparison still needs matching observations.',
                   'scope':'This test does not explain the original startup delay.'}
+        if any(r['state'] != 'waiting' for r in facts.get('observations') or []):
+            findings['caution']='The observed results cannot establish the cause.'
     frames=[dict(role='system',content='Select the most relevant limitation of this startup trial.'),
             dict(role='user',content=json.dumps(dict(report=lines,choices=findings)))]
     return frames,object_schema({'finding':choice(*findings)}),handle,language,(tuple(lines),findings,{})

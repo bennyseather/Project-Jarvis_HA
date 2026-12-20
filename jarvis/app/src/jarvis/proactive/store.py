@@ -83,6 +83,11 @@ class SQLiteProactiveStore:
             self._connection.execute("""CREATE TABLE IF NOT EXISTS recovery_trial_state (
                 id INTEGER PRIMARY KEY CHECK(id=1), ref TEXT NOT NULL,
                 outcome TEXT NOT NULL CHECK(outcome IN ('pending','verified','rolled_back')))""")
+            self._connection.execute("""CREATE TABLE IF NOT EXISTS startup_observations (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, stamp REAL NOT NULL, phase TEXT NOT NULL,
+                poll INTEGER NOT NULL, ref TEXT, ready INTEGER, elapsed REAL)""")
+            self._connection.execute("""CREATE TABLE IF NOT EXISTS performance_investigations (
+                scope TEXT PRIMARY KEY, stamp REAL NOT NULL, evidence TEXT NOT NULL, choice TEXT)""")
             self._connection.execute("""CREATE TABLE IF NOT EXISTS assistant_problem_samples (
                 id INTEGER PRIMARY KEY, scope TEXT NOT NULL, stamp REAL NOT NULL,
                 phase TEXT NOT NULL, probe INTEGER NOT NULL, seconds REAL NOT NULL,
@@ -91,6 +96,59 @@ class SQLiteProactiveStore:
                 poll INTEGER NOT NULL, proposal INTEGER)""")
             if version < 4:
                 self._connection.execute("UPDATE schema_version SET version=4")
+
+    def interrupt_observations(self):
+        with self._connection as db:
+            db.execute("UPDATE startup_observations SET ready=0 WHERE ready IS NULL")
+
+    def start_observation(self, stamp, phase, poll, ref):
+        # One observation per offline startup window, never per chat or poll.
+        with self._connection as db:
+            db.execute("DELETE FROM startup_observations WHERE stamp<=? OR stamp>?", (stamp-604800, stamp))
+            db.execute("DELETE FROM startup_observations WHERE id IN "
+                       "(SELECT id FROM startup_observations ORDER BY id DESC LIMIT -1 OFFSET 63)")
+            db.execute("UPDATE startup_observations SET ready=0 WHERE ready IS NULL")
+            return db.execute("INSERT INTO startup_observations(stamp,phase,poll,ref) VALUES(?,?,?,?)",
+                              (stamp, phase, poll, ref)).lastrowid
+
+    def finish_observation(self, key, ready, elapsed):
+        with self._connection as db:
+            db.execute("UPDATE startup_observations SET ready=?,elapsed=? WHERE id=? AND ready IS NULL",
+                       (int(ready), elapsed, key))
+
+    def recovery_comparison(self, ref, now):
+        """Report same-phase observations only. Never count a later rollback as a baseline."""
+        from statistics import median
+        if not ref:
+            return []
+        with self._connection as db:
+            db.execute("DELETE FROM startup_observations WHERE stamp<=? OR stamp>?", (now-604800, now))
+            rows = db.execute("SELECT phase,poll,ref,ready,elapsed FROM startup_observations ORDER BY id").fetchall()
+        def sample(items):
+            times = [elapsed for _,_,_,ok,elapsed in items if ok]
+            return dict(total=len(items), ready=len(times), median=round(median(times), 2) if times else None)
+        comparisons = []
+        for phase in ('assistant', 'computer'):
+            group = [r for r in rows if r[0] == phase]
+            first = next((i for i,r in enumerate(group) if r[1:3] == (10, ref)), None)
+            if first is None:
+                continue
+            before = sample([r for r in group[:first] if r[1:3] == (30, None) and r[3] is not None])
+            after = sample([r for r in group[first:] if r[1:3] == (10, ref) and r[3] is not None])
+            state = 'waiting'
+            if before['total'] and after['total']:
+                difference = after['ready']*before['total'] - before['ready']*after['total']
+                if difference < 0:
+                    state = 'less reliable'
+                elif before['median'] is not None and after['median'] is not None:
+                    state = ('faster' if after['median'] < before['median'] else
+                             'slower' if after['median'] > before['median'] else 'same speed')
+                elif difference > 0:
+                    state = 'more successful checks'
+                else:
+                    state = 'neither schedule reached readiness, speed cannot be compared'
+            comparisons.append(dict(phase=phase, before=before, after=after, state=state))
+        return comparisons
 
     def recovery_trial(self,ref):
         row=self._connection.execute("SELECT outcome FROM recovery_trial_state WHERE id=1 AND ref=?",(ref,)).fetchone()
@@ -102,9 +160,33 @@ class SQLiteProactiveStore:
 
     def prune_problems(self,now):
         with self._connection as db:
+            db.execute("DELETE FROM startup_observations WHERE stamp<=? OR stamp>?",(now-604800,now))
+            db.execute("DELETE FROM performance_investigations WHERE stamp<=? OR stamp>?",(now-604800,now))
             db.execute("DELETE FROM assistant_problem_samples WHERE stamp<=? OR stamp>?",(now-604800,now))
             db.execute("""DELETE FROM assistant_problem_samples WHERE id IN
                           (SELECT id FROM assistant_problem_samples ORDER BY id DESC LIMIT -1 OFFSET 256)""")
+            db.execute("DELETE FROM performance_investigations WHERE scope NOT IN "
+                       "(SELECT scope FROM assistant_problem_samples)")
+
+    def review_scopes(self, now):
+        self.prune_problems(now)
+        return [row[0] for row in self._connection.execute("""
+            SELECT p.scope FROM assistant_problem_samples p
+            LEFT JOIN performance_investigations i ON i.scope=p.scope
+            WHERE (i.stamp IS NULL OR i.stamp<=?) AND
+                  (p.failed OR p.correction OR p.reported OR p.seconds>=5)
+            GROUP BY p.scope HAVING count(*)>=2 AND max(p.stamp)>coalesce(i.stamp,0)
+            ORDER BY max(p.stamp) DESC""",(now-21600,))]
+
+    def investigation(self, scope, evidence):
+        row=self._connection.execute("SELECT choice FROM performance_investigations "
+                                     "WHERE scope=? AND evidence=?",(scope,evidence)).fetchone()
+        return row[0] if row else None
+
+    def note_investigation(self, scope, stamp, evidence, choice=None):
+        with self._connection as db:
+            db.execute("INSERT OR REPLACE INTO performance_investigations VALUES(?,?,?,?)",
+                       (scope,stamp,evidence,choice))
 
     def record_problem(self,scope,now,phase,probe,row,poll):
         import re
@@ -508,6 +590,8 @@ class SQLiteProactiveStore:
             self._connection.execute("DELETE FROM local_model_recovery")
             self._connection.execute("DELETE FROM node_reload_proof")
             self._connection.execute("DELETE FROM assistant_problem_samples")
+            self._connection.execute("DELETE FROM startup_observations")
+            self._connection.execute("DELETE FROM performance_investigations")
             self._connection.execute("UPDATE node_health_history SET binding=NULL,sampled=NULL,state=NULL")
 
     def suppress(self, subject: str, created_at: datetime) -> None:

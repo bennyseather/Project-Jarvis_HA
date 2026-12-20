@@ -4197,6 +4197,112 @@ class FinishTests(unittest.IsolatedAsyncioTestCase):
 
 
 class RecoveryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_observe_first_offline_to_readiness_without_restarting_clock(self):
+        from jarvis.core.application import ObservedRecovery
+        from jarvis.development_workspace import test_recovery_patch
+        ref = test_recovery_patch('STARTUP_POLL_SECONDS=10')['reference']
+        for interval in (30,10):
+            watch = ObservedRecovery(self.provider,self.store,lambda:self.tick)
+            if interval == 10:
+                watch.configure_trial(ref)
+            self.provider.node_residency.return_value=(1000,'offline')
+            await watch.check()
+            self.assertEqual(watch.next_check(),interval)
+            if interval==10:
+                self.tick+=10
+                await watch.check()
+                self.assertEqual(watch.next_check(),10)
+            self.tick+=interval
+            self.provider.node_residency.return_value=(1000,'resident')
+            await watch.check()
+            self.assertEqual(watch.next_check(),30)
+        self.assertEqual(watch.last_comparison,[dict(phase='assistant',state='faster',
+                         before=dict(total=1,ready=1,median=30),after=dict(total=1,ready=1,median=20))])
+        watch.next_check()
+        self.assertEqual(watch.last_comparison[0]['after']['total'],1)
+
+    def test_same_phase_before_only_failures_and_interruption_count(self):
+        db=self.store
+        def sample(at, phase, ref, seconds):
+            key=db.start_observation(at, phase, 10 if ref else 30, ref)
+            if seconds is not None:db.finish_observation(key, True, seconds)
+        sample(1,'assistant',None,30)
+        sample(2,'computer','approved',20)
+        sample(3,'computer',None,30)
+        self.assertEqual(db.recovery_comparison('approved',4)[0]['state'],'waiting')
+        sample(5,'assistant','other',5)
+        sample(6,'assistant','approved',15)
+        sample(7,'assistant','approved',None)
+        db.interrupt_observations()
+        r=db.recovery_comparison('approved',8)[0]
+        self.assertEqual(r['state'],'less reliable')
+        self.assertEqual(r['after'],dict(total=2,ready=1,median=15))
+        self.assertEqual(db.recovery_comparison('approved',604808),[])
+
+    def test_both_schedules_failed_is_a_result(self):
+        for interval, ref in ((30,None),(10,'approved')):
+            k=self.store.start_observation(interval+50 if not ref else 100,'computer',interval,ref)
+            self.store.finish_observation(k,False,10)
+        row=self.store.recovery_comparison('approved',110)[0]
+        self.assertIn('neither schedule reached readiness',row['state'])
+        self.assertIn('speed cannot be compared',row['state'])
+
+    async def test_background_investigation_requires_recurrence_idle_and_local_policy(self):
+        from jarvis.assistant_runtime import AssistantCoordinator, investigation_options
+        from types import SimpleNamespace as NS
+        from unittest.mock import AsyncMock
+        from jarvis.request_timing import AssistantPerformance
+        now=1000
+        history=AssistantPerformance(lambda:100,store=self.store,wall=lambda:now)
+        def add(scope):
+            history.record(scope,93,'success',dict(model=5.2,private='PRIVATE_SENTINEL_224'))
+        a,b='a'*64,'b'*64
+        add(a)
+        add(b)
+        self.assertEqual(self.store.review_scopes(now),[])
+        add(a)
+        policy=NS(enabled=True,model='qwen3.5:9b-q4_K_M',assistant_profile='qwen9b_primary_v10',
+                  context_tokens=16384,fallback_to_openai=False)
+        import threading
+        owner=NS(container=NS(proactive_manager=NS(policy=NS(enabled=True))),
+                 policy=NS(data=dict(enabled=True,conversation_mode='qwen_assistant')),
+                 foreground=0,clock=lambda:100,last_activity=0,background=NS(slot=threading.Lock()))
+        c=NS(performance=history,owner=owner,
+             active={'busy':True},provider=NS(policy=policy),inference=AsyncMock(return_value='model'),
+             inference_slots=NS(locked=lambda:False))
+        await AssistantCoordinator.investigate_one(c)
+        c.active.clear()
+        owner.policy.data['enabled']=False
+        await AssistantCoordinator.investigate_one(c)
+        owner.policy.data['enabled']=True
+        owner.foreground=1
+        await AssistantCoordinator.investigate_one(c)
+        owner.foreground=0
+        owner.last_activity=96
+        await AssistantCoordinator.investigate_one(c)
+        owner.last_activity=0
+        with owner.background.slot:
+            await AssistantCoordinator.investigate_one(c)
+        policy.fallback_to_openai=True
+        await AssistantCoordinator.investigate_one(c)
+        c.inference.assert_not_called()
+        policy.fallback_to_openai=False
+        await AssistantCoordinator.investigate_one(c)
+        await AssistantCoordinator.investigate_one(c)
+        c.inference.assert_awaited_once()
+        summary=str(c.inference.call_args.kwargs['options'])
+        for excluded in (a,b,'PRIVATE_SENTINEL_224'):self.assertNotIn(excluded,summary)
+        key,_=investigation_options(self.store.problem_history(a,now))
+        self.assertEqual(self.store.investigation(a,key),'model')
+        self.assertIsNone(self.store.investigation(b,key))
+        now+=21601
+        self.assertEqual(self.store.review_scopes(now),[])
+        add(a)
+        self.assertEqual(self.store.review_scopes(now),[a])
+        self.store.clear()
+        self.assertIsNone(self.store.investigation(a,key))
+        self.assertEqual(self.store.review_scopes(now),[])
+
     def test_repair_rejects_unqualified_or_unsafe_source(self):
         from jarvis.development_workspace import test_recovery_patch
         from unittest.mock import patch

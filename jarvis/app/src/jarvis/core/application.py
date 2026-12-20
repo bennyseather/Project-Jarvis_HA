@@ -8,6 +8,8 @@ import asyncio
 import os
 from datetime import datetime, timezone
 import time
+import sqlite3
+from jarvis.request_timing import LocalRecovery
 
 from rich.console import Console
 from rich.panel import Panel
@@ -125,6 +127,50 @@ from jarvis.responsive_orchestration import (
     ResponsiveVoiceCoordinator,
     ResponsiveVoicePolicy,
 )
+
+
+class ObservedRecovery(LocalRecovery):
+    """Measure the approved monitor without changing its decisions or its source reference."""
+    observation = None
+    observed_window = None
+    last_comparison = None
+
+    async def check(self, busy=False, container=None):
+        await super().check(busy=busy, container=container)
+        if not busy and self.status == 'ready' and self.clock()-self.window >= 90:
+            owner = getattr(container, 'companion', None)
+            coordinator = getattr(owner, 'coordinator', None)
+            if coordinator and hasattr(coordinator, 'inspect_when_idle'):
+                coordinator.inspect_when_idle()
+
+    def next_check(self):
+        delay = super().next_check()
+        try:
+            self._observe(delay)
+        except sqlite3.Error:
+            # Diagnostics can never change the timer or interrupt the readiness check.
+            self.observation = None
+        return delay
+
+    def _observe(self, delay):
+        now = self.clock()
+        if self.observed_window is None:
+            self.store.interrupt_observations()
+            self.observed_window = -1
+        if self.observation is not None:
+            key, started, window, poll = self.observation
+            interrupted = window != self.window or now >= window + 90
+            ready = self.status == 'ready' and (poll == 30 or self.trial == 'verified')
+            failed = self.status not in ('offline', 'checking', 'empty', 'ready')
+            if interrupted or ready or failed or (poll == 10 and self.trial == 'rolled_back'):
+                self.store.finish_observation(key, ready and not interrupted, now-started)
+                self.observation = None
+                self.last_comparison = self.store.recovery_comparison(self.patch_ref, time.time())
+        if (self.status == 'offline' and 0 <= now-self.window < 60
+                and self.window != self.observed_window and self.trial != 'rolled_back'):
+            self.observed_window = self.window
+            key = self.store.start_observation(time.time(), self.phase, delay, self.patch_ref)
+            self.observation = key, now, self.window, delay
 
 
 class JarvisApplication:
@@ -826,10 +872,9 @@ class JarvisApplication:
             policy = getattr(local_provider, "policy", None)
             primary = getattr(policy, "assistant_profile", None) == "qwen9b_primary_v10"
             if primary and (policy.token or policy.url.rstrip("/").endswith(":10550")):
-                from jarvis.request_timing import LocalRecovery
                 if getattr(self.container, "recovery_task", None) is None:
                     coordinator = getattr(getattr(self.container, "companion", None), "coordinator", None)
-                    recovery = LocalRecovery(local_provider, self.container.proactive_store,
+                    recovery = ObservedRecovery(local_provider, self.container.proactive_store,
                                              slots=getattr(coordinator, "inference_slots", None))
                     local_provider.recovery_slots = recovery.slots
                     self.container.local_recovery = recovery

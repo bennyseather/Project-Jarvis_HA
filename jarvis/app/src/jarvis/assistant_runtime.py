@@ -100,6 +100,80 @@ class ModelSlots:
         self._value += 1
 
 
+def investigation_options(records):
+    """Only measured recurrences. The model sees totals and fixed choices, never scopes or text."""
+    from jarvis.request_timing import AssistantPerformance, improvement_trials
+    issues = [r for r in records if r['failed'] or r['correction'] or r['reported'] or r['seconds'] >= 5]
+    evidence = digest([(r['id'], r['stamp'], r['seconds'], r['failed'], r['correction'],
+                        r['reported'], r['queue'], r['model'], r['reads']) for r in issues])
+    stats = {k:sum(r[k] for r in issues) for k in ('failed','correction','reported')}
+    options = {}
+    if any(n >= 2 for n in stats.values()):
+        tests = improvement_trials(stats)
+        for field, topic, name in (('failed','failures','failed requests'),
+                                   ('correction','memory_corrections','memory corrections'),
+                                   ('reported','reports','answer reports')):
+            if stats[field] >= 2 and topic in tests:
+                test, *steps = tests[topic]
+                for i, step in enumerate(steps):
+                    options[topic+str(i)] = f"{stats[field]} {name}. {test} {step}"
+    slow = [r for r in issues if r['seconds'] >= 5]
+    if len(slow) >= 2:
+        # Replay only timing numbers. Verify the counter and a fast control before offering a test.
+        def replay(batch):
+            counter = AssistantPerformance(lambda: 0.)
+            for r in batch:
+                counter.record('simulation', -r['seconds'], 'success', {})
+            counter.record('simulation', -1., 'success', {})
+            return counter.summary('simulation')['slow'] == len(batch)
+        if all(replay(slow[i:i+99]) for i in range(0, len(slow), 99)):
+            stages = []
+            for stage, label, suggestion in (
+                    ('queue','queueing','Compare single and simultaneous synthetic requests.'),
+                    ('model','model processing','Test a shorter context against the same synthetic answers.'),
+                    ('reads','source reads','Test batching with fake sources and verify every result.')):
+                group = [r for r in slow if r['seconds']/2 <= r[stage] <= r['seconds']]
+                if len(group) < 2:
+                    continue
+                stages.append(f"{label} took at least half the time in {len(group)}")
+                under = sum(r['seconds'] - r[stage]/2 < 5 for r in group)
+                options[stage] = (f"{len(group)} slow replies spent at least half their time in {label}. "
+                    f"Halving that stage alone in a simulation put {under} of {len(group)} under 5 s. "
+                    f"{suggestion} Risk: stages can overlap. This cannot establish the cause.")
+            detail = ' and '.join(stages) + '. ' if stages else ''
+            options['timing'] = (f"{len(slow)} slow replies. " + detail.capitalize() +
+                "Timing replay flagged the delays and excluded a one-second control. "
+                "Compare stage timings on fresh synthetic requests. Risk: the original conditions may differ.")
+    return evidence, options
+
+
+def investigation_idle(owner):
+    return (owner.policy.data.get('enabled') and owner.policy.data.get('conversation_mode')=='qwen_assistant'
+            and not owner.foreground and owner.clock()-owner.last_activity>=10
+            and owner.container.proactive_manager.policy.enabled)
+
+
+def choose_investigation(owner, provider, options):
+    from jarvis.assistant_primary import invoke
+    frames = [dict(role='system', content='Choose the most useful tested investigation for a recurrent '
+                   'Jarvis problem. Prefer specific repeated evidence to generic checks. Consider the risks. '
+                   'Choose just the key. Never apply a change.'),
+              dict(role='user', content=json.dumps(options))]
+    schema = dict(type='object', properties={'key':dict(type='string', enum=list(options))},
+                  required=['key'], additionalProperties=False)
+    # Hold the companion's other background lock in the thread until HTTP actually exits.
+    slot = owner.background.slot
+    if not slot.acquire(blocking=False):
+        return None
+    try:
+        if not investigation_idle(owner):
+            return None
+        selection, _, _ = invoke(provider, frames, schema, seconds=3, tokens=32, context_tokens=16384)
+        return selection['key']
+    finally:
+        slot.release()
+
+
 class AssistantCoordinator:
     background_after = 5.
     restartable = frozenset()
@@ -121,6 +195,8 @@ class AssistantCoordinator:
         self.performance=AssistantPerformance(store=store if isinstance(store,SQLiteProactiveStore) else None)
         self.inferences=set()
         self.active={}
+        self.investigation_task = None
+        self.next_investigation = 0.
         self.work=OrderedDict()
         self.knowledge_generation=0
         self.soft_deadline=25
@@ -722,7 +798,48 @@ class AssistantCoordinator:
                 and (not binding or r.get('request_binding')==digest(binding) and r.get('owner')==self.work_scope(binding))
                 and (not actor_scope or not r.get('background') and not r.get('side') and r.get('actor_scope')==actor_scope and r.get('read_scope')==read_scope)]
 
+    def inspect_when_idle(self):
+        if self.investigation_task and not self.investigation_task.done():
+            return
+        if time.monotonic() < self.next_investigation or self.active or self.inference_slots.locked():
+            return
+        self.next_investigation = time.monotonic()+300
+        self.investigation_task = asyncio.create_task(self.investigate_one())
+
+    async def investigate_one(self):
+        # No conversation, household tools, actions or permission to apply the suggestion.
+        try:
+            store = self.performance.store
+            policy = self.provider.policy
+            manager = getattr(self.owner.container, 'proactive_manager', None)
+            if (not store or not manager or self.active or not investigation_idle(self.owner)
+                    or self.owner.background.slot.locked()
+                    or self.inference_slots.locked() or not policy.enabled or policy.fallback_to_openai
+                    or policy.model!='qwen3.5:9b-q4_K_M' or policy.assistant_profile!='qwen9b_primary_v10'
+                    or policy.context_tokens!=16384):
+                return
+            now = self.performance.wall()
+            for scope in store.review_scopes(now):
+                evidence, options = investigation_options(store.problem_history(scope, now))
+                if not options:
+                    continue
+                # Persist the attempt first so an outage cannot cause a tight retry loop.
+                store.note_investigation(scope, now, evidence)
+                selected = await self.inference(choose_investigation, owner=self.owner,
+                                                provider=self.provider, options=options)
+                if selected in options and investigation_idle(self.owner):
+                    current, _ = investigation_options(store.problem_history(scope, self.performance.wall()))
+                    if current == evidence:
+                        store.note_investigation(scope, now, evidence, selected)
+                return
+        except Exception as exc:
+            import logging
+            logging.getLogger(__name__).warning('Automatic timing review deferred (%s)', type(exc).__name__)
+
     async def close(self):
+        if self.investigation_task:
+            self.investigation_task.cancel()
+            await asyncio.gather(self.investigation_task, return_exceptions=True)
         for _,row in self.active.values():
             row['shutdown']=True
         tasks=[value[0] for value in self.active.values()]
