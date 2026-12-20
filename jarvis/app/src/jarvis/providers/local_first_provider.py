@@ -1429,7 +1429,9 @@ class LocalFirstReasoningProvider:
         if (stamp.tzinfo is None or abs(time.time() - stamp.timestamp()) > 45
                 or type(uptime) is not int or uptime < 0):
             raise ValueError("Unverified node sample")
-        boot = stamp.timestamp() - uptime
+        # Compare uptime against a monotonic clock so NTP corrections do not
+        # turn a temporary connectivity problem into a supposed restart.
+        boot = time.monotonic() - uptime
         if data["services"]["ollama"] is not True:
             return boot, "offline"
         inference = data["inference"]
@@ -1438,6 +1440,34 @@ class LocalFirstReasoningProvider:
         if inference["model"] != self.policy.model:
             return boot, "unknown" if inference["model"] == "Unknown" else "occupied"
         return boot, "resident" if inference["processor"] == "GPU" else "limited"
+
+    def node_advice(self, faults, history):
+        """Qwen ranks only evidence-backed checks. No raw model text or action is forwarded."""
+        from jarvis.assistant_primary import invoke
+        checks={
+            "Ollama":"Check the local model service connection.",
+            "Qwen":"Check model availability and GPU placement.",
+            "Voice service":"Check the local voice service connection.",
+            "Node":"Review the computer health indicators in Home Assistant.",
+            "feed":"Check the monitoring connection and last update.",
+            "Storage":"Check the free space before storing more data.",
+            "NVMe":"Review the drive health warning and backup status first.",
+        }
+        for key in ("2080 Super monitoring","3060 Ti monitoring"):
+            checks[key]="Check NVIDIA telemetry and driver compatibility before assuming a card has failed."
+        options=list(dict.fromkeys(checks[k] for k in faults))
+        if history.get('reload_verified'):
+            options.append("Check the automatic model reload and its verification result.")
+        options.append("Compare the affected readings with the latest service health report.")
+        choices={chr(65+i):v for i,v in enumerate(options)}
+        frames=[dict(role="system",content="You are Jarvis. These warnings persisted on separate scans. "
+                     "Prioritise drive safety, then service availability. Select the most useful check "
+                     "by letter, considering previously verified recoveries. Do not diagnose a cause."),
+                dict(role="user",content=json.dumps(dict(warnings=faults,history=history,checks=choices)))]
+        schema={"type":"object","properties":{"choice":{"type":"string","enum":list(choices)}},
+                "required":["choice"],"additionalProperties":False}
+        answer,_,_=invoke(self,frames,schema,seconds=5,tokens=24,context_tokens=self.policy.context_tokens)
+        return choices[answer["choice"]]
 
     def check_local_answer(self):
         """Use the normal structured local transport with a synthetic task, never a user turn."""

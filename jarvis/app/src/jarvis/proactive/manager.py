@@ -40,6 +40,7 @@ class ProactiveAssistanceManager:
         self._window_samples = {}
         from jarvis.request_timing import NodeMonitor
         self.node_monitor=NodeMonitor()
+        self._node_pending=None
         self._window_until = {}
         self._cooling_home = None
         self._room_detail={}
@@ -1230,6 +1231,114 @@ class ProactiveAssistanceManager:
         summary+=' Ask for a node health check to see the result.'
         return details,summary
 
+    def _health_scope(self,container,at):
+        from jarvis.household_speaker import shared_knowledge_enabled
+        owner=getattr(container,'companion',None)
+        if (not owner or not owner.policy.data.get('enabled')
+                or owner.policy.data.get('conversation_mode')!='qwen_assistant'
+                or not self.policy.notification_enabled or not getattr(container,'local_recovery',None)
+                or self._store.is_suppressed('node-health')
+                or not shared_knowledge_enabled(owner.profile._data)):
+            return frozenset()
+        return self._permitted(container,at,explicit=True)
+
+    def _observe_node(self,container,states,at):
+        self._node_pending=None
+        allowed=self._health_scope(container,at)
+        if not allowed:return
+        sample=self.node_monitor.alarm_sample(container,states,allowed,at)
+        if sample is None:return
+        ready=('binary_sensor.jarvis_ai_node_ollama' in allowed
+               and container.local_recovery.report()['state']=='ready')
+        confirmed=self._store.scan_health(sample,at.timestamp(),self.policy.scan_interval_seconds,qwen_ready=ready)
+        self._node_pending=(container,allowed,sample,confirmed,at)
+
+    def incident_context(self,container,sample,at):
+        if not sample or not self._health_scope(container,at) or not self._shared_advice(container):
+            return {}
+        binding,stamp,faults=sample
+        if stamp is None:return {}
+        history=self._store.node_history(binding,at.timestamp())
+        returned=sorted(key for key in faults if 0<=at.timestamp()-history.get('cleared',{}).get(key,0)<7*86400)
+        return dict(returned=returned,reload_verified=bool(
+            faults.intersection({'Qwen','Ollama'}) and self._store.verified_reload(at.timestamp())))
+
+    async def deliver_node(self,client):
+        """One replaceable, text-only HA notice. Never call a repair or voice service."""
+        from jarvis.assistant_single_day import coordinator_for
+        from jarvis.assistant_protocol import digest
+        old=self._store.node_notice()
+        identifier='jarvis_node_health'
+        async def withdraw():
+            if old:
+                await client.call_service('persistent_notification','dismiss',{'notification_id':identifier})
+                self._store.mark_node_notice(None)
+        pending=self._node_pending
+        if not pending:
+            await withdraw()
+            return
+        container,allowed,sample,confirmed,at=pending
+        binding,stamp,faults=sample
+        def permitted():
+            return self._health_scope(container,self._clock())==allowed
+        if not permitted() or not faults:
+            await withdraw()
+            return
+        if confirmed is None:return
+        if not confirmed:
+            await withdraw()
+            return
+        signature=digest((binding,sorted(confirmed)))
+        if old==signature:return
+        if old:
+            await withdraw()
+        # Notice visibility is independent of episode state. One clear scan can
+        # remove an obsolete card but cannot re-arm it for the same warning.
+        history=self._store.node_history(binding,at.timestamp())
+        if not confirmed.difference(history.get('announced',())):return
+        if self.policy.is_quiet(self._clock()):return
+        owner=container.companion
+        facts=self.incident_context(container,(binding,stamp,confirmed),at)
+        labels={'Ollama':'Ollama unreachable','Voice service':'voice service unreachable',
+                'Qwen':'Qwen readiness unconfirmed','Node':'computer health warning',
+                'Storage':'storage at least 90% full','NVMe':'drive health warning',
+                'feed':'incomplete or stale readings','2080 Super monitoring':'2080 Super readings missing',
+                '3060 Ti monitoring':'3060 Ti readings missing'}
+        message='Still present on separate checks: '+', '.join(labels[k] for k in sorted(confirmed))+'.'
+        if facts.get('returned'):
+            message+=' Seen again after recovery: '+', '.join(labels[k] for k in facts['returned'])+'.'
+        if facts.get('reload_verified'):
+            message+=' An automatic Qwen reload previously passed verification.'
+        # A failed or unavailable local model cannot assess its own outage.
+        # In that case HA can still show the observed facts, without guessed advice.
+        if ('Ollama' not in faults and 'feed' not in faults and container.local_recovery.report()['state']=='ready'
+                and 'binary_sensor.jarvis_ai_node_ollama' in allowed):
+            if not hasattr(owner,'coordinator'):owner.coordinator=coordinator_for(owner)
+            coordinator=owner.coordinator
+            if (owner.foreground or owner.clock()-owner.last_activity<10
+                    or coordinator.inferences or coordinator.inference_slots.locked()):return
+            def decide():
+                if not owner.background.slot.acquire(blocking=False):return
+                try:
+                    if not owner.foreground:
+                        return owner.provider.node_advice(sorted(confirmed),facts)
+                finally:owner.background.slot.release()
+            try:advice=await coordinator.inference(decide)
+            except (RuntimeError,TimeoutError,OSError,ValueError,KeyError,TypeError):
+                advice=None
+            if advice:message+=' '+advice
+        if not permitted() or self.policy.is_quiet(self._clock()):return
+        latest=await container.home_assistant.get_states_isolated()
+        now=self._clock()
+        current=self.node_monitor.alarm_sample(container,latest,allowed,now)
+        if (not current or not permitted() or self.policy.is_quiet(now)
+                or not timedelta(0)<=now-at<=timedelta(seconds=60)
+                or current[0]!=binding or current[2]!=faults
+                or (stamp is not None and (current[1] is None or current[1]<stamp))):return
+        await client.call_service('persistent_notification','create',dict(
+            notification_id=identifier,title='Jarvis computer',message=message))
+        self._store.mark_node_notice(signature,confirmed)
+
     async def review_windows(self,container,states):
         """One Qwen choice across eligible suggestions. Requested watches remain independent."""
         self._advice={}
@@ -1242,6 +1351,9 @@ class ProactiveAssistanceManager:
         now=self._clock()
         allowed=self._permitted(container,now)
         owner=getattr(container,'companion',None)
+        self._node_pending=None
+        if owner and isinstance(getattr(owner,'provider',None),AgendaProvider) and provider_class(owner.provider.policy)==AgendaProvider:
+            self._observe_node(container,states,now)
         if (not allowed or not owner or not owner.policy.data.get('enabled')
                 or owner.policy.data.get('conversation_mode')!='qwen_assistant'
                 or not isinstance(owner.provider,AgendaProvider) or provider_class(owner.provider.policy)!=AgendaProvider):

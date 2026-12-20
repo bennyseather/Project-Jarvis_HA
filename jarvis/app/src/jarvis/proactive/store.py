@@ -76,10 +76,14 @@ class SQLiteProactiveStore:
                 started REAL NOT NULL, sampled REAL NOT NULL, outcome TEXT NOT NULL, cleared REAL)""")
             self._connection.execute("""CREATE TABLE IF NOT EXISTS local_model_recovery (
                 id INTEGER PRIMARY KEY CHECK(id=1), fault TEXT NOT NULL, detected REAL NOT NULL, resolved REAL)""")
+            self._connection.execute("""CREATE TABLE IF NOT EXISTS node_health_history (
+                id INTEGER PRIMARY KEY CHECK(id=1), binding TEXT, sampled REAL, state TEXT, notice TEXT)""")
+            self._connection.execute("""CREATE TABLE IF NOT EXISTS node_reload_proof (
+                id INTEGER PRIMARY KEY CHECK(id=1), verified REAL NOT NULL)""")
             if version < 4:
                 self._connection.execute("UPDATE schema_version SET version=4")
 
-    def record_recovery(self, fault, ready, now):
+    def record_recovery(self, fault, ready, now, *, loaded=False):
         """One operational incident. No chat, identity, sensor data or action permission."""
         with self._connection as db:
             db.execute("DELETE FROM local_model_recovery WHERE detected<=?", (now-7*86400,))
@@ -88,8 +92,65 @@ class SQLiteProactiveStore:
                 db.execute("""INSERT INTO local_model_recovery VALUES(1,?,?,NULL)
                     ON CONFLICT(id) DO UPDATE SET fault=excluded.fault, detected=excluded.detected,
                     resolved=NULL WHERE resolved IS NOT NULL""", (fault, now))
+                if fault=='restart':
+                    db.execute("""UPDATE local_model_recovery SET fault=CASE
+                        WHEN fault IN ('offline','offline_restart') THEN 'offline_restart'
+                        ELSE 'restart' END WHERE resolved IS NULL""")
             if ready:
                 db.execute("UPDATE local_model_recovery SET resolved=? WHERE resolved IS NULL AND detected<=?", (now,now))
+                if loaded:db.execute("INSERT OR REPLACE INTO node_reload_proof VALUES(1,?)",(now,))
+
+    def verified_reload(self,now):
+        return bool(self._connection.execute(
+            "SELECT 1 FROM node_reload_proof WHERE verified>? AND verified<=?",(now-7*86400,now)).fetchone())
+
+    def node_history(self,binding,now):
+        row=self._connection.execute(
+            "SELECT state FROM node_health_history WHERE binding=? AND sampled<=? AND sampled>?",
+            (binding,now,now-7*86400)).fetchone()
+        return json.loads(row[0]) if row and row[0] else {}
+
+    def scan_health(self,sample,now,interval,*,qwen_ready=False):
+        """Two spaced observations to alert, two clean ones to count a recovery."""
+        binding,stamp,issues=sample
+        h=self.node_history(binding,now)
+        elapsed=now-h.get('at',0)
+        if h and (elapsed<60 or stamp is not None and stamp<=h.get('stamp',-1)):return None
+        prior=set(h.get('issues',())) if elapsed<=2*interval+60 else set()
+        confirmed=prior & issues
+        open_faults=set(h.get('open',()))|confirmed
+        ready=qwen_ready and not issues.intersection({'Ollama','Qwen','feed'}) and stamp is not None
+        cleared={k:v for k,v in h.get('cleared',{}).items() if 0<=now-v<7*86400}
+        # Unknown readings and gaps cannot prove a warning went away.
+        if (h and elapsed<=2*interval+60 and 'feed' not in (prior|issues)
+                and stamp is not None and h.get('stamp',-1)>=0):
+            for key in open_faults-prior-issues:
+                if key=='Qwen' and not (ready and h.get('ready')):continue
+                cleared[key]=now
+                open_faults.remove(key)
+        state=dict(at=now,stamp=stamp if stamp is not None else h.get('stamp',-1),
+                   issues=sorted(issues),open=sorted(open_faults),cleared=cleared,ready=ready,
+                   announced=sorted(open_faults.intersection(h.get('announced',()))))
+        with self._connection as db:
+            db.execute("DELETE FROM node_reload_proof WHERE verified<=?",(now-7*86400,))
+            db.execute("""INSERT INTO node_health_history VALUES(1,?,?,?,NULL)
+                ON CONFLICT(id) DO UPDATE SET binding=excluded.binding,sampled=excluded.sampled,
+                state=excluded.state""",(binding,now,json.dumps(state)))
+        return confirmed
+
+    def node_notice(self):
+        row=self._connection.execute("SELECT notice FROM node_health_history WHERE id=1").fetchone()
+        return row[0] if row else None
+
+    def mark_node_notice(self,signature,faults=()):
+        with self._connection as db:
+            row=db.execute("SELECT state FROM node_health_history WHERE id=1").fetchone()
+            if not row:return
+            state=json.loads(row[0] or '{}')
+            if faults:
+                state['announced']=sorted(set(state.get('announced',())).union(faults))
+            db.execute("UPDATE node_health_history SET notice=?,state=? WHERE id=1",
+                       (signature,json.dumps(state)))
 
     def last_recovery(self, now):
         row=self._connection.execute(
@@ -396,6 +457,8 @@ class SQLiteProactiveStore:
             self._connection.execute("DELETE FROM proactive_advice_trials")
             self._connection.execute("DELETE FROM proactive_node_check")
             self._connection.execute("DELETE FROM local_model_recovery")
+            self._connection.execute("DELETE FROM node_reload_proof")
+            self._connection.execute("UPDATE node_health_history SET binding=NULL,sampled=NULL,state=NULL")
 
     def suppress(self, subject: str, created_at: datetime) -> None:
         with self._connection:

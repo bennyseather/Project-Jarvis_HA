@@ -2183,6 +2183,13 @@ class SourceTools:
         facts=dict(scope='check_performance',performance=coordinator.performance.summary(scope),connection=connection)
         if connection!='failed' and (node:=self.node_status(rows,self.owner.now())):
             manager=self.container.proactive_manager
+            if hasattr(manager,'incident_context'):
+                at=self.owner.now()
+                allowed=manager._permitted(self.container,at,explicit=True).intersection(self.allowed)
+                sample=manager.node_monitor.alarm_sample(self.container,rows,allowed,at)
+                history=manager.incident_context(self.container,sample,at)
+                if history.get('returned') or history.get('reload_verified'):
+                    node['incident_context']=history
             recovery=getattr(self.container,'local_recovery',None)
             if recovery and any(line.startswith('Ollama ') for line in node['readings']):
                 # Only a fresh and permitted Ollama metric can accompany recovery history.

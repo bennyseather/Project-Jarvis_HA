@@ -4324,6 +4324,78 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.store.clear()
         self.assertIsNone(self.store.last_recovery(101))
 
+    async def test_boot_observation_refines_unknown_and_records_verified_reload(self):
+        import time
+        self.watch.boot=100
+        self.provider.node_residency.side_effect=[OSError(),(950,'empty'),(950,'empty'),(950,'resident')]
+        await self.watch.check()
+        self.assertEqual(self.watch.report()['last']['fault'],'unknown')
+        self.assertFalse(self.store.verified_reload(time.time()))
+        await self.watch.check()
+        self.assertEqual(self.watch.report()['last'],dict(fault='restart',resolved=True))
+        self.assertTrue(self.store.verified_reload(time.time()))
+        self.assertFalse(self.store.verified_reload(time.time()+8*86400))
+        self.store.clear()
+        self.assertFalse(self.store.verified_reload(time.time()))
+
+    def test_restart_does_not_erase_observed_service_outage(self):
+        self.store.record_recovery('offline',False,100)
+        self.store.record_recovery('restart',True,150,loaded=True)
+        self.assertEqual(self.store.last_recovery(151),dict(fault='offline_restart',resolved=True))
+        self.assertTrue(self.store.verified_reload(151))
+
+    def test_distinct_fresh_scans_only_and_separate_access_scopes(self):
+        def scan(t,issues,binding='a',stamp=None):
+            return self.store.scan_health((binding,stamp or t,set(issues)),t,300)
+        self.assertFalse(scan(100,['Storage']))
+        self.assertFalse(scan(120,['Storage']))
+        self.assertFalse(scan(400,['Storage'],stamp=100))
+        self.assertEqual(scan(700,['Storage']),{'Storage'})
+        self.assertFalse(scan(1000,['Storage'],'b'))
+        self.assertFalse(scan(1900,['Storage'],'b'))
+        self.assertEqual(scan(2200,['Storage'],'b'),{'Storage'})
+        self.assertFalse(self.store.node_history('a',2200))
+
+    def test_no_recovery_from_one_clear_or_incomplete_sample(self):
+        for t,faults in [(10,{'NVMe'}),(310,{'NVMe'}),(610,set()),(910,{'feed'}),(1210,set())]:
+            self.store.scan_health(('scope',t,faults),t,300)
+            self.assertFalse(self.store.node_history('scope',t)['cleared'])
+        self.store.scan_health(('scope',1510,set()),1510,300)
+        self.assertIn('NVMe',self.store.node_history('scope',1510)['cleared'])
+        self.store.mark_node_notice('one')
+        self.assertEqual(self.store.node_notice(),'one')
+        self.store.clear()
+        self.assertFalse(self.store.node_history('scope',1510))
+        self.store.mark_node_notice(None)
+        self.assertIsNone(self.store.node_notice())
+
+    def test_model_incident_requires_two_explicit_ready_observations(self):
+        t=1000
+        def scan(keys,ready=False):
+            nonlocal t
+            t+=300
+            self.store.scan_health(('a',t,set(keys)),t,300,qwen_ready=ready)
+            return self.store.node_history('a',t)
+        scan(['Qwen'])
+        scan(['Qwen'])
+        self.store.mark_node_notice('token',{'Qwen'})
+        self.store.mark_node_notice(None)
+        for keys,ready in [(['Ollama'],True),(['Ollama'],True),([],False),([],False),
+                           ([],True),(['Qwen'],False),(['Qwen'],False),([],True)]:
+            state=scan(keys,ready)
+            self.assertEqual(state['announced'],['Qwen'])
+            self.assertNotIn('Qwen',state['cleared'])
+        state=scan([],True)
+        self.assertFalse(state['announced'])
+        self.assertIn('Qwen',state['cleared'])
+
+    def test_local_recommendation_is_a_bounded_choice(self):
+        self.provider._post.return_value=dict(model=self.policy.model,done=True,
+            message=dict(role='assistant',content='{"choice":"A"}'))
+        self.assertIn('drive health',self.provider.node_advice(['NVMe'],{}))
+        self.provider._post.return_value['message']['content']='{"choice":"reboot"}'
+        with self.assertRaises(KeyError):self.provider.node_advice(['NVMe'],{})
+
     def test_proxy_checks_freshness_before_reloading(self):
         from datetime import datetime,timezone
         import json

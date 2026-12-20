@@ -1,3 +1,7 @@
+## 0.45.220
+
+- Detect persistent node warnings, notify through Home Assistant and use verified recovery history for local advice.
+
 ## 0.45.219
 
 - Restore the approved idle local model, verify its answers and report recent recovery status.

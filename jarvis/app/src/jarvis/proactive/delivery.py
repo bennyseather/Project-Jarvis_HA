@@ -61,3 +61,5 @@ class HomeAssistantProactiveDelivery:
                     data["options"] = {"voice": route["voice"]}
                 await client.call_service("tts", "speak", data)
                 self._manager.mark_delivered(suggestion.suggestion_id, "voice")
+        if hasattr(type(self._manager),'deliver_node'):
+            await self._manager.deliver_node(client)

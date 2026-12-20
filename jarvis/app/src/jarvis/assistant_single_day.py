@@ -802,6 +802,7 @@ def home_writer_request(state):
             if recovery:=node.get('recovery'):
                 reasons={
                     'empty':'Qwen was not loaded', 'restart':'the computer restarted',
+                    'offline_restart':'Ollama was unavailable and a computer restart was detected',
                     'unknown':'node status could not be verified', 'offline':'Ollama was unavailable',
                     'occupied':'a different model was loaded', 'limited':'full GPU placement was not confirmed',
                     'load_failed':'Qwen did not finish loading', 'probe_failed':'the answer check failed',
@@ -819,6 +820,12 @@ def home_writer_request(state):
                 else:
                     lines.append('Qwen readiness is unconfirmed: '+reasons[current]+'.')
                     advice.append('Check the model service and its GPU placement before making changes.')
+            if history:=node.get('incident_context'):
+                if history.get('returned'):
+                    lines.append('Returned after two clear scans: '+', '.join(history['returned'])+'.')
+                if history.get('reload_verified'):
+                    lines.append('An automatic Qwen reload passed verification in the past seven days.')
+                    advice.append('Check whether the automatic model reload has completed and passed verification again.')
             if node['repeated']:
                 lines.append('Repeated on separate scans: '+', '.join(node['repeated'])+'.')
             if comparison:=node.get('comparison'):

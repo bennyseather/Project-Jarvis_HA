@@ -90,6 +90,7 @@ class LocalRecovery:
                 task.add_done_callback(finished)
                 status, boot, cause = await asyncio.shield(task)
         now = self.clock()
+        restarted = boot is not None and self.boot is not None and abs(boot-self.boot)>10
         if boot is not None:
             self.boot = boot
         self.observed = now
@@ -99,12 +100,14 @@ class LocalRecovery:
             status = "ready"
         elif status in ("load_failed", "probe_failed", "slow", "unverified"):
             self.retry_at, self.delay = now + self.delay, min(300, self.delay * 2)
-        elif status in ("checking", "empty") and now < self.retry_at:
+        elif status in ("checking", "empty") and now < self.retry_at and not restarted:
             # Preserve the failed check during the cooldown. Do not retry on every user turn.
             return
         previous, self.status = self.status, status
-        if previous != status or cause == "restart":
-            self.store.record_recovery(cause or status, status == "ready", time.time())
+        if previous != status or restarted:
+            self.store.record_recovery("restart" if restarted else cause or status,
+                                       status == "ready", time.time(),
+                                       loaded=status == "ready" and cause == "empty")
 
     async def watch(self, container):
         while True:
@@ -192,6 +195,26 @@ class NodeMonitor:
             lines.append(f'{label} {status}.')
             if status!=ok:issues.add(label if status==bad else 'feed')
         return scope,captured,lines,issues
+
+    @classmethod
+    def alarm_sample(cls,container,rows,allowed,now):
+        """No user input. Only the registered node and permitted technical indicators."""
+        from jarvis.assistant_protocol import digest
+        sample=cls.snapshot(container,rows,allowed,now)
+        if not sample:return
+        (device,ids),stamp,lines,issues=sample
+        if len(ids)<2:return
+        binding=digest((device,sorted(ids)))
+        if stamp is None or stamp>now:
+            return binding,None,{'feed'}
+        faults={k for k in issues if k in ('Ollama','Voice service','Node','Storage','NVMe','feed')
+                or k.endswith(' monitoring')}
+        if 'binary_sensor.jarvis_ai_node_ollama' in ids:
+            recovery=getattr(container,'local_recovery',None)
+            if (recovery and 'Ollama reachable.' in lines and
+                    recovery.report()['state'] not in ('ready','checking')):
+                faults.add('Qwen')
+        return binding,stamp.timestamp(),faults
 
     @classmethod
     def comparison(cls,container,rows,allowed,now):
