@@ -39,6 +39,15 @@ class ActionTools:
         handle=state.handle('receipt',value)
         state.receipts[handle]=value
         state.turn.setdefault('receipt_handles',[]).append(handle)
+        if status=='confirmed':
+            from jarvis.assistant_runtime import _job
+            from jarvis.assistant_qualifications import memory_replacement_proven
+            stages=(_job.get() or {}).get('performance')
+            if stages is not None:
+                if memory_replacement_proven([value]):
+                    stages['correction']=True
+                if operation=='answer_problem_recorded' and not state.turn.get('duplicate_report'):
+                    stages['reported']=True
         return result(data,status='ok' if status=='confirmed' else 'partial',receipt={'receipt_handle':handle,**value})
 
     @staticmethod
@@ -2164,7 +2173,9 @@ class ActionTools:
             category=a.get('report_category','unverified_report')
             key=digest([current_calendar_access.get().actor,previous['request'],previous['answer'],quote,previous['profile_revision']])
             existing=next((r for r in self.owner.issues.rows() if r.get('dedup')==key),None)
-            if existing:row=existing
+            if existing:
+                row=existing
+                state.turn['duplicate_report']=True
             else:
                 if len(self.owner.issues.rows())>=40:raise ToolError('issue_journal_full','The answer-report journal needs review before adding more reports',status='unavailable')
                 row={'id':'I'+secrets.token_hex(6),'owner':digest(current_calendar_access.get().actor),'dedup':key,

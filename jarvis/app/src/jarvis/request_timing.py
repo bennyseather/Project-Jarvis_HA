@@ -91,6 +91,11 @@ class LocalRecovery:
                 status, boot, cause = await asyncio.shield(task)
         now = self.clock()
         restarted = boot is not None and self.boot is not None and abs(boot-self.boot)>10
+        if restarted:
+            coordinator=getattr(getattr(container,'companion',None),'coordinator',None)
+            history=getattr(coordinator,'performance',None)
+            if isinstance(history,AssistantPerformance):
+                history.started=history.clock()
         if boot is not None:
             self.boot = boot
         self.observed = now
@@ -252,25 +257,36 @@ class AssistantPerformance:
     """Last 100 completed jobs in RAM, partitioned by the coordinator's access digest."""
     def __init__(self,clock=time.monotonic):
         self.clock=clock
+        self.started=clock()
         self.samples=deque(maxlen=100)
+        self.probes=deque(maxlen=20)
 
     def record(self,scope,started,status,stages):
-        if status in ('cancelled','forbidden') or stages.get('probe'):return
+        if status in ('cancelled','forbidden') or stages.get('review'):return
         now=self.clock()
         elapsed=now-started
         if not math.isfinite(elapsed) or elapsed<0:return
         # Copy only fixed counters. Neither job objects nor tool results belong here.
-        self.samples.append((now,scope,dict(
+        target=self.samples
+        if stages.get('probe'):
+            if elapsed<5 and status in ('success','clarification_required'):return
+            target=self.probes
+        target.append((now,scope,dict(
             total=elapsed,failed=status not in ('success','clarification_required'),
+            startup=0<=started-self.started<90,correction=bool(stages.get('correction')),
+            reported=bool(stages.get('reported')),
             queue=stages.get('queue',0.),model=stages.get('model',0.),reads=stages.get('reads',0.),
             overhead=stages.get('overhead',0.),server=stages.get('server',0.),
             model_error=bool(stages.get('model_error')),source_error=bool(stages.get('source_error')),
             home_failed=bool(stages.get('home_failed')),home_recovered=bool(stages.get('home_recovered')))))
 
-    def summary(self,scope):
+    def _recent(self,scope):
         now=self.clock()
         while self.samples and now-self.samples[0][0]>=86400:self.samples.popleft()
-        jobs=[row for _,owner,row in self.samples if owner==scope]
+        return [row for _,owner,row in self.samples if owner==scope]
+
+    def summary(self,scope):
+        jobs=self._recent(scope)
         slow=[r for r in jobs if r['total']>=5]
         times=sorted(r['total'] for r in jobs)
         from statistics import median
@@ -282,6 +298,100 @@ class AssistantPerformance:
         peaks={key:round(max((r[key] for r in slow),default=0.),2) for key in ('queue','model','reads','overhead','server')}
         return dict(requests=len(jobs),median=middle,p95=p95,slow=len(slow),
                     slow_peak_seconds=peaks,**counts)
+
+    def evaluation(self,scope):
+        """Only scoped counters and timings from a single slow turn. No user content."""
+        jobs=self._recent(scope)
+        now=self.clock()
+        while self.probes and now-self.probes[0][0]>=86400:self.probes.popleft()
+        jobs.extend(row for _,owner,row in self.probes if owner==scope)
+        counts={key:sum(row[key] for row in jobs) for key in ('failed','correction','reported')}
+        slow=[r for r in jobs if r['total']>=5]
+        early=[r for r in slow if r['startup']]
+        review=dict(requests=len(jobs),slow=len(slow),startup_slow=len(early),**counts)
+        for key in ('model_error','source_error','home_failed'):
+            review[key]=sum(r['failed'] and r[key] for r in jobs)
+        if slow:
+            peak=max(slow,key=lambda r:r['total'])
+            review['peak']={k:round(peak[k],3) for k in ('total','model','reads','queue')}
+        if early:review['startup_peak']=round(max(r['total'] for r in early),3)
+        return review
+
+
+def startup_trial(seconds):
+    """Exercise the real readiness gate with a simulated answer and a fast control.
+
+    Treating the entire observed delay as model time is a hypothesis only.
+    No connection, real provider, slots, store or production monitor is used.
+    """
+    class Resident:
+        def node_residency(self):return (1,'resident')
+        def check_local_answer(self):return self.duration
+    provider=Resident()
+    monitor=LocalRecovery(provider,None,clock=lambda:100.)
+    def run(duration):
+        provider.duration=duration
+        return monitor._inspect(admitted=True)[0]
+    return dict(delayed=run(seconds),control=run(1.0))
+
+
+def improvement_trials(stats):
+    """Replay only non-sensitive measurements. Return tested alternatives, never actions."""
+    trials={}
+    if 'startup_peak' in stats:
+        duration=stats['startup_peak']
+        check=startup_trial(duration)
+        if check==dict(delayed='slow',control='verified'):
+            trials['startup']=[
+                f'Isolated startup test: the readiness check rejected a simulated {duration:g} s model reply '
+                'and verified a 1 s control. This does not identify the cause of the original delay.',
+                'Compare readiness and first-request stage timings at the next natural startup. '
+                'Risk: the delay may not recur.',
+                'Trial a readiness notice while verification is pending. Risk: an extra notice may be distracting.']
+        else:
+            trials['startup']=['Startup simulation did not verify the expected readiness behaviour.',
+                               'Investigate the readiness check first. Risk: a slow model could appear ready.']
+    if peak:=stats.get('peak'):
+        for stage,label in [('queue','queue wait'),('model','model processing'),('reads','source reads')]:
+            if peak[stage]<1:continue
+            # Change only one observed duration, never sum overlapping stages.
+            projected=max(0.,peak['total']-peak[stage]/2)
+            trials[stage]=[
+                f'Isolated estimate: halving {label} ({peak[stage]:g} s) alone would give about '
+                f'{projected:.2f} s if other times stayed fixed. Stages may overlap.',
+                f'Benchmark shorter {label} with synthetic requests. Risk: other stages may still dominate.',
+                f'Compare {label} under idle and concurrent load. Risk: lab load may differ from real use.']
+    if stats['failed'] or stats['reported']:
+        # Check that repeated signals survive while diagnostic traffic stays excluded.
+        control=AssistantPerformance(lambda:10)
+        for _ in range(2):
+            control.record('trial',9,'unavailable',{})
+            control.record('trial',9,'success',dict(correction=True))
+        control.record('trial',9,'unavailable',dict(review=True))
+        control.record('other',9,'success',dict(correction=True))
+        result=control.evaluation('trial')
+        if (result['requests'],result['failed'],result['correction'])==(4,2,2):
+            test=('Isolated counter test: two simulated failures and two corrections counted. '
+                  'A review and another user were excluded. The original requests were not replayed.')
+            if stats['failed']:
+                trials['failures']=[test,
+                    'Rehearse failures with synthetic inputs before changing retries. Risk: retries can repeat actions.',
+                    'Compare failure categories on the next occurrence. Risk: rare faults may take time to repeat.']
+            if stats['reported']:
+                trials['reports']=[test,
+                    'Review a redacted example before changing behaviour. Risk: missing context can mislead.']
+    if stats['correction']:
+        from jarvis.assistant_qualifications import memory_replacement_proven
+        def proof(status,operation):
+            return memory_replacement_proven([dict(status=status,effect='memory_saved',result=dict(operation=operation))])
+        if (proof('confirmed','replaced_selected_record') and not proof('uncertain','replaced_selected_record')
+                and not proof('confirmed','saved_detail')):
+            trials['memory_corrections']=[
+                'Isolated receipt test: only a definite replacement qualifies. An uncertain result or a new entry '
+                'does not. The original memory was not replayed.',
+                'Test a synthetic correction and fresh recall. Risk: a correction may simply reflect a changed preference.',
+                'Compare the selected record with a synthetic duplicate. Risk: similar facts can concern different people.']
+    return trials
 
 
 class RequestTiming:

@@ -1,3 +1,7 @@
+## 0.45.221
+
+- Review slow replies, failures and confirmed corrections with isolated checks and approval-only proposals.
+
 ## 0.45.220
 
 - Detect persistent node warnings, notify through Home Assistant and use verified recovery history for local advice.

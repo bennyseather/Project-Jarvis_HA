@@ -615,7 +615,7 @@ def suggestion_plan(draft, plan, request):
     if op=='explain_overnight':
         ref,token=next(iter(draft['night_refs'].items()))
         draft['night_followup']=dict(reference=ref,token=token,observation=draft['night_observation'])
-    if op in ('check_performance','heating_outlook','night_pattern','review_home_advice','inspect_overnight','explain_overnight','thermal_check','clarify_topic') or op in HOME_CHECKS or op in PLAN_TOOLS:
+    if op in ('check_performance','review_performance','heating_outlook','night_pattern','review_home_advice','inspect_overnight','explain_overnight','thermal_check','clarify_topic') or op in HOME_CHECKS or op in PLAN_TOOLS:
         draft['home_check']=PLAN_TOOLS[op]+'_check' if op in PLAN_TOOLS else op
         if op=='thermal_check' and plan.get('room'):
             room=plan['room'].strip().casefold()
@@ -738,6 +738,38 @@ def heating_writer(facts,handle,language):
     return frames,shape,handle,language,evidence,options
 
 
+def improvement_review(facts,request,handle,language):
+    stats=facts['evaluation']
+    lines=[f"Past activity here (up to one day): {stats['requests']} samples, {stats['slow']} slow "
+           f"(5 s or more), {stats['failed']} failures, {stats['correction']} memory corrections "
+           f"and {stats['reported']} answer reports."]
+    if stats['startup_slow']:
+        lines.append(f"Within 90 s of assistant startup or restart detection: {stats['startup_slow']} slow, "
+                     f"up to {stats['startup_peak']:g} s. This alone does not prove a computer restart.")
+    if peak:=stats.get('peak'):
+        lines.append(f"Slowest reply: {peak['total']:g} s. Recorded queue, model and source times: "
+                     f"{peak['queue']:g}, {peak['model']:g} and {peak['reads']:g} s. Unmeasured stages may show zero.")
+    for key,label in [('failed','failed requests'),('model_error','failures with model errors'),
+                      ('source_error','failures with source errors'),('home_failed','failures with exhausted home reads'),
+                      ('correction','memory corrections'),('reported','answer reports')]:
+        if stats[key]>=2:lines.append(f"Repeated {label}: {stats[key]}.")
+    if stats['slow']>=2:lines.append('Slow replies recurred.')
+    findings={}
+    for topic,(test,*options) in facts['trials'].items():
+        for i,option in enumerate(options):
+            findings[topic+str(i+1)]=(test+'\nFor approval: '+option+' No change was made.')
+    if not findings:
+        findings['observe']=('There is no supported test result yet. More timing evidence is needed. '
+                             'No change was made.')
+    frames=[{'role':'system','content':'You are Jarvis. Select the most informative isolated test result and '
+             'proposed next step by key. Prioritise the specific issue the user wants to improve over other '
+             'issues in the history. For memory corrections select the replacement receipt test. '
+             'For unexplained latency prefer measuring '
+             'before intervening. A simulation cannot establish the original cause. Never apply anything.'},
+            {'role':'user','content':json.dumps(dict(request=request,evidence=lines,choices=findings))}]
+    return frames,object_schema({'finding':choice(*findings)}),handle,language,(tuple(lines),findings,{})
+
+
 def home_writer_request(state):
     reads=state.turn.get('outcome_observations',[])
     if len(reads)!=1:return
@@ -749,6 +781,8 @@ def home_writer_request(state):
     language=state.turn['request_plan']['reply_language']
     rule=('In a short natural sentence describe only the observed issues and lights left on, naming devices and '
           'their present states. Skip empty categories. Avoid headings, actions and guarantees about the home.')
+    if facts['scope']=='review_performance':
+        return improvement_review(facts,state.turn['text'],handle,language)
     if facts['scope']=='check_performance':
         stats=facts['performance']
         n=stats['requests']
@@ -2637,9 +2671,10 @@ class AgendaProvider(LocalFirstReasoningProvider):
             except (ToolError,ValueError,TimeoutError):
                 pass
         if draft and draft.get('node_followup') and not context.get('declaration_validation_feedback'):
-            shape=object_schema({'tool':choice('ordinary','check_performance',*NODE_PLANS)})
+            shape=object_schema({'tool':choice('ordinary','check_performance','review_performance',*NODE_PLANS)})
             frames=[{'role':'system','content':'Following a Jarvis computer report choose check_performance for a '
-                     'new technical check or recovery question. For an explicit request to preview a manual '
+                     'new technical check or recovery question. Choose review_performance for a tested improvement '
+                     'proposal about Jarvis replies. For an explicit request to preview a manual '
                      'repair plan choose plan_gpu_repair for NVIDIA telemetry, plan_service_repair for unavailable '
                      'listeners or plan_resource_repair for high usage. Ordinary for other topics, changes, '
                      'unclear subjects or immediate actions. Never execute repairs.'},
@@ -3562,9 +3597,11 @@ class AgendaProvider(LocalFirstReasoningProvider):
                 prompt[0]['content']+=(' Use review_evening_ratings only for an explicit question about usefulness or '
                     'ratings of evening suggestions. For a vague follow-up choose ordinary to resolve earlier topics.')
             if draft.get('offer_home_check'):
-                extra['oneOf'].append(object_schema(dict(tool=choice('check_performance'),language=choice('en-GB'))))
+                extra['oneOf'].append(object_schema(dict(tool=choice('check_performance','review_performance'),language=choice('en-GB'))))
                 prompt[0]['content']+=(' Use check_performance for questions about Jarvis response speed, failed requests '
                     'or Jarvis service health, computer monitoring, GPU readings, CPU, RAM, storage or Ollama diagnostics. '
+                    'Use review_performance for an explicit improvement review or a tested proposal about slow Jarvis '
+                    'replies, failures or corrections. Both are read-only. '
                     'Never for home conditions, advice usefulness, changes or unrelated tasks.')
             if draft.get('offer_node'):
                 prompt[0]['content']+=' Use check_performance to investigate node faults or verify recovery after maintenance.'

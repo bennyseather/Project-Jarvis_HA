@@ -2170,6 +2170,14 @@ class SourceTools:
         if not job or job.get('owner')!=scope or not self.allowed:
             raise ToolError('household_read_forbidden','A permitted household session is required.',status='forbidden')
         job['performance']['probe']=True
+        if state.turn.get('home_check')=='review_performance':
+            job['performance']['review']=True
+            from jarvis.request_timing import improvement_trials
+            if coordinator.work_scope(coordinator.binding(state.binding[1],state.binding[2]))!=scope:
+                raise ToolError('home_access_changed','Home access changed. Please ask again.',status='forbidden')
+            stats=coordinator.performance.evaluation(scope)
+            facts=dict(scope='review_performance',evaluation=stats,trials=improvement_trials(stats))
+            return result(facts,sources=[self.source('local_performance',digest(facts))])
         connection='ok'
         try:
             rows=await self.checked_states(state)
@@ -2216,7 +2224,7 @@ class SourceTools:
                 facts={'scope':scope,'single_exception_verified':False}
                 return result(facts,sources=[self.source('home_assistant',digest(facts))])
             service=getattr(self.container,'situational_intelligence',None)
-            if scope=='check_performance' and a=={'entity_handles':[]} and service and service.policy.enabled:
+            if scope in ('check_performance','review_performance') and a=={'entity_handles':[]} and service and service.policy.enabled:
                 return await self.performance_check(state)
             special={'heating_outlook','night_pattern','review_home_advice','inspect_overnight','explain_overnight','clarify_topic','thermal_check','today_events','away_events','events_since','opening_duration','energy_use','energy_prices','daily_brief',
                      'notice_reason','notice_window','notice_contact'}

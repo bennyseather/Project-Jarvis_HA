@@ -4197,6 +4197,79 @@ class FinishTests(unittest.IsolatedAsyncioTestCase):
 
 
 class RecoveryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_startup_window_uses_admission_not_completion(self):
+        from jarvis.request_timing import AssistantPerformance,improvement_trials
+        from types import SimpleNamespace
+        history=AssistantPerformance(lambda:self.tick)
+        container=SimpleNamespace(companion=SimpleNamespace(
+            coordinator=SimpleNamespace(performance=history,active={})))
+        self.watch.boot=100
+        self.tick+=300
+        await self.watch.check(container=container)
+        self.assertEqual(history.started,self.tick)
+        self.tick+=10
+        history.record('a',self.tick-15,'success',dict(probe=True))
+        stats=history.evaluation('a')
+        self.assertEqual((stats['slow'],stats['startup_slow']),(1,0))
+        self.assertNotIn('startup',improvement_trials(stats))
+        history.record('a',self.tick-10,'success',dict(probe=True))
+        self.tick+=90
+        history.record('a',self.tick-10,'success',{})
+        stats=history.evaluation('a')
+        self.assertEqual((stats['slow'],stats['startup_slow'],stats['startup_peak']),(3,1,10))
+
+    def test_startup_investigation_is_isolated_and_scoped(self):
+        from jarvis.request_timing import AssistantPerformance,improvement_trials
+        from jarvis.assistant_single_day import improvement_review
+        history=AssistantPerformance(lambda:self.tick)
+        self.tick+=20
+        history.record('a',self.tick-15.058,'unavailable',dict(probe=True,text='never retained'))
+        history.record('a',self.tick-3.885,'success',dict(probe=True))
+        history.record('b',self.tick-18,'unavailable',dict(model_error=True))
+        history.record('a',self.tick-25,'unavailable',dict(review=True))
+        self.assertEqual(history.summary('a')['requests'],0)
+        stats=history.evaluation('a')
+        self.assertEqual((stats['startup_peak'],stats['failed'],stats['requests']),(15.058,1,1))
+        self.assertEqual(stats['model_error'],0)
+        self.assertNotIn('never retained',str(history.probes))
+        trials=improvement_trials(stats)
+        self.assertIn('rejected a simulated 15.058 s',trials['startup'][0])
+        self.assertIn('verified a 1 s control',trials['startup'][0])
+        self.provider._post.assert_not_called()
+        self.provider.node_residency.assert_not_called()
+        options=improvement_review(dict(evaluation=stats,trials=trials),'review','H','en-GB')[4][1]
+        self.assertTrue(all('Risk:' in v and 'For approval:' in v and 'No change was made' in v for v in options.values()))
+        self.tick+=86400
+        self.assertFalse(improvement_trials(history.evaluation('a')))
+
+    def test_verified_corrections_and_distinct_signals(self):
+        from jarvis.assistant_actions import ActionTools
+        from jarvis.assistant_runtime import _job
+        from jarvis.request_timing import AssistantPerformance,improvement_trials
+        history=AssistantPerformance(lambda:self.tick)
+        self.tick+=150
+        action=ActionTools(Mock(),Mock())
+        action.owner.profile._data={'revision':1}
+        state=Mock(turn={},receipts={})
+        for effect,data,status in [('memory_saved',dict(operation='replaced_selected_record'),'confirmed'),
+                                  ('memory_saved',dict(corrected=True),'confirmed'),
+                                  ('memory_saved',dict(corrected=True),'uncertain'),
+                                  ('memory_saved',dict(operation='saved_detail'),'confirmed'),
+                                  ('answer_problem_recorded',{},'confirmed')]:
+            stages={}
+            token=_job.set(dict(performance=stages))
+            try:action.receipt(state,effect,data,status=status)
+            finally:_job.reset(token)
+            history.record('a',self.tick-1,'success',stages)
+        for _ in range(2):
+            history.record('a',self.tick-8,'unavailable',dict(queue=6.2,model_error=True))
+        stats=history.evaluation('a')
+        self.assertEqual((stats['correction'],stats['reported'],stats['model_error'],stats['startup_slow']),(2,1,2,0))
+        self.assertEqual(set(improvement_trials(stats)),{'queue','failures','reports','memory_corrections'})
+        self.assertIn('4.90 s',improvement_trials(stats)['queue'][0])
+        self.assertFalse(improvement_trials(history.evaluation('b')))
+        self.assertEqual(len(history.samples),7)
+
     def setUp(self):
         from jarvis.request_timing import LocalRecovery
         from jarvis.proactive.store import SQLiteProactiveStore
