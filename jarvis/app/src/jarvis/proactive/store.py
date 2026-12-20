@@ -80,6 +80,9 @@ class SQLiteProactiveStore:
                 id INTEGER PRIMARY KEY CHECK(id=1), binding TEXT, sampled REAL, state TEXT, notice TEXT)""")
             self._connection.execute("""CREATE TABLE IF NOT EXISTS node_reload_proof (
                 id INTEGER PRIMARY KEY CHECK(id=1), verified REAL NOT NULL)""")
+            self._connection.execute("""CREATE TABLE IF NOT EXISTS recovery_trial_state (
+                id INTEGER PRIMARY KEY CHECK(id=1), ref TEXT NOT NULL,
+                outcome TEXT NOT NULL CHECK(outcome IN ('pending','verified','rolled_back')))""")
             self._connection.execute("""CREATE TABLE IF NOT EXISTS assistant_problem_samples (
                 id INTEGER PRIMARY KEY, scope TEXT NOT NULL, stamp REAL NOT NULL,
                 phase TEXT NOT NULL, probe INTEGER NOT NULL, seconds REAL NOT NULL,
@@ -88,6 +91,14 @@ class SQLiteProactiveStore:
                 poll INTEGER NOT NULL, proposal INTEGER)""")
             if version < 4:
                 self._connection.execute("UPDATE schema_version SET version=4")
+
+    def recovery_trial(self,ref):
+        row=self._connection.execute("SELECT outcome FROM recovery_trial_state WHERE id=1 AND ref=?",(ref,)).fetchone()
+        return row[0] if row else None
+
+    def record_recovery_trial(self,ref,outcome):
+        with self._connection as db:
+            db.execute("INSERT OR REPLACE INTO recovery_trial_state VALUES(1,?,?)",(ref,outcome))
 
     def prune_problems(self,now):
         with self._connection as db:

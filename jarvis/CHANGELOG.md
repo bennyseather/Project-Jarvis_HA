@@ -1,3 +1,7 @@
+## 0.45.223
+
+- Test a local startup interval patch in isolation and allow administrator opt-in with monitored rollback.
+
 ## 0.45.222
 
 - Rank scoped issues across restarts, compare offline startup policies in isolation and verify matching reviewed changes.

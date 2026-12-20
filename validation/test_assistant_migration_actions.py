@@ -4197,6 +4197,87 @@ class FinishTests(unittest.IsolatedAsyncioTestCase):
 
 
 class RecoveryTests(unittest.IsolatedAsyncioTestCase):
+    def test_repair_rejects_unqualified_or_unsafe_source(self):
+        from jarvis.development_workspace import test_recovery_patch
+        from unittest.mock import patch
+        for line in ('', 'STARTUP_POLL_SECONDS=5', 'STARTUP_POLL_SECONDS=0',
+                     'STARTUP_POLL_SECONDS=10+0','STARTUP_POLL_SECONDS=10\nother=True'):
+            with self.assertRaises(ValueError):test_recovery_patch(line)
+        with patch('jarvis.development_workspace.startup_experiment',return_value=None):
+            with self.assertRaises(ValueError):test_recovery_patch('STARTUP_POLL_SECONDS=10')
+        with patch('jarvis.development_workspace.recovery_source',return_value='STARTUP_POLL_SECONDS=40'):
+            with self.assertRaises(ValueError):test_recovery_patch('STARTUP_POLL_SECONDS=10')
+        self.provider.node_residency.assert_not_called()
+
+    async def test_admin_approved_interval_and_verified_recovery(self):
+        from jarvis.development_workspace import test_recovery_patch
+        from jarvis.request_timing import LocalRecovery
+        approval=test_recovery_patch('STARTUP_POLL_SECONDS=10')['reference']
+        self.watch.configure_trial('yes')
+        self.watch.configure_trial(approval+'-stale')
+        self.assertEqual(self.watch.interval,30)
+        self.provider.node_residency.return_value=(1000,'offline')
+        await self.watch.check()
+        self.assertEqual(self.watch.next_check(),30)
+        self.watch.configure_trial(approval)
+        self.assertEqual(self.watch.next_check(),10)
+        self.assertEqual(self.store.recovery_trial(approval),'pending')
+        self.tick+=10
+        await self.watch.check()
+        self.assertEqual(self.watch.next_check(),10)
+        self.tick+=10
+        self.provider.node_residency.return_value=(1000,'resident')
+        await self.watch.check()
+        self.assertEqual(self.watch.next_check(),30)
+        self.assertEqual(self.store.recovery_trial(approval),'verified')
+        self.assertEqual(self.watch.poll,10)
+        self.provider._post.assert_not_called()
+        ordinary=LocalRecovery(self.provider,self.store,lambda:self.tick)
+        self.assertEqual(ordinary.interval,30)
+        self.tick+=50
+        self.provider.node_residency.return_value=(1000,'offline')
+        await self.watch.check()
+        self.assertEqual(self.watch.next_check(),30)
+
+    async def test_two_restarts_cannot_extend_or_verify_a_pending_trial(self):
+        from jarvis.development_workspace import test_recovery_patch
+        approval = test_recovery_patch('STARTUP_POLL_SECONDS=10')['reference']
+        self.watch.configure_trial(approval)
+        self.provider.node_residency.return_value = (1000, 'offline')
+        await self.watch.check()
+        self.assertEqual(self.watch.next_check(), 10)
+        deadline = self.tick + 90
+        for boot, status in ((1200, 'offline'), (1400, 'resident')):
+            self.tick += 50
+            self.provider.node_residency.return_value = (boot, status)
+            await self.watch.check()
+            self.assertEqual(self.watch.next_check(), 30)
+            self.assertEqual(self.watch.trial_deadline, deadline)
+            self.assertEqual(self.store.recovery_trial(approval), 'rolled_back')
+        self.assertEqual(self.watch.status, 'ready')
+
+    async def test_failed_or_interrupted_interval_trial_rolls_back(self):
+        from jarvis.development_workspace import test_recovery_patch
+        from jarvis.request_timing import LocalRecovery
+        approval=test_recovery_patch('STARTUP_POLL_SECONDS=10')['reference']
+        for outcome in ('interrupted','slow','probe_failed','unverified','timeout'):
+            store=type(self.store)(':memory:')
+            self.addCleanup(store.close)
+            monitor=LocalRecovery(self.provider,store,lambda:self.tick)
+            monitor.configure_trial(approval)
+            monitor.boot=1000
+            monitor.status='offline'
+            self.assertEqual(monitor.next_check(),10)
+            if outcome!='interrupted':
+                if outcome=='timeout':self.tick+=90
+                else:monitor.status=outcome
+                self.assertEqual(monitor.next_check(),30)
+                self.assertEqual(monitor.trial,'rolled_back')
+            restart=LocalRecovery(self.provider,store,lambda:self.tick)
+            restart.configure_trial(approval)
+            self.assertEqual((restart.interval,restart.trial),(30,'rolled_back'))
+            self.assertEqual(store.recovery_trial(approval),'rolled_back')
+
     def test_selected_startup_sample_only_and_fast_clarification(self):
         from jarvis.request_timing import AssistantPerformance
         from unittest.mock import patch

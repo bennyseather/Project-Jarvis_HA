@@ -2170,12 +2170,30 @@ class SourceTools:
         if not job or job.get('owner')!=scope or not self.allowed:
             raise ToolError('household_read_forbidden','A permitted household session is required.',status='forbidden')
         job['performance']['probe']=True
-        if state.turn.get('home_check')=='review_performance':
+        if state.turn.get('home_check') in ('review_performance','test_startup_patch'):
             job['performance']['review']=True
-            from jarvis.request_timing import improvement_trials
+            from jarvis.request_timing import improvement_trials,LocalRecovery
+            monitor=getattr(self.container,'local_recovery',None)
+            if not isinstance(monitor,LocalRecovery):monitor=None
+            patch=None
+            if state.turn['home_check']=='test_startup_patch':
+                from jarvis.development_workspace import propose_recovery_line,test_recovery_patch
+                policy=getattr(coordinator.provider,'policy',None)
+                if (not policy or policy.model!='qwen3.5:9b-q4_K_M' or policy.context_tokens!=16384
+                        or policy.fallback_to_openai or policy.assistant_profile!='qwen9b_primary_v10'):
+                    raise ToolError('local_model_required','The approved local model is required.',status='unavailable')
+                try:
+                    line=await coordinator.inference(propose_recovery_line,provider=coordinator.provider)
+                    patch=test_recovery_patch(line)
+                except (ValueError,KeyError,OSError,SyntaxError,AttributeError):
+                    pass
+                self.require_household()
             if coordinator.work_scope(coordinator.binding(state.binding[1],state.binding[2]))!=scope:
                 raise ToolError('home_access_changed','Home access changed. Please ask again.',status='forbidden')
-            stats=coordinator.performance.evaluation(scope)
+            if state.turn['home_check']=='test_startup_patch':
+                facts=dict(scope='test_startup_patch',patch=patch,trial=monitor.trial if monitor else 'unavailable')
+                return result(facts,sources=[self.source('local_performance',digest(facts))])
+            stats=coordinator.performance.evaluation(scope,active_poll=monitor.interval if monitor else None)
             facts=dict(scope='review_performance',evaluation=stats,trials=improvement_trials(stats))
             return result(facts,sources=[self.source('local_performance',digest(facts))])
         connection='ok'
@@ -2224,7 +2242,7 @@ class SourceTools:
                 facts={'scope':scope,'single_exception_verified':False}
                 return result(facts,sources=[self.source('home_assistant',digest(facts))])
             service=getattr(self.container,'situational_intelligence',None)
-            if scope in ('check_performance','review_performance') and a=={'entity_handles':[]} and service and service.policy.enabled:
+            if scope in ('check_performance','review_performance','test_startup_patch') and a=={'entity_handles':[]} and service and service.policy.enabled:
                 return await self.performance_check(state)
             special={'heating_outlook','night_pattern','review_home_advice','inspect_overnight','explain_overnight','clarify_topic','thermal_check','today_events','away_events','events_since','opening_duration','energy_use','energy_prices','daily_brief',
                      'notice_reason','notice_window','notice_contact'}

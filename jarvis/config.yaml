@@ -1,5 +1,5 @@
 name: "Project Jarvis"
-version: "0.45.222"
+version: "0.45.223"
 slug: "jarvis"
 description: "Project Jarvis Home Assistant companion"
 arch: [amd64, aarch64]
@@ -64,6 +64,7 @@ schema:
   local_reasoning_token: password
   local_reasoning_model: str
   local_reasoning_assistant_profile: list(native|qwen9b_primary_v10)
+  startup_recovery_approval: str?
   local_voice_reasoning_model: str
   local_embedding_model: str
   local_reasoning_timeout: int(5,300)

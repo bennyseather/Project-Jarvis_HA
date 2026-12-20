@@ -45,6 +45,11 @@ class LocalRecovery:
         self.window=clock()
         self.phase='assistant'
         self.poll=0
+        self.interval=STARTUP_POLL_SECONDS
+        self.patch_ref=None
+        self.trial='inactive'
+        self.trial_boot = None
+        self.trial_deadline = None
         self.status = "checking"
         self.observed = None
         self.retry_at = 0
@@ -104,6 +109,8 @@ class LocalRecovery:
         now = self.clock()
         restarted = boot is not None and self.boot is not None and abs(boot-self.boot)>10
         if restarted:
+            if self.trial == 'pending':
+                self._trial_outcome('rolled_back')
             self.window,self.phase,self.poll=now,'computer',0
             coordinator=getattr(getattr(container,'companion',None),'coordinator',None)
             history=getattr(coordinator,'performance',None)
@@ -127,7 +134,61 @@ class LocalRecovery:
                                        status == "ready", time.time(),
                                        loaded=status == "ready" and cause == "empty")
 
+    def configure_trial(self,approval):
+        """Startup only. No conversation, saved proposal or model can enable a trial."""
+        if not approval or self.patch_ref:return
+        from jarvis.development_workspace import test_recovery_patch
+        patch=test_recovery_patch('STARTUP_POLL_SECONDS=10')
+        if approval!=patch['reference']:return
+        self.patch_ref=approval
+        prior=self.store.recovery_trial(approval)
+        if prior in ('pending','rolled_back'):
+            # A restart interrupted verification. Leave the normal interval in force.
+            self._trial_outcome('rolled_back')
+            return
+        self.trial='armed'
+        self.interval=patch['interval']
+
+    def _trial_outcome(self,state):
+        if state=='rolled_back':self.interval=STARTUP_POLL_SECONDS
+        self.trial=state
+        try:self.store.record_recovery_trial(self.patch_ref,state)
+        except sqlite3.Error:
+            self.interval=STARTUP_POLL_SECONDS
+            self.trial='rolled_back'
+
+    def next_check(self):
+        now = self.clock()
+        age = now - self.window
+        if self.trial=='pending':
+            if (self.trial_deadline is None or now >= self.trial_deadline
+                    or self.boot is None or self.trial_boot is None
+                    or abs(self.boot - self.trial_boot) > 10):
+                self._trial_outcome('rolled_back')
+            elif self.status=='ready':
+                self._trial_outcome('verified')
+            elif self.status not in ('offline','checking','empty'):
+                self._trial_outcome('rolled_back')
+        if self.status=='offline' and 0<=age<60:
+            if self.trial in ('armed','verified'):
+                if self.boot is None:
+                    return STARTUP_POLL_SECONDS
+                self.trial_boot = self.boot
+                self.trial_deadline = self.window + 90
+                self._trial_outcome('pending')
+            self.poll=self.interval
+        return recovery_interval(self.status,age,self.interval)
+
     async def watch(self, container):
+        import json
+        from pathlib import Path
+        try:
+            approval=json.loads(Path('/data/options.json').read_text(encoding='utf8')).get('startup_recovery_approval')
+            if isinstance(approval,str):self.configure_trial(approval)
+        except Exception:
+            self.interval=STARTUP_POLL_SECONDS
+            self.trial='inactive'
+            container.logger.warning('Optional recovery change unavailable. Normal schedule retained.')
         prune_at=0
         while True:
             try:
@@ -135,10 +196,7 @@ class LocalRecovery:
             except Exception as exc:
                 self.status = "unknown"
                 container.logger.warning("Local recovery check deferred: " + type(exc).__name__)
-            age=self.clock()-self.window
-            if self.status=='offline' and 0<=age<60:
-                self.poll=STARTUP_POLL_SECONDS
-            delay=recovery_interval(self.status,age,STARTUP_POLL_SECONDS)
+            delay=self.next_check()
             if self.clock()>=prune_at and hasattr(self.store,'prune_problems'):
                 prune_at=self.clock()+3600
                 try:self.store.prune_problems(time.time())
@@ -330,7 +388,7 @@ class AssistantPerformance:
         return dict(requests=len(jobs),median=middle,p95=p95,slow=len(slow),
                     slow_peak_seconds=peaks,**counts)
 
-    def evaluation(self,scope):
+    def evaluation(self,scope,*,active_poll=None):
         """Only scoped counters and timings from a single slow turn. No user content."""
         jobs=self._recent(scope)
         now=self.clock()
@@ -349,7 +407,7 @@ class AssistantPerformance:
         if self.store is not None:
             try:
                 records=self.store.problem_history(scope,self.wall())
-                if records:review['history']=problem_summary(records)
+                if records:review['history']=problem_summary(records,active_poll=active_poll)
             except sqlite3.Error:self.history_error=True
             if self.history_error:review['incomplete']=True
         return review
@@ -371,7 +429,7 @@ def problem_ref(row):
     return digest((row['scope'],row['stamp'],row['id'],row['seconds']))
 
 
-def problem_summary(records):
+def problem_summary(records,*,active_poll=None):
     """Newest first. Seven-day counts overlap and must never be added to RAM totals."""
     groups={
         'startup delays':[r for r in records if r['phase']!='ordinary' and r['seconds']>=5],
@@ -400,7 +458,7 @@ def problem_summary(records):
         comparison=dict(interval=interval,state='pending')
         if proposed['poll']!=30:
             comparison['state']='unmatched'
-        elif STARTUP_POLL_SECONDS==interval:
+        elif (STARTUP_POLL_SECONDS if active_poll is None else active_poll)==interval:
             comparison['state']='waiting'
             later=[r for r in probes if r['stamp']>proposed['stamp'] and r['poll']==interval
                    and r['phase']==proposed['phase']]

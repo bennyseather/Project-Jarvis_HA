@@ -79,6 +79,58 @@ def startup_experiment(gap,interval):
                 extra=candidate[2]-baseline[2])
 
 
+def recovery_source():
+    from jarvis import request_timing
+    return Path(request_timing.__file__).read_text(encoding='utf8')
+
+
+def propose_recovery_line(provider):
+    """Give the local model only public code and virtual trial results."""
+    from jarvis.assistant_primary import invoke
+    source=recovery_source()
+    excerpt=source[source.index('STARTUP_POLL_SECONDS='):source.index('class LocalRecovery')].strip()
+    frames=[dict(role='system',content='Inspect this local recovery code. Propose a one-line replacement '
+                 'of the constant assignment using the tested interval that restores detection soonest with '
+                 'the fewest extra calls on ties. Return only the replacement Python line without spaces or '
+                 'comments. Do not change normal polling, age or eligibility. Use an empty line if there is no improvement.'),
+            dict(role='user',content=json.dumps(dict(source=excerpt,
+                 isolated_outage_trials=[startup_experiment(15.058,i) for i in (5,10)])))]
+    schema=object_schema({'replacement':dict(type='string',maxLength=36)})
+    out,_,_=invoke(provider,frames,schema,seconds=4,tokens=45,context_tokens=16384)
+    return out['replacement'].strip()
+
+
+def test_recovery_patch(line):
+    """Isolated source copy. Interpret a single validated literal, never execute generated Python."""
+    import ast
+    from jarvis.request_timing import recovery_interval,STARTUP_POLL_SECONDS
+    source=recovery_source()
+    old='STARTUP_POLL_SECONDS=30'
+    if line not in ('STARTUP_POLL_SECONDS=5','STARTUP_POLL_SECONDS=10') or source.count(old)!=1:
+        raise ValueError('Unreviewable recovery edit')
+    candidate=source.replace(old,line)
+    values=[n.value for n in ast.parse(candidate).body if isinstance(n,ast.Assign)
+            and any(getattr(t,'id',None)=='STARTUP_POLL_SECONDS' for t in n.targets)]
+    if len(values)!=1 or STARTUP_POLL_SECONDS!=30:raise ValueError('Unexpected recovery source')
+    period=ast.literal_eval(values[0])
+    # The old schedule must miss the target. Check both alternatives, an
+    # already-ready service, an unsafe slow answer and the end of the window.
+    trials=[startup_experiment(15.058,i) for i in (5,10)]
+    if not all(trials):raise ValueError('Recovery controls failed')
+    best=min(trials,key=lambda r:(r['after'],r['extra']))
+    if best['interval']!=period or not best['after']<=20<best['before']:
+        raise ValueError('No qualified recovery improvement')
+    for state in ('offline','ready','checking','occupied','limited','empty','unknown','slow','probe_failed'):
+        for age in (-1,0,1,59.99,60,90):
+            expected=period if state=='offline' and 0<=age<60 else 30
+            if recovery_interval(state,age,period)!=expected or recovery_interval(state,age,30)!=30:
+                raise ValueError('Recovery schedule regression')
+    # This ID identifies code, not a permission. Only the supervised add-on
+    # configuration can opt into the exact variant shipped with a release.
+    ref=sha(canonical([sha(source),sha(candidate),sha(Path(__file__).read_text(encoding='utf8')),best]))
+    return dict(best,reference='startup-'+ref[:16],replacement=line)
+
+
 class DevelopmentWorkspace:
     def __init__(self,owner,*,config=None,client=None,source_root=None):
         self.owner=owner;source=getattr(owner.profile,'_source_path',None)
