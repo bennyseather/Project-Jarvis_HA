@@ -615,7 +615,7 @@ def suggestion_plan(draft, plan, request):
     if op=='explain_overnight':
         ref,token=next(iter(draft['night_refs'].items()))
         draft['night_followup']=dict(reference=ref,token=token,observation=draft['night_observation'])
-    if op in ('check_performance','review_performance','test_startup_patch','heating_outlook','night_pattern','review_home_advice','inspect_overnight','explain_overnight','thermal_check','clarify_topic') or op in HOME_CHECKS or op in PLAN_TOOLS:
+    if op in ('check_performance','review_performance','test_startup_patch','review_startup_wording','heating_outlook','night_pattern','review_home_advice','inspect_overnight','explain_overnight','thermal_check','clarify_topic') or op in HOME_CHECKS or op in PLAN_TOOLS:
         draft['home_check']=PLAN_TOOLS[op]+'_check' if op in PLAN_TOOLS else op
         if op=='thermal_check' and plan.get('room'):
             room=plan['room'].strip().casefold()
@@ -797,7 +797,11 @@ def improvement_review(facts,request,handle,language):
     return frames,object_schema({'finding':choice(*findings)}),handle,language,(tuple(lines),findings,{})
 
 
-def startup_review(facts,handle,language):
+WAITING_STATUS = 'The approved startup interval is on standby. No matching outage observed yet.'
+
+
+def startup_review(facts,handle,language,*,waiting=WAITING_STATUS):
+    from jarvis.development_dialogue import STATUS_REPLAY
     patch=facts.get('patch')
     if not patch:
         lines=['No startup change qualified for review. No change was made.']
@@ -810,7 +814,7 @@ def startup_review(facts,handle,language):
                f"Risk: {patch['extra']} extra status check in this test. Failed verification restores 30 s."]
         status={'inactive':'For approval in the Jarvis add-on configuration, set startup_recovery_approval to '
                            +patch['reference']+' and restart the add-on.',
-                'armed':'The approved startup interval is on standby. No matching outage observed yet.',
+                'armed':STATUS_REPLAY['replacement'] if facts.get('selected') is True else waiting,
                 'pending':'The startup check is in progress. Recovery verification is pending.',
                 'verified':'The local readiness check passed after using the approved interval.',
                 'rolled_back':'Verification failed or was interrupted. The normal schedule is back in effect.',
@@ -846,6 +850,14 @@ def home_writer_request(state):
     language=state.turn['request_plan']['reply_language']
     rule=('In a short natural sentence describe only the observed issues and lights left on, naming devices and '
           'their present states. Skip empty categories. Avoid headings, actions and guarantees about the home.')
+    if facts['scope']=='review_startup_wording':
+        from jarvis.development_dialogue import wording_lines
+        lines=wording_lines(facts)
+        choices={'scope':'This does not change the polling interval.',
+                 'limit':'A wording test cannot measure actual recovery speed.'}
+        frames=[dict(role='system',content='Select the most useful limitation of this repair review.'),
+                dict(role='user',content=json.dumps(dict(report=lines,choices=choices)))]
+        return frames,object_schema({'finding':choice(*choices)}),handle,language,(tuple(lines),choices,{})
     if facts['scope']=='test_startup_patch':
         return startup_review(facts,handle,language)
     if facts['scope']=='review_performance':
@@ -2751,10 +2763,12 @@ class AgendaProvider(LocalFirstReasoningProvider):
             except (ToolError,ValueError,TimeoutError):
                 pass
         if draft and draft.get('node_followup') and not context.get('declaration_validation_feedback'):
-            shape=object_schema({'tool':choice('ordinary','check_performance','review_performance','test_startup_patch',*NODE_PLANS)})
+            shape=object_schema({'tool':choice('ordinary','check_performance','review_performance','test_startup_patch','review_startup_wording',*NODE_PLANS)})
             frames=[{'role':'system','content':'Following a Jarvis computer report choose check_performance for a '
                      'new technical check or recovery question. Choose review_performance for a tested improvement '
                      'proposal about Jarvis replies. For an isolated startup polling code test use test_startup_patch. '
+                     'Use review_startup_wording only for an explicit wording change. '
+                     'Response time or slow startup replies belong to review_performance. '
                      'For an explicit request to preview a manual '
                      'repair plan choose plan_gpu_repair for NVIDIA telemetry, plan_service_repair for unavailable '
                      'listeners or plan_resource_repair for high usage. Ordinary for other topics, changes, '
@@ -3678,12 +3692,14 @@ class AgendaProvider(LocalFirstReasoningProvider):
                 prompt[0]['content']+=(' Use review_evening_ratings only for an explicit question about usefulness or '
                     'ratings of evening suggestions. For a vague follow-up choose ordinary to resolve earlier topics.')
             if draft.get('offer_home_check'):
-                extra['oneOf'].append(object_schema(dict(tool=choice('check_performance','review_performance','test_startup_patch'),language=choice('en-GB'))))
+                extra['oneOf'].append(object_schema(dict(tool=choice('check_performance','review_performance','test_startup_patch','review_startup_wording'),language=choice('en-GB'))))
                 prompt[0]['content']+=(' Use check_performance for questions about Jarvis response speed, failed requests '
                     'or Jarvis service health, computer monitoring, GPU readings, CPU, RAM, storage or Ollama diagnostics. '
                     'Use review_performance for an explicit improvement review or a tested proposal about slow Jarvis '
                     'replies, failures or corrections. Use test_startup_patch only to draft, test or review a startup '
-                    'polling interval code change in isolation. All are read-only. '
+                    'polling interval code change in isolation. Choose review_startup_wording ONLY when explicitly '
+                    'reviewing the wording or phrasing of the startup status message. Any request about response '
+                    'times or a slow startup reply is a performance question, use review_performance. All are read-only. '
                     'Never for home conditions, advice usefulness, changes or unrelated tasks.')
             if draft.get('offer_node'):
                 prompt[0]['content']+=' Use check_performance to investigate node faults or verify recovery after maintenance.'

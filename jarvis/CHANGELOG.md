@@ -1,3 +1,7 @@
+## 0.45.225
+
+- Draft and check startup wording repairs locally and show the evidence for administrator review.
+
 ## 0.45.224
 
 - Report waiting startup trials, compare observed recovery times and reliability, and investigate recurring issues locally.

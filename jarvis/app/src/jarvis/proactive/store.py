@@ -88,6 +88,9 @@ class SQLiteProactiveStore:
                 poll INTEGER NOT NULL, ref TEXT, ready INTEGER, elapsed REAL)""")
             self._connection.execute("""CREATE TABLE IF NOT EXISTS performance_investigations (
                 scope TEXT PRIMARY KEY, stamp REAL NOT NULL, evidence TEXT NOT NULL, choice TEXT)""")
+            self._connection.execute("""CREATE TABLE IF NOT EXISTS startup_wording_cases (
+                scope TEXT PRIMARY KEY, stamp REAL NOT NULL, source TEXT NOT NULL,
+                state TEXT NOT NULL, replacement TEXT, ref TEXT)""")
             self._connection.execute("""CREATE TABLE IF NOT EXISTS assistant_problem_samples (
                 id INTEGER PRIMARY KEY, scope TEXT NOT NULL, stamp REAL NOT NULL,
                 phase TEXT NOT NULL, probe INTEGER NOT NULL, seconds REAL NOT NULL,
@@ -160,6 +163,7 @@ class SQLiteProactiveStore:
 
     def prune_problems(self,now):
         with self._connection as db:
+            db.execute("DELETE FROM startup_wording_cases WHERE stamp<=? OR stamp>?",(now-604800,now))
             db.execute("DELETE FROM startup_observations WHERE stamp<=? OR stamp>?",(now-604800,now))
             db.execute("DELETE FROM performance_investigations WHERE stamp<=? OR stamp>?",(now-604800,now))
             db.execute("DELETE FROM assistant_problem_samples WHERE stamp<=? OR stamp>?",(now-604800,now))
@@ -167,6 +171,34 @@ class SQLiteProactiveStore:
                           (SELECT id FROM assistant_problem_samples ORDER BY id DESC LIMIT -1 OFFSET 256)""")
             db.execute("DELETE FROM performance_investigations WHERE scope NOT IN "
                        "(SELECT scope FROM assistant_problem_samples)")
+
+    def queue_wording(self, scope, stamp, source):
+        self.prune_problems(stamp)
+        with self._connection as db:
+            db.execute("INSERT OR IGNORE INTO startup_wording_cases VALUES(?,?,?,'queued',NULL,NULL)",
+                       (scope,stamp,source))
+            db.execute("DELETE FROM startup_wording_cases WHERE rowid IN (SELECT rowid FROM "
+                       "startup_wording_cases ORDER BY stamp DESC LIMIT -1 OFFSET 16)")
+
+    def take_wording(self, now, source):
+        self.prune_problems(now)
+        with self._connection as db:
+            row=db.execute("SELECT scope,stamp FROM startup_wording_cases WHERE source=? "
+                           "AND state='queued' ORDER BY stamp LIMIT 1",(source,)).fetchone()
+            if row:
+                db.execute("UPDATE startup_wording_cases SET state='held' WHERE scope=? AND stamp=?",row)
+            return row
+
+    def save_wording(self, ticket, text, ref):
+        with self._connection as db:
+            db.execute("UPDATE startup_wording_cases SET state='tested',replacement=?,ref=? "
+                       "WHERE scope=? AND stamp=? AND state='held'",(text,ref,*ticket))
+
+    def wording_case(self, scope, now, source):
+        row=self._connection.execute("SELECT state,replacement,ref,stamp FROM startup_wording_cases "
+                                     "WHERE scope=? AND stamp>? AND stamp<=? AND source=?",
+                                     (scope,now-604800,now,source)).fetchone()
+        return dict(state=row[0],text=row[1],ref=row[2],stamp=row[3]) if row else None
 
     def review_scopes(self, now):
         self.prune_problems(now)
@@ -592,6 +624,7 @@ class SQLiteProactiveStore:
             self._connection.execute("DELETE FROM assistant_problem_samples")
             self._connection.execute("DELETE FROM startup_observations")
             self._connection.execute("DELETE FROM performance_investigations")
+            self._connection.execute("DELETE FROM startup_wording_cases")
             self._connection.execute("UPDATE node_health_history SET binding=NULL,sampled=NULL,state=NULL")
 
     def suppress(self, subject: str, created_at: datetime) -> None:

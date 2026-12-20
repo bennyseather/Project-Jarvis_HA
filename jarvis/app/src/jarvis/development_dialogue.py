@@ -1,6 +1,48 @@
 """Pure read presentation for supervised cases. No authority or execution."""
 import re
 
+# Only this independently replayed text may be selected by the administrator.
+# These are public source literals and measured test results, never a live answer.
+STATUS_REPLAY = {
+    'source': 'b57259f227db56bede504e42fcf28088346bc4aadfadf135258881ed108fdf4f',
+    'candidate': 'e2b722ddee69c499551ec716e75f7b4e028e67763016984bc4a8fe63f33ffd63',
+    'original': 'Approved interval enabled. No matching outage observed yet.',
+    'replacement': 'The approved interval is currently inactive because no qualifying outage has occurred yet.',
+    'failure_seconds': 17.733,
+    'repeat_seconds': (3.571, 2.731, 2.694),
+}
+
+
+def wording_ref():
+    from jarvis.assistant_protocol import digest
+    return 'wording-' + digest(('startup_review.armed', STATUS_REPLAY))[:20]
+
+
+def wording_lines(facts):
+    if facts.get('proposal'):
+        proposal = facts['proposal']
+        if proposal['state'] != 'tested':
+            return ['The startup status reply failed verification.',
+                    'There is no new tested proposal ready for approval.']
+        lines = ['A startup status reply failed verification. Proposed wording for the waiting state only.',
+                 proposal['text'], 'Isolated status and claim checks passed. Full release review is still required.',
+                 'Risk: the reply could be unclear about when faster checks start.']
+        if facts.get('endorsed'):
+            return lines + ['Administrator approval for release review is on file. The live wording is unchanged.']
+        return lines + ['For independent release review only, set startup_wording_review to ' +
+                        proposal['ref'] + ' in the Jarvis add-on and restart it. No automatic installation.']
+    data = STATUS_REPLAY
+    times = ', '.join(f'{t:g}' for t in data['repeat_seconds'])
+    lines = [f"Historical .223 startup status reply failed verification after {data['failure_seconds']:g} s.",
+             'Local Qwen wording for the approved interval while waiting for an outage.',
+             data['replacement'],
+             f"Isolated .223 replay: seven checks passed. Three waiting replies took {times} s.",
+             'Risk: confusion about when polling starts. This affects wording only.']
+    if facts.get('selected'):
+        return lines + ['This wording is the current administrator selection.']
+    return lines + ['Optional alternative to the working .224 wording. To select it, set '
+                    'startup_wording_approval to ' + wording_ref() + ' in the Jarvis add-on and restart it.']
+
 def phase_line(name,phase):
     count=phase.get('tests_reported',0)
     status='passed' if phase.get('passed') else 'did not pass'

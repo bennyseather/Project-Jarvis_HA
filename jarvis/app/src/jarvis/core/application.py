@@ -134,6 +134,23 @@ class ObservedRecovery(LocalRecovery):
     observation = None
     observed_window = None
     last_comparison = None
+    wording_approval = None
+    wording_review = None
+
+    async def watch(self, container):
+        # Administrator input at add-on startup only. Never read approval from conversation.
+        from pathlib import Path
+        import json
+        try:
+            options = json.loads(Path('/data/options.json').read_bytes())
+            value = options.get('startup_wording_approval')
+            self.wording_approval = value if isinstance(value, str) else None
+            review = options.get('startup_wording_review')
+            self.wording_review = review if isinstance(review, str) else None
+        except (OSError, ValueError, AttributeError):
+            self.wording_approval = None
+            self.wording_review = None
+        await super().watch(container)
 
     async def check(self, busy=False, container=None):
         await super().check(busy=busy, container=container)
