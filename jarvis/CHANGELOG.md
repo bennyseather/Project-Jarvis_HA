@@ -1,3 +1,7 @@
+## 0.45.222
+
+- Rank scoped issues across restarts, compare offline startup policies in isolation and verify matching reviewed changes.
+
 ## 0.45.221
 
 - Review slow replies, failures and confirmed corrections with isolated checks and approval-only proposals.

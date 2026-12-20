@@ -1,6 +1,7 @@
 """Bounded in-memory text processing timings, without prompts or identity data."""
 import asyncio,math,time
 import re
+import sqlite3
 from collections import deque
 from contextlib import asynccontextmanager
 
@@ -25,6 +26,14 @@ async def session_slot(lock,timeout=2):
     try:yield
     finally:lock.release()
 
+# Only a reviewed release may change this value. The proposal journal is never
+# a source of monitor configuration.
+STARTUP_POLL_SECONDS=30
+
+def recovery_interval(status,age,interval):
+    return interval if status=='offline' and 0<=age<60 and interval in (5,10) else 30
+
+
 class LocalRecovery:
     """One bridge worker. Only a missing approved model may be loaded automatically."""
 
@@ -33,6 +42,9 @@ class LocalRecovery:
         self.slots = slots or ModelSlots(1)
         self.provider, self.store, self.clock = provider, store, clock
         self.boot = None
+        self.window=clock()
+        self.phase='assistant'
+        self.poll=0
         self.status = "checking"
         self.observed = None
         self.retry_at = 0
@@ -92,6 +104,7 @@ class LocalRecovery:
         now = self.clock()
         restarted = boot is not None and self.boot is not None and abs(boot-self.boot)>10
         if restarted:
+            self.window,self.phase,self.poll=now,'computer',0
             coordinator=getattr(getattr(container,'companion',None),'coordinator',None)
             history=getattr(coordinator,'performance',None)
             if isinstance(history,AssistantPerformance):
@@ -115,13 +128,22 @@ class LocalRecovery:
                                        loaded=status == "ready" and cause == "empty")
 
     async def watch(self, container):
+        prune_at=0
         while True:
             try:
                 await self.check(container=container)
             except Exception as exc:
                 self.status = "unknown"
                 container.logger.warning("Local recovery check deferred: " + type(exc).__name__)
-            await asyncio.sleep(30)
+            age=self.clock()-self.window
+            if self.status=='offline' and 0<=age<60:
+                self.poll=STARTUP_POLL_SECONDS
+            delay=recovery_interval(self.status,age,STARTUP_POLL_SECONDS)
+            if self.clock()>=prune_at and hasattr(self.store,'prune_problems'):
+                prune_at=self.clock()+3600
+                try:self.store.prune_problems(time.time())
+                except sqlite3.Error:pass
+            await asyncio.sleep(delay)
 
     def report(self):
         if self.observed is None or not 0 <= self.clock() - self.observed < 90:
@@ -255,8 +277,10 @@ class NodeMonitor:
 
 class AssistantPerformance:
     """Last 100 completed jobs in RAM, partitioned by the coordinator's access digest."""
-    def __init__(self,clock=time.monotonic):
+    def __init__(self,clock=time.monotonic,*,store=None,wall=time.time):
         self.clock=clock
+        self.store,self.wall=store,wall
+        self.history_error=False
         self.started=clock()
         self.samples=deque(maxlen=100)
         self.probes=deque(maxlen=20)
@@ -267,18 +291,25 @@ class AssistantPerformance:
         elapsed=now-started
         if not math.isfinite(elapsed) or elapsed<0:return
         # Copy only fixed counters. Neither job objects nor tool results belong here.
+        startup=0<=started-stages.get('window',self.started)<90
         target=self.samples
         if stages.get('probe'):
-            if elapsed<5 and status in ('success','clarification_required'):return
             target=self.probes
-        target.append((now,scope,dict(
-            total=elapsed,failed=status not in ('success','clarification_required'),
-            startup=0<=started-self.started<90,correction=bool(stages.get('correction')),
+        row=dict(
+            total=elapsed,failed=status not in ('success','clarification_required'),completed=status=='success',
+            startup=startup,correction=bool(stages.get('correction')),
             reported=bool(stages.get('reported')),
             queue=stages.get('queue',0.),model=stages.get('model',0.),reads=stages.get('reads',0.),
             overhead=stages.get('overhead',0.),server=stages.get('server',0.),
             model_error=bool(stages.get('model_error')),source_error=bool(stages.get('source_error')),
-            home_failed=bool(stages.get('home_failed')),home_recovered=bool(stages.get('home_recovered')))))
+            home_failed=bool(stages.get('home_failed')),home_recovered=bool(stages.get('home_recovered')))
+        probe=target is self.probes
+        if self.store is not None and (elapsed>=5 or row['failed'] or row['correction'] or row['reported']
+                                       or (startup and probe)):
+            phase=stages.get('phase','assistant') if startup else 'ordinary'
+            try:self.store.record_problem(scope,self.wall(),phase,probe,row,stages.get('poll',0) if startup else 0)
+            except sqlite3.Error:self.history_error=True
+        if not probe or elapsed>=5 or row['failed']:target.append((now,scope,row))
 
     def _recent(self,scope):
         now=self.clock()
@@ -315,7 +346,70 @@ class AssistantPerformance:
             peak=max(slow,key=lambda r:r['total'])
             review['peak']={k:round(peak[k],3) for k in ('total','model','reads','queue')}
         if early:review['startup_peak']=round(max(r['total'] for r in early),3)
+        if self.store is not None:
+            try:
+                records=self.store.problem_history(scope,self.wall())
+                if records:review['history']=problem_summary(records)
+            except sqlite3.Error:self.history_error=True
+            if self.history_error:review['incomplete']=True
         return review
+
+
+    def remember_trial(self,scope,ref,interval):
+        if self.store is None:return
+        try:
+            rows=self.store.problem_history(scope,self.wall())
+            for row in rows:
+                if problem_ref(row)==ref:
+                    self.store.mark_proposal(scope,row['id'],row['stamp'],interval)
+                    break
+        except sqlite3.Error:self.history_error=True
+
+
+def problem_ref(row):
+    from jarvis.assistant_protocol import digest
+    return digest((row['scope'],row['stamp'],row['id'],row['seconds']))
+
+
+def problem_summary(records):
+    """Newest first. Seven-day counts overlap and must never be added to RAM totals."""
+    groups={
+        'startup delays':[r for r in records if r['phase']!='ordinary' and r['seconds']>=5],
+        'other delays':[r for r in records if r['phase']=='ordinary' and r['seconds']>=5],
+        'failed requests':[r for r in records if r['failed']],
+        'memory corrections':[r for r in records if r['correction']],
+        'answer reports':[r for r in records if r['reported']]}
+    ranking=[]
+    for label,rows in groups.items():
+        if rows:
+            excess=sum(max(0,r['seconds']-5) for r in rows)
+            ranking.append(dict(category=label,count=len(rows),excess=round(excess,2)))
+    ranking.sort(key=lambda r:(-r['count'],-r['excess']))
+    summary=dict(priority=ranking)
+    probes=[r for r in records if r['probe'] and r['phase']!='ordinary']
+    case=next((r for r in probes if r['seconds']>=5),None)
+    if case:
+        summary['case']=dict(ref=problem_ref(case),phase=case['phase'],poll=case['poll'],
+            seconds=round(case['seconds'],3),proposal=case['proposal'],
+            stages=[round(case[k],3) for k in ('queue','model','reads')])
+    proposed=next((r for r in probes if r['proposal'] in (5,10)),None)
+    if proposed:
+        # Require a reviewed release running that exact cadence, evidence of an
+        # offline poll in both windows and a later check of the same kind.
+        interval=proposed['proposal']
+        comparison=dict(interval=interval,state='pending')
+        if proposed['poll']!=30:
+            comparison['state']='unmatched'
+        elif STARTUP_POLL_SECONDS==interval:
+            comparison['state']='waiting'
+            later=[r for r in probes if r['stamp']>proposed['stamp'] and r['poll']==interval
+                   and r['phase']==proposed['phase']]
+            if later:
+                after=later[-1]
+                comparison.update(before=round(proposed['seconds'],3),after=round(after['seconds'],3),
+                    state='under' if after['completed'] and after['seconds']<5 else 'miss')
+        summary['comparison']=comparison
+    return summary
 
 
 def startup_trial(seconds):
@@ -338,8 +432,10 @@ def startup_trial(seconds):
 def improvement_trials(stats):
     """Replay only non-sensitive measurements. Return tested alternatives, never actions."""
     trials={}
-    if 'startup_peak' in stats:
-        duration=stats['startup_peak']
+    history=stats.get('history',{})
+    case=history.get('case')
+    if case or 'startup_peak' in stats:
+        duration=case['seconds'] if case else stats['startup_peak']
         check=startup_trial(duration)
         if check==dict(delayed='slow',control='verified'):
             trials['startup']=[
@@ -348,6 +444,21 @@ def improvement_trials(stats):
                 'Compare readiness and first-request stage timings at the next natural startup. '
                 'Risk: the delay may not recur.',
                 'Trial a readiness notice while verification is pending. Risk: an extra notice may be distracting.']
+            if case and not stats.get('incomplete'):
+                from jarvis.development_workspace import startup_experiment
+                choices={}
+                for interval in (5,10):
+                    if case['proposal'] and case['proposal']!=interval:continue
+                    trial=startup_experiment(duration,interval)
+                    if trial:
+                        choices[f'poll_{interval}']=[trials['startup'][0],
+                            f"Poll every {interval} s while Ollama is offline in the first minute. "
+                            f"With a hypothetical {duration:g} s outage, detection took {trial['before']} s "
+                            f"versus {trial['after']} s. This is not a measured reply speedup. "
+                            f"Risk: {trial['extra']} extra status check{'s' if trial['extra']!=1 else ''} in this simulation."]
+                if choices:
+                    del trials['startup']
+                    trials.update(choices)
         else:
             trials['startup']=['Startup simulation did not verify the expected readiness behaviour.',
                                'Investigate the readiness check first. Risk: a slow model could appear ready.']
@@ -361,7 +472,10 @@ def improvement_trials(stats):
                 f'{projected:.2f} s if other times stayed fixed. Stages may overlap.',
                 f'Benchmark shorter {label} with synthetic requests. Risk: other stages may still dominate.',
                 f'Compare {label} under idle and concurrent load. Risk: lab load may differ from real use.']
-    if stats['failed'] or stats['reported']:
+    categories={r['category'] for r in history.get('priority',[])}
+    failed=stats['failed'] or 'failed requests' in categories
+    reported=stats['reported'] or 'answer reports' in categories
+    if failed or reported:
         # Check that repeated signals survive while diagnostic traffic stays excluded.
         control=AssistantPerformance(lambda:10)
         for _ in range(2):
@@ -373,14 +487,14 @@ def improvement_trials(stats):
         if (result['requests'],result['failed'],result['correction'])==(4,2,2):
             test=('Isolated counter test: two simulated failures and two corrections counted. '
                   'A review and another user were excluded. The original requests were not replayed.')
-            if stats['failed']:
+            if failed:
                 trials['failures']=[test,
                     'Rehearse failures with synthetic inputs before changing retries. Risk: retries can repeat actions.',
                     'Compare failure categories on the next occurrence. Risk: rare faults may take time to repeat.']
-            if stats['reported']:
+            if reported:
                 trials['reports']=[test,
                     'Review a redacted example before changing behaviour. Risk: missing context can mislead.']
-    if stats['correction']:
+    if stats['correction'] or 'memory corrections' in categories:
         from jarvis.assistant_qualifications import memory_replacement_proven
         def proof(status,operation):
             return memory_replacement_proven([dict(status=status,effect='memory_saved',result=dict(operation=operation))])

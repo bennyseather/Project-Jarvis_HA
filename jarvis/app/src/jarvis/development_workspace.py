@@ -51,6 +51,34 @@ def workspace_command(text):
       or re.match(r'^(?:inspect|investigate) (?:your |the )?(?:weekly )?(?:preparation|memory|conversation|workspace)\b.*\bcode\b',value,re.I)
       or re.fullmatch(r'(?:show|check|status|review|cancel)(?: (?:patch|case|diff|test results))? W[0-9a-f]{12}[ .?!]*',value,re.I))
 
+def startup_experiment(gap,interval):
+    """Compare a proposed policy against the installed schedule in virtual time.
+
+    Only the local timing policy and readiness gate run. No live provider, code
+    evaluation, clock sleeps, real requests or deployment credentials.
+    """
+    from jarvis.request_timing import LocalRecovery,recovery_interval,STARTUP_POLL_SECONDS
+    if interval not in (5,10) or not 5<=gap<60 or STARTUP_POLL_SECONDS!=30:return
+    def run(period,available,answer):
+        elapsed=0
+        class Node:
+            def node_residency(self):return (1,'offline' if elapsed<available else 'resident')
+            def check_local_answer(self):return answer
+        monitor=LocalRecovery(Node(),None,clock=lambda:elapsed)
+        for calls in range(1,16):
+            status=monitor._inspect(admitted=True)[0]
+            if status!='offline':return status,elapsed,calls
+            elapsed+=recovery_interval(status,elapsed,period)
+        return 'inconclusive',elapsed,15
+    baseline=run(STARTUP_POLL_SECONDS,gap,1)
+    candidate=run(interval,gap,1)
+    if (baseline[0]!='verified' or candidate[0]!='verified' or candidate[1]>=baseline[1]
+            or run(interval,gap,5)[0]!='slow' or run(interval,0,1)!=run(STARTUP_POLL_SECONDS,0,1)
+            or recovery_interval('offline',60,interval)!=30):return
+    return dict(interval=interval,before=baseline[1],after=candidate[1],
+                extra=candidate[2]-baseline[2])
+
+
 class DevelopmentWorkspace:
     def __init__(self,owner,*,config=None,client=None,source_root=None):
         self.owner=owner;source=getattr(owner.profile,'_source_path',None)

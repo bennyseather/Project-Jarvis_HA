@@ -116,7 +116,9 @@ class AssistantCoordinator:
         self.inference_slots = (getattr(self.provider,'recovery_slots',None)
                                 or ModelSlots(1 if native_scope_enabled(self) else 2))
         from jarvis.request_timing import AssistantPerformance
-        self.performance=AssistantPerformance()
+        from jarvis.proactive.store import SQLiteProactiveStore
+        store=getattr(getattr(owner,'container',None),'proactive_store',None)
+        self.performance=AssistantPerformance(store=store if isinstance(store,SQLiteProactiveStore) else None)
         self.inferences=set()
         self.active={}
         self.work=OrderedDict()
@@ -632,6 +634,10 @@ class AssistantCoordinator:
         _job.set(row)
         started=time.monotonic()
         stages=row['performance']={}
+        from jarvis.request_timing import LocalRecovery
+        monitor=getattr(self.owner.container,'local_recovery',None)
+        if isinstance(monitor,LocalRecovery):
+            stages.update(window=monitor.window,phase=monitor.phase,poll=monitor.poll)
         def slow():
             row['slow']=True
             self.mark_background(state,row)
@@ -676,7 +682,9 @@ class AssistantCoordinator:
         if row['announced']:
             self.work[row['id']]=row;self.save_work(row)
         self.active.pop(token,None)
-        self.performance.record(row['owner'],started,row['result_status'],stages)
+        access=current_calendar_access.get()
+        if access.actor and access.read and row['owner']==self.work_scope(self.binding(key,source)):
+            self.performance.record(row['owner'],started,row['result_status'],stages)
         return out
 
     async def wait_work(self,work_id,key,source,*,timeout_seconds=25):

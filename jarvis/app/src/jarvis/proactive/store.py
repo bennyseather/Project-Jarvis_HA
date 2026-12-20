@@ -80,8 +80,46 @@ class SQLiteProactiveStore:
                 id INTEGER PRIMARY KEY CHECK(id=1), binding TEXT, sampled REAL, state TEXT, notice TEXT)""")
             self._connection.execute("""CREATE TABLE IF NOT EXISTS node_reload_proof (
                 id INTEGER PRIMARY KEY CHECK(id=1), verified REAL NOT NULL)""")
+            self._connection.execute("""CREATE TABLE IF NOT EXISTS assistant_problem_samples (
+                id INTEGER PRIMARY KEY, scope TEXT NOT NULL, stamp REAL NOT NULL,
+                phase TEXT NOT NULL, probe INTEGER NOT NULL, seconds REAL NOT NULL,
+                failed INTEGER NOT NULL, completed INTEGER NOT NULL, correction INTEGER NOT NULL, reported INTEGER NOT NULL,
+                queue REAL NOT NULL, model REAL NOT NULL, reads REAL NOT NULL,
+                poll INTEGER NOT NULL, proposal INTEGER)""")
             if version < 4:
                 self._connection.execute("UPDATE schema_version SET version=4")
+
+    def prune_problems(self,now):
+        with self._connection as db:
+            db.execute("DELETE FROM assistant_problem_samples WHERE stamp<=? OR stamp>?",(now-604800,now))
+            db.execute("""DELETE FROM assistant_problem_samples WHERE id IN
+                          (SELECT id FROM assistant_problem_samples ORDER BY id DESC LIMIT -1 OFFSET 256)""")
+
+    def record_problem(self,scope,now,phase,probe,row,poll):
+        import re
+        if not re.fullmatch('[0-9a-f]{64}',scope) or phase not in ('assistant','computer','ordinary'):return
+        with self._connection as db:
+            db.execute("""INSERT INTO assistant_problem_samples
+                (scope,stamp,phase,probe,seconds,failed,completed,correction,reported,queue,model,reads,poll)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (scope,now,phase,probe,row['total'],row['failed'],row['completed'],row['correction'],row['reported'],
+                 row['queue'],row['model'],row['reads'],poll))
+            self.prune_problems(now)
+
+    def problem_history(self,scope,now):
+        self.prune_problems(now)
+        cursor=self._connection.execute("""SELECT * FROM assistant_problem_samples
+            WHERE scope=? ORDER BY id DESC""",(scope,))
+        names=[field[0] for field in cursor.description]
+        return [dict(zip(names,row)) for row in cursor]
+
+    def mark_proposal(self,scope,row_id,stamp,interval):
+        # A reviewed hypothesis is not an approval. Never feed this value to the monitor.
+        if interval not in (5,10):return
+        with self._connection as db:
+            db.execute("""UPDATE assistant_problem_samples SET proposal=?
+                WHERE scope=? AND id=? AND stamp=? AND phase!='ordinary' AND probe=1 AND seconds>=5
+                AND proposal IS NULL""",(interval,scope,row_id,stamp))
 
     def record_recovery(self, fault, ready, now, *, loaded=False):
         """One operational incident. No chat, identity, sensor data or action permission."""
@@ -458,6 +496,7 @@ class SQLiteProactiveStore:
             self._connection.execute("DELETE FROM proactive_node_check")
             self._connection.execute("DELETE FROM local_model_recovery")
             self._connection.execute("DELETE FROM node_reload_proof")
+            self._connection.execute("DELETE FROM assistant_problem_samples")
             self._connection.execute("UPDATE node_health_history SET binding=NULL,sampled=NULL,state=NULL")
 
     def suppress(self, subject: str, created_at: datetime) -> None:

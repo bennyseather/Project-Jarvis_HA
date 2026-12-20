@@ -4197,6 +4197,104 @@ class FinishTests(unittest.IsolatedAsyncioTestCase):
 
 
 class RecoveryTests(unittest.IsolatedAsyncioTestCase):
+    def test_selected_startup_sample_only_and_fast_clarification(self):
+        from jarvis.request_timing import AssistantPerformance
+        from unittest.mock import patch
+        scope='c'*64
+        history=AssistantPerformance(lambda:self.tick,store=self.store,wall=lambda:self.tick)
+        self.tick+=25
+        history.record(scope,self.tick-15,'unavailable',dict(probe=True,poll=30))
+        selected=history.evaluation(scope)['history']['case']['ref']
+        history.record(scope,self.tick-8,'success',dict(probe=True,poll=30))
+        history.remember_trial(scope,selected,10)
+        rows=self.store.problem_history(scope,self.tick)
+        self.assertEqual([(r['seconds'],r['proposal']) for r in rows],[(8,None),(15,10)])
+        with patch('jarvis.request_timing.STARTUP_POLL_SECONDS',10):
+            self.tick+=5
+            history.record(scope,self.tick-1,'clarification_required',dict(probe=True,poll=10))
+            self.assertEqual(history.evaluation(scope)['history']['comparison'],
+                             dict(interval=10,state='miss',before=15,after=1))
+
+    def test_persistent_startup_case_first(self):
+        import tempfile
+        from pathlib import Path
+        from jarvis.request_timing import AssistantPerformance,improvement_trials
+        from jarvis.proactive.store import SQLiteProactiveStore
+        from jarvis.development_workspace import startup_experiment
+        from unittest.mock import patch
+        scope='a'*64
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/'review.sqlite'
+            def open_store():
+                return AssistantPerformance(lambda:self.tick,store=SQLiteProactiveStore(path),wall=lambda:self.tick)
+            history=open_store()
+            self.tick+=20
+            history.record(scope,self.tick-15.058,'unavailable',dict(probe=True,phase='computer',poll=30,
+                          model=2,reads=1,text='discard this',answer='discard that'))
+            history.store.close()
+            history=open_store()
+            try:
+                self.assertEqual(history.summary(scope)['requests'],0)
+                self.assertNotIn('history',history.evaluation('b'*64))
+                stats=history.evaluation(scope)
+                case=stats['history']['case']
+                self.assertEqual((case['seconds'],case['stages']),(15.058,[0,2,1]))
+                self.assertNotIn('discard',str(history.store.problem_history(scope,self.tick)))
+                trials=improvement_trials(stats)
+                self.assertIn('30 s versus 20 s',trials['poll_10'][1])
+                self.assertIn('1 extra',trials['poll_10'][1])
+                self.assertIn('3 extra',trials['poll_5'][1])
+                self.assertIsNone(startup_experiment(29,10))
+                self.assertIsNone(startup_experiment(15,0))
+                history.remember_trial(scope,case['ref'],10)
+                history.remember_trial(scope,case['ref'],5)
+                def comparison():return history.evaluation(scope)['history']['comparison']
+                self.assertEqual(comparison(),dict(interval=10,state='pending'))
+                self.tick+=10
+                history.record(scope,self.tick-3,'success',dict(probe=True,phase='computer',poll=30))
+                self.assertEqual(comparison()['state'],'pending')
+                with patch('jarvis.request_timing.STARTUP_POLL_SECONDS',10):
+                    self.tick+=5
+                    history.record(scope,self.tick-3,'success',dict(probe=True,phase='assistant',poll=10))
+                    self.assertEqual(comparison()['state'],'waiting')
+                    self.tick+=6
+                    history.record(scope,self.tick-3.885,'success',dict(probe=True,phase='computer',poll=10))
+                    self.assertEqual(comparison(),dict(interval=10,state='under',before=15.058,after=3.885))
+                    self.tick+=10
+                    history.record(scope,self.tick-9,'unavailable',dict(probe=True,phase='computer',poll=10))
+                    self.assertEqual(comparison()['after'],3.885)
+                self.tick+=604800
+                self.assertNotIn('history',history.evaluation(scope))
+            finally:history.store.close()
+
+    def test_persistent_priority_retention_and_misses(self):
+        from jarvis.request_timing import AssistantPerformance,recovery_interval
+        from unittest.mock import patch
+        scope='b'*64
+        history=AssistantPerformance(lambda:self.tick,store=self.store,wall=lambda:self.tick)
+        self.tick+=25
+        history.record(scope,self.tick-15,'success',dict(probe=True,poll=30))
+        history.remember_trial(scope,history.evaluation(scope)['history']['case']['ref'],5)
+        with patch('jarvis.request_timing.STARTUP_POLL_SECONDS',5):
+            self.tick+=10
+            history.record(scope,self.tick-2,'unavailable',dict(probe=True,poll=5))
+            self.assertEqual(history.evaluation(scope)['history']['comparison']['state'],'miss')
+        self.assertEqual(recovery_interval('offline',60,5),30)
+        self.assertEqual(recovery_interval('ready',0,5),30)
+        self.assertEqual(recovery_interval('offline',59,5),5)
+        self.assertEqual(history.evaluation(scope)['history']['priority'][0]['category'],'startup delays')
+        for status in ('forbidden','cancelled'):
+            history.record(scope,self.tick-15,status,{})
+        history.record(scope,self.tick-15,'unavailable',dict(review=True))
+        self.assertEqual(len(self.store.problem_history(scope,self.tick)),2)
+        for _ in range(260):
+            self.tick+=1
+            history.record(scope,self.tick-1,'success',dict(correction=True))
+        self.assertEqual(history.evaluation(scope)['history']['priority'],[
+            dict(category='memory corrections',count=256,excess=0)])
+        self.store.clear()
+        self.assertEqual(self.store.problem_history(scope,self.tick),[])
+
     async def test_startup_window_uses_admission_not_completion(self):
         from jarvis.request_timing import AssistantPerformance,improvement_trials
         from types import SimpleNamespace
