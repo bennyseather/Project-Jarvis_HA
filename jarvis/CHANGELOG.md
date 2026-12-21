@@ -1,3 +1,7 @@
+## 0.45.227
+
+- Give Assist priority over background model calls, reduce dated packing latency, check repair evidence before review and retain every supplied equipment item.
+
 ## 0.45.226
 
 - Verify overlapping calendar titles against their own times and review slow replies with local diagnostics and rollback controls.

@@ -29,6 +29,34 @@ def object_schema(fields):
     return {'type': 'object', 'properties': fields, 'required': list(fields), 'additionalProperties': False}
 
 
+def dated_packing_schema(shape, frames, date_text):
+    """Use compact labels only on the local model wire. Keep all original constraints."""
+    fields = shape['properties']
+    aliases = object_schema({
+        'rt': choice('rt', 'or'),
+        'rd': choice('rd', 'ot'),
+        'lg': choice('en', 'no', 'nn'),
+        'ap': fields['appointment'], 'pk': fields['packed'],
+        'os': fields['outstanding'], 'qs': fields['question'],
+    })
+    system = dict(frames[0])
+    system['content'] += (
+        ' Output keys: rt tool (rt report_readiness, or ordinary), rd date (rd for '
+        + date_text + ', ot other), lg language (en en-GB, no nb-NO, nn nn-NO), '
+        'ap appointment, pk packed, os outstanding, qs question.')
+    return aliases, [system, *frames[1:]]
+
+
+def dated_packing_result(plan, date_text):
+    return {
+        'tool': {'rt': 'report_readiness', 'or': 'ordinary'}[plan['rt']],
+        'relative_day': {'rd': date_text, 'ot': 'other'}[plan['rd']],
+        'language': {'en': 'en-GB', 'no': 'nb-NO', 'nn': 'nn-NO'}[plan['lg']],
+        'appointment': plan['ap'], 'packed': plan['pk'],
+        'outstanding': plan['os'], 'question': plan['qs'],
+    }
+
+
 def packing_permission(question, facts):
     """Recognise an entire permission question for exactly one verified unlisted item."""
     if not isinstance(question, str) or facts.get('reason') != 'ask_before_adding':
@@ -2500,16 +2528,30 @@ class AgendaCoordinator(AssistantCoordinator):
 class AgendaProvider(LocalFirstReasoningProvider):
     single_day_reads = True
 
+    def _post_chat_stream(self,payload,*,timeout_seconds=None):
+        from jarvis.companion import model_caller
+        model_caller(_job.get() is not None)
+        return super()._post_chat_stream(payload,timeout_seconds=timeout_seconds)
+
     def _post_unchecked(self,path,payload,*,timeout_seconds=None):
         # Time only actual model requests, inside the existing native access guard.
         # Separate the server's duration from the cost of the round trip.
         stages=(_job.get() or {}).get('performance') if path=='/api/chat' else None
+        caller=None
+        if path=='/api/chat':
+            import logging
+            from jarvis.companion import model_caller
+            caller=model_caller(_job.get() is not None)
         started=monotonic()
         try:
             reply=super()._post_unchecked(path,payload,timeout_seconds=timeout_seconds)
         except (OSError,TimeoutError):
             if stages is not None:stages['model_error']=True
             raise
+        finally:
+            if caller:
+                logging.getLogger(__name__).info('model caller=%s elapsed_ms=%d',
+                                                 caller,round((monotonic()-started)*1000))
         if stages is not None and isinstance(reply,dict):
             elapsed=monotonic()-started
             ns=reply.get('total_duration')
@@ -3409,6 +3451,7 @@ class AgendaProvider(LocalFirstReasoningProvider):
 
     def _new_calendar_scope(self, context, deadline, context_tokens, member, *, read_followup=False, explicit_day=None):
         request = context['current_user_request']
+        dated_shape = None
         shape = object_schema({'tool':choice('read_appointment_notes','read_appointment_checklist','ordinary'),
                                'relative_day':choice('today','tomorrow','other'),
                                'language':choice('en-GB','nb-NO','nn-NO')})
@@ -3441,9 +3484,14 @@ class AgendaProvider(LocalFirstReasoningProvider):
                 shape['properties']['relative_day'] = choice(explicit_day.isoformat(),'other')
                 frames[0]['content'] += (' For a packing report on the supplied date, select that date. '
                     'Choose ordinary for any other purpose, a date range, a relative or conflicting date, or another appointment.')
+                dated_shape = shape
+                shape, frames = dated_packing_schema(shape, frames, explicit_day.isoformat())
         try:
             plan,_,_ = invoke(self,frames,shape,seconds=min(5,remaining(deadline)),tokens=155,context_tokens=context_tokens)
             validate(plan,shape)
+            if dated_shape is not None:
+                plan = dated_packing_result(plan, explicit_day.isoformat())
+                validate(plan, dated_shape)
             if read_followup:
                 plan={'tool':{'notes':'read_appointment_notes','checklist':'read_appointment_checklist',
                               'ordinary':'ordinary'}[plan['tool']],

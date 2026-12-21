@@ -5,6 +5,7 @@ Opted-in football updates use only silent HA written notifications.
 The existing authenticated HA boundary and action confirmation remain authoritative.
 """
 import asyncio,json,re,time,threading
+from contextvars import ContextVar
 from collections import OrderedDict
 from datetime import datetime,timezone
 from pathlib import Path
@@ -35,11 +36,51 @@ class CompanionPolicy:
   if self.path:
    temp=self.path.with_name(self.path.name+'.new');temp.write_text(json.dumps(self.data,indent=2)+'\n',encoding='utf-8');temp.chmod(0o600);temp.replace(self.path)
 
+_background_worker=threading.local()
+_background_source=ContextVar('background_source',default='maintenance')
+
+class BackgroundSlot:
+ """The same blocking worker owns the slot and sends each model request."""
+ def __init__(self,owner):
+  self.owner=owner
+  self.lock=threading.Lock()
+ def acquire(self,blocking=True):
+  # A new request may still be waiting for its conversation lock. Leave the
+  # model available before the coordinator has entered the foreground.
+  generation=getattr(self.owner,'assist_generation',0)
+  if not blocking and (self.owner.foreground or getattr(self.owner,'assist_pending',0)):return False
+  if not self.lock.acquire(blocking):return False
+  self.previous=getattr(_background_worker,'slot',None)
+  self.activity=self.owner.last_activity
+  self.generation=generation
+  _background_worker.slot=self
+  return True
+ def release(self):
+  _background_worker.slot=self.previous
+  self.previous=None
+  self.lock.release()
+ def locked(self):return self.lock.locked()
+ def __enter__(self):return self.acquire()
+ def __exit__(self,*exc):self.release()
+
+def model_caller(interactive):
+ # Cancelling an asyncio task cannot stop a running HTTP worker. Recheck
+ # even between legs of one blocking helper. Never delay an Assist call.
+ slot=getattr(_background_worker,'slot',None)
+ if slot is None:return 'assist' if interactive else 'other'
+ owner=slot.owner
+ if (owner.foreground or getattr(owner,'assist_pending',0) or owner.last_activity!=slot.activity
+     or getattr(owner,'assist_generation',0)!=slot.generation
+     or owner.clock()-owner.last_activity<10):
+  from jarvis.providers.local_first_provider import BackgroundDeferred
+  raise BackgroundDeferred('Background inference deferred for Assist')
+ return _background_source.get()
+
 class BackgroundReasoning:
  def __init__(self,owner,provider):
   self.owner,self.provider=owner,provider
   self.primary=getattr(getattr(provider,'policy',None),'assistant_profile',None)=='qwen9b_primary_v10'
-  self.slot=threading.Lock()
+  self.slot=BackgroundSlot(owner)
  def reason_local(self,**kwargs):
   if self.owner.foreground:return {'status':'unavailable','message':'Foreground conversation has priority'}
   if not self.primary:return self.provider.reason_local(**kwargs)
@@ -61,6 +102,8 @@ class Companion:
   self.store=store or CompanionStore(path,now=self.now);self.provider=getattr(container,'local_reasoning_provider',None)
   from jarvis.request_timing import RequestTiming
   self.request_timing=RequestTiming(clock)
+  self.assist_pending=0
+  self.assist_generation=0
   self.foreground=0;self.last_activity=clock();self.last_scan=0.;self.pending=OrderedDict();self.selected=OrderedDict();self.intake_pending=OrderedDict();self.task=None
   self.background=BackgroundReasoning(self,self.provider)
   self.learner=MemoryLearner(self.profile,self.store,self.background)
@@ -85,13 +128,19 @@ class Companion:
   self.profile._companion=self
  async def process(self,operation,text,key,source):
   started=self.request_timing.clock();status='error'
+  self.assist_pending+=1
+  # A request can finish or be cancelled before the coordinator calls enter().
+  # Invalidate workers that were already preparing their next model call.
+  self.assist_generation+=1
   try:
    result=await self.process_request(operation,text,key,source)
    status=result.get('status','other') if isinstance(result,dict) else 'other'
    return result
   except asyncio.CancelledError:
    status='cancelled';raise
-  finally:self.request_timing.record(started,status)
+  finally:
+   self.assist_pending-=1
+   self.request_timing.record(started,status)
  async def process_request(self,operation,text,key,source):
   # Run at the authenticated bridge boundary. In qwen_assistant mode the
   # bridge bypasses old generic confirmation parsing; Qwen receives the original
@@ -139,7 +188,11 @@ class Companion:
   if self.background.primary:
    # Reserve the first minute for model loading and interactive requests.
    await asyncio.sleep(60)
-  self.agenda.start();self.followups.start();self.development.start()
+  # Only the agenda task inherits this label, including asyncio.to_thread.
+  token=_background_source.set('agenda')
+  try:self.agenda.start()
+  finally:_background_source.reset(token)
+  self.followups.start();self.development.start()
   await self.run()
  async def close(self):
   if self.task:self.task.cancel()

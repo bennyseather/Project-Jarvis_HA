@@ -83,6 +83,56 @@ class WorkspaceTests(unittest.IsolatedAsyncioTestCase):
    for _ in range(5):await self.w.step(row)
   self.assertEqual(row['state'],'testing');payload=next(body for path,body in self.calls if path=='/v1/jobs');validate_job(snapshot(),payload)
   self.assertNotIn('owner',self.w.public(row));self.assertNotIn('token',canonical(self.w.public(row)))
+ def job_evidence(self):
+  row=self.row('investigate')
+  change=apply_candidate(snapshot(),'fixture',candidate())
+  row.update(state='testing',patch=candidate(),diff=change['diff'],local_risk_flags=list(change['risk_flags']))
+  def phase(count,ok):
+   return dict(tests_reported=count,passed=ok,assertion_failure=not ok,exit_code=int(not ok),stop_reason=None,output='FICTIONAL RUNNER TEXT')
+  result=dict(snapshot=row['snapshot'],state='review_required',review_required=True,regression_demonstrated=True,
+              candidate_sha256=change['candidate_sha256'],diff=change['diff'],risk_flags=change['risk_flags'],
+              isolation=dict(network='none',non_root=True,read_only_root=True,production_mounts=False,docker_socket=False,gpu=False),
+              phases=dict(original_suite=phase(1,True),original_regression=phase(1,False),candidate_suite=phase(2,True)))
+  return row,dict(id=row['id'],state=result['state'],result=result)
+ async def test_runner_cannot_suppress_or_invent_local_flags(self):
+  for local,remote in [(['review_exec'],[]),([],['review_eval']), (None,[])]:
+   row,out=self.job_evidence()
+   row['local_risk_flags']=local
+   out['result']['risk_flags']=remote
+   with patch.object(self.w,'request',return_value=out):
+    await self.w.step(row)
+   self.assertEqual(row['state'],'needs_review')
+   self.assertFalse(row['result'])
+   self.assertEqual(self.w.jobs()[0]['local_risk_flags'],local)
+
+ async def test_only_bound_evidence_reaches_review(self):
+  row,out=self.job_evidence()
+  with patch.object(self.w,'request',return_value=out):
+   await self.w.step(row)
+  self.assertEqual(row['state'],'review_required')
+  self.assertNotIn('FICTIONAL RUNNER TEXT',canonical(self.w.jobs()))
+  report=' '.join(self.w.public(row)['test_summary'])
+  for term in ('failed as expected','1 added test','backup','independent review'):
+   self.assertIn(term,report)
+   self.assertIn(term,str(self.w.explain(row)))
+ async def test_stale_evidence_or_unexpected_terminal_state_cannot_approve(self):
+  for field,value in [('snapshot','a'*64),('candidate_sha256','b'*64),('diff','unrelated'),('isolation',{}),('review_required',False),('state','released')]:
+   row,out=self.job_evidence()
+   out['result'][field]=value
+   if field=='state':out['state']=value
+   with patch.object(self.w,'request',return_value=out):
+    await self.w.step(row)
+   self.assertEqual(row['state'],'needs_review',field)
+   self.assertFalse(row['result'])
+ async def test_new_test_must_reproduce_original_and_all_tests_must_pass(self):
+  for name,change in [('original_regression',dict(assertion_failure=False)),('original_suite',dict(passed=False)),('candidate_suite',dict(tests_reported=1)),('candidate_suite',dict(exit_code=1,passed=False,assertion_failure=True)),('candidate_suite',dict(stop_reason='timeout'))]:
+   row,out=self.job_evidence()
+   out['result']['phases'][name].update(change)
+   with patch.object(self.w,'request',return_value=out):
+    await self.w.step(row)
+   self.assertIn(row['state'],('needs_revision','needs_review'))
+   self.assertNotIn('candidate passed',str(self.w.explain(row)))
+   self.assertNotIn('FICTIONAL RUNNER TEXT',canonical(self.w.jobs()))
  async def test_changed_installed_source_stops_before_model_draft(self):
   row=self.row();row.update(state='inspecting',selected=scope_catalog(snapshot(),'fixture')[0]);(self.w.source_root/'jarvis/workshop_fixture.py').write_text('pass')
   await self.w.step(row);self.assertEqual(row['state'],'source_changed')

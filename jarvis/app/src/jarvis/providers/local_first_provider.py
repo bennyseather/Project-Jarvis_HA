@@ -20,6 +20,10 @@ ASSISTANT_EFFECTS=['none','memory_saved','memory_forgotten','calendar_change','h
     'assistant_policy_changed','personality_changed','conversation_summary_forgotten','conversation_summary_changed','pending_cancelled','answer_problem_recorded','documentation_read','documentation_complete','other']
 
 
+class BackgroundDeferred(Exception):
+    """Assist took priority before the transport started."""
+
+
 class AssistantContextCapacityError(ValueError):
     """No frame accepted: the measured prompt consumed the output reserve."""
     def __init__(self,prompt_tokens,context_tokens):
@@ -216,6 +220,8 @@ class LocalFirstReasoningProvider:
             message = self._chat(instructions, input_messages, timeout_seconds=timeout_seconds)
             return {"status": "success", "message": message, "provider": "ollama", "model": self.policy.model, "estimated_cost_usd": 0.0}
         except Exception as exc:
+            if isinstance(exc, BackgroundDeferred):
+                return {"status": "unavailable", "message": "Foreground conversation has priority"}
             self.logger.warning(f"Local bounded reasoning unavailable: {exc}")
             if self.policy.fallback_to_openai and self.fallback is not None:
                 return self.fallback.reason(instructions=instructions, input_messages=input_messages, model=model, timeout_seconds=timeout_seconds)
@@ -237,6 +243,8 @@ class LocalFirstReasoningProvider:
                 "model": model or self.policy.model,
                 "estimated_cost_usd": 0.0,
             }
+        except BackgroundDeferred:
+            return {"status": "unavailable", "message": "Foreground conversation has priority"}
         except Exception as exc:
             self.logger.warning(f"Local knowledge pass unavailable: {exc}")
             return {
@@ -1577,6 +1585,8 @@ class LocalFirstReasoningProvider:
                 if payload["stream"] else
                 self._post("/api/chat", payload, timeout_seconds=timeout_seconds)
             )
+        except BackgroundDeferred:
+            raise
         except Exception:
             with self._state_lock:
                 self._failure_generation += 1

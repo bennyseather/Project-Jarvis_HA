@@ -7,6 +7,16 @@ from jarvis.preparation_wording import activity_name,join_words,usual_preparatio
 
 
 class WordingTests(unittest.TestCase):
+    def test_full_equipment_list_survives_the_preparation_summary(self):
+        event=self.event()
+        gear=['pencils','water bottle','sketchbook','apron','brushes']
+        event['activity_profile'].update(activity='drawing club',equipment=gear)
+        reminder=usual_preparation('drawing club',gear,None)
+        summary=self.render([event])
+        for item in gear:
+            self.assertEqual(reminder.count(item),1)
+            self.assertEqual(summary.count(item),1)
+
     def event(self,identifier='F1',**change):
         return {'id':identifier,'text':'Club','owners':['mia'],'owner_name':'Mia','date':'2026-10-24',
                 'date_label':'Saturday 24 October','local_start':'14:15','all_day':False,'location':'',

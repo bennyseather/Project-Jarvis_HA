@@ -4,9 +4,140 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from jarvis import assistant_single_day as agenda
+from jarvis.providers.local_first_provider import BackgroundDeferred, LocalReasoningPolicy
 
 
 class SingleDayTests(unittest.TestCase):
+    def test_assist_interrupts_background_between_model_calls(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+        from jarvis.companion import BackgroundSlot, _background_source
+        owner=SimpleNamespace(clock=lambda:100, last_activity=0, foreground=0)
+        slot=BackgroundSlot(owner)
+        provider=object.__new__(agenda.AgendaProvider)
+        first, resume=Event(), Event()
+        def background():
+            token=_background_source.set('agenda')
+            try:
+                with slot:
+                    provider._post_unchecked('/api/chat',{'private':'never_record'})
+                    first.set()
+                    self.assertTrue(resume.wait(3))
+                    provider._post_unchecked('/api/chat',{})
+            finally:
+                _background_source.reset(token)
+        with patch.object(agenda.LocalFirstReasoningProvider,'_post_unchecked',return_value={}) as send, \
+                ThreadPoolExecutor(max_workers=1) as pool, self.assertLogs(agenda.__name__,level='INFO') as logs:
+            work=pool.submit(background)
+            try:
+                self.assertTrue(first.wait(3))
+                owner.foreground=1
+                ticket=agenda._job.set({'performance':{}})
+                try:provider._post_unchecked('/api/chat',{})
+                finally:agenda._job.reset(ticket)
+            finally:resume.set()
+            with self.assertRaises(BackgroundDeferred):work.result(timeout=3)
+            self.assertFalse(slot.locked())
+            self.assertEqual(send.call_count,2)
+        self.assertIn('caller=agenda',logs.output[0])
+        self.assertIn('caller=assist',logs.output[1])
+        self.assertNotIn('never_record',str(logs.output))
+
+    def test_old_worker_cannot_resume_after_foreground_finished(self):
+        from jarvis.companion import BackgroundSlot, model_caller
+        owner=SimpleNamespace(clock=lambda:100, last_activity=0, foreground=0)
+        slot=BackgroundSlot(owner)
+        with slot:
+            owner.last_activity=40
+            with self.assertRaises(BackgroundDeferred):model_caller(False)
+        self.assertEqual(model_caller(True),'assist')
+        with slot:self.assertEqual(model_caller(False),'maintenance')
+        owner.last_activity=99
+        with slot:
+            with self.assertRaises(BackgroundDeferred):model_caller(False)
+
+    def test_yield_does_not_mark_healthy_provider_unavailable(self):
+        from jarvis.companion import BackgroundSlot
+        from unittest.mock import Mock
+        policy=LocalReasoningPolicy(model='qwen3.5:9b-q4_K_M',assistant_profile='qwen9b_primary_v10',
+                                    context_tokens=16384,fallback_to_openai=False)
+        provider=agenda.AgendaProvider(policy,Mock())
+        owner=SimpleNamespace(clock=lambda:100,last_activity=0,foreground=0)
+        request=dict(instructions='short',input_messages=[dict(role='user',content='test')],timeout_seconds=2)
+        with patch.object(provider,'_schedule_recovery') as recovery, patch.object(
+                agenda.LocalFirstReasoningProvider,'_post_unchecked',return_value={'message':{'content':'ok'}}) as send:
+            with BackgroundSlot(owner):
+                owner.foreground=1
+                self.assertEqual(provider.reason_local(**request)['status'],'unavailable')
+                send.assert_not_called()
+            recovery.assert_not_called()
+            self.assertEqual(provider._local_unavailable_until,0)
+            self.assertEqual(provider._failure_generation,0)
+            self.assertEqual(provider.reason_local(**request)['status'],'success')
+            send.assert_called_once()
+            send.side_effect=ConnectionError('actual transport error')
+            self.assertEqual(provider.reason_local(**request)['status'],'unavailable')
+            recovery.assert_called_once()
+            self.assertGreater(provider._local_unavailable_until,0)
+
+    def test_pending_assist_has_priority_before_coordinator_entry(self):
+        import asyncio
+        from jarvis.companion import BackgroundSlot, Companion
+        from unittest.mock import Mock
+        owner=SimpleNamespace(assist_pending=0,assist_generation=0,foreground=0,last_activity=0,request_timing=Mock())
+        slot=BackgroundSlot(owner)
+        async def dispatch(*args):
+            self.assertFalse(slot.acquire(blocking=False))
+            raise asyncio.CancelledError
+        owner.process_request=dispatch
+        with self.assertRaises(asyncio.CancelledError):
+            asyncio.run(Companion.process(owner,None,'synthetic','test','phone'))
+        self.assertEqual(owner.assist_pending,0)
+        self.assertTrue(slot.acquire(blocking=False))
+        slot.release()
+
+    def test_short_assist_interrupts_already_admitted_worker(self):
+        import asyncio
+        from jarvis.companion import BackgroundSlot, Companion, model_caller
+        from unittest.mock import AsyncMock, Mock
+        owner=SimpleNamespace(assist_pending=0,assist_generation=0,foreground=0,last_activity=0,
+                              clock=lambda:50,request_timing=Mock(),process_request=AsyncMock(return_value={}))
+        slot=BackgroundSlot(owner)
+        with slot:
+            self.assertEqual(model_caller(False),'maintenance')
+            asyncio.run(Companion.process(owner,None,'synthetic','test','phone'))
+            self.assertEqual(owner.assist_pending,0)
+            with self.assertRaises(BackgroundDeferred):model_caller(False)
+        with slot:self.assertEqual(model_caller(False),'maintenance')
+
+    def test_dated_packing_keeps_choices_and_limits(self):
+        from datetime import date
+        from jarvis.calendar_context import calendar_scope
+        day=date(2026,10,30)
+        seen=[]
+        def capture(provider,frames,shape,**kw):
+            seen.append((frames,shape))
+            raise TimeoutError
+        with patch.object(agenda,'invoke',side_effect=capture),calendar_scope({'actor':'fixture','read':True,'write':True}):
+            for value in (None,day):
+                agenda.AgendaProvider._new_calendar_scope(None,{'current_user_request':'Test'},agenda.monotonic()+5,16384,'mia',explicit_day=value)
+        (_,standard),(frames,short)=seen
+        self.assertIn('Test',frames[1]['content'])
+        self.assertIn(day.isoformat(),frames[0]['content'])
+        for key,name in [('ap','appointment'),('pk','packed'),('os','outstanding'),('qs','question')]:
+            self.assertEqual(short['properties'][key],standard['properties'][name])
+        for tool,action in [('rt','report_readiness'),('or','ordinary')]:
+            for when,selected in [('rd',day.isoformat()),('ot','other')]:
+                for language,locale in [('no','nb-NO'),('nn','nn-NO'),('en','en-GB')]:
+                    packet=dict(rt=tool,rd=when,lg=language,ap='Club',pk=['boots','bag'],os=['gloves'],qs='Add {item}?')
+                    agenda.validate(packet,short)
+                    self.assertEqual(agenda.dated_packing_result(packet,day.isoformat()),
+                        dict(tool=action,relative_day=selected,language=locale,appointment='Club',
+                             packed=['boots','bag'],outstanding=['gloves'],question='Add {item}?'))
+        for bad in (dict(rd='tomorrow'),dict(rt='save'),dict(pk=['test']*13),dict(os=['']),dict(qs='x'*181)):
+            with self.assertRaises(agenda.ToolError):
+                agenda.validate(dict(packet,**bad),short)
+
     def test_rank_and_recheck_routines_when_requesting_more(self):
         from datetime import datetime, timedelta
         from unittest.mock import Mock

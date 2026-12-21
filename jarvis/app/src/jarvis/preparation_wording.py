@@ -22,7 +22,7 @@ def kit_item(value):
 
 def usual_preparation(activity,equipment,preparation,owner=None):
     label=activity_name(activity);subject=(owner+"'s " if owner else '')+label
-    gear=join_words(kit_item(v) for v in equipment[:3])
+    gear=join_words(kit_item(v) for v in equipment)
     # Keep negations, conditions and multi-sentence instructions intact. Only
     # a whole, simple positive imperative can follow the grammatical "to".
     simple=bool(preparation and re.match(r'^(?:wear|bring|pack|check|take|put|have|collect|prepare|fill|charge|make|ensure)\b',preparation,re.I)

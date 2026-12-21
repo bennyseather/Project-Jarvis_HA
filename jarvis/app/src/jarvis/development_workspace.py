@@ -19,6 +19,45 @@ URL='http://192.168.1.105:10570'
 
 def response(message,status='success',**extra):return {**base_response(message,status),**extra}
 
+def checked_result(row,out):
+    """Bind review evidence to this exact edit and test. Never persist runner text."""
+    state=out.get('state')
+    if state not in ('review_required','needs_revision'):
+        return (state if state in ('cancelled','baseline_failed','interrupted','runner_error','timeout','output_limit') else 'needs_review'),{}
+    result=out.get('result') or {}
+    expected=sha(canonical({key:row[key] for key in ('snapshot','scope','patch')}))
+    isolation={'network':'none','non_root':True,'read_only_root':True,'production_mounts':False,'docker_socket':False,'gpu':False}
+    if (out.get('id')!=row['id'] or result.get('state')!=state or result.get('review_required') is not True
+        or result.get('snapshot')!=row['snapshot'] or result.get('candidate_sha256')!=expected
+        or not row.get('diff') or result.get('diff')!=row['diff']
+        or any(canonical(result.get('isolation',{}).get(k))!=canonical(v) for k,v in isolation.items())):
+        return 'needs_review',{}
+    phases={}
+    for name in ('original_suite','original_regression','candidate_suite'):
+        p=result.get('phases',{}).get(name,{})
+        count=p.get('tests_reported')
+        if (type(count) is not int or count<1 or p.get('stop_reason',True) is not None
+            or type(p.get('exit_code')) is not int or type(p.get('passed')) is not bool
+            or type(p.get('assertion_failure')) is not bool):
+            return 'needs_review',{}
+        phases[name]={k:p[k] for k in ('tests_reported','passed','assertion_failure','exit_code')}
+    baseline,regression,candidate=phases.values()
+    def passed(p):
+        return p['passed'] and p['exit_code']==0 and not p['assertion_failure']
+    reproduced=(regression['assertion_failure'] and not regression['passed'] and regression['exit_code']==1
+                and result.get('regression_demonstrated') is True)
+    complete=candidate['tests_reported']==baseline['tests_reported']+regression['tests_reported']
+    if not (passed(baseline) and reproduced and complete and passed(candidate)):
+        state='needs_revision'
+    flags=result.get('risk_flags')
+    if not isinstance(flags,list) or any(not isinstance(f,str) or not re.fullmatch(r'review_(exec|eval|__import__|subprocess|socket|system|popen)',f) for f in flags):
+        return 'needs_review',{}
+    local=row.get('local_risk_flags')
+    if not isinstance(local,list) or sorted(flags)!=sorted(local):
+        return 'needs_review',{}
+    return state,dict(snapshot=row['snapshot'],candidate_sha256=expected,review_required=True,
+                      phases=phases,regression_demonstrated=reproduced,risk_flags=flags,complete=complete)
+
 def load_config(path):
     if not path or not Path(path).exists():return None
     row=json.loads(Path(path).read_text(encoding='utf-8'))
@@ -311,6 +350,7 @@ class DevelopmentWorkspace:
                 path=row['patch']['path'];text=(self.source_root/path.removeprefix('src/')).read_text(encoding='utf-8')
                 snapshot=make_snapshot({path:text},row['inspection']['version'],'0'*40,fixture=row['scope']=='fixture')
                 candidate=apply_candidate(snapshot,row['scope'],row['patch']);row['diff']=candidate['diff'];row['state']='submitting'
+                row['local_risk_flags']=list(candidate['risk_flags'])
             elif state=='submitting':
                 result=await self.request('/v1/jobs',{'id':row['id'],'snapshot':row['snapshot'],'scope':row['scope'],'patch':row['patch']})
                 if result['id']!=row['id']:raise ValueError('Unconfirmed test job')
@@ -318,7 +358,10 @@ class DevelopmentWorkspace:
             elif state=='testing':
                 out=await self.request('/v1/jobs/'+row['id'])
                 if out['id']!=row['id']:raise ValueError('Unconfirmed result')
-                if out['state'] not in ('queued','testing'):row.update(state=out['state'],result=out.get('result') or {},summary=row.get('summary','')+' No production files were changed.')
+                if out['state'] not in ('queued','testing'):
+                    terminal,evidence=checked_result(row,out)
+                    summary=('Proposed change only. '+row.get('summary','')) if evidence else 'The isolated test job has no verified candidate result.'
+                    row.update(state=terminal,result=evidence,summary=summary+' No production files were changed.')
             row['attempts']=0;self.save(row)
         except asyncio.CancelledError:raise
         except Exception as error:

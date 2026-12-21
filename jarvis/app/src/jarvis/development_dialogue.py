@@ -77,9 +77,22 @@ def result_lines(row):
     phases=result.get('phases',{})
     order=[n for n in ('original_suite','original_regression','candidate_suite') if n in phases]+[n for n in phases if n not in ('original_suite','original_regression','candidate_suite')]
     lines=[phase_line(name,phases[name])+'.' for name in order]
+    if 'complete' in result and not release_note(row):
+        if not result['regression_demonstrated']:
+            lines.append('Blocked. The new test did not establish the original defect.')
+        if not result['complete']:
+            lines.append('Blocked. Test totals changed unexpectedly.')
+        if row.get('state')=='review_required':
+            count=phases['original_regression']['tests_reported']
+            lines.append('The candidate passed the original suite and '+str(count)+' added test'+('s' if count!=1 else '')+'.')
+        else:
+            lines.append('Release blocked. This proposal needs revision.')
+        if result.get('risk_flags'):
+            lines.append('Independent review must examine flagged operations in the change or tests.')
+        lines.append('Risk remains for untested inputs. Before installation, verify a backup of the current release and restore it if the live check fails.')
     if release_note(row):lines.append(release_note(row))
     elif row.get('state')=='review_required':lines.append('The candidate still needs independent review before release.')
-    else:lines.append('The full candidate check has not passed; independent review is needed.')
+    elif 'complete' not in result:lines.append('The full candidate check has not passed and needs independent review.')
     return lines
 
 def case_title(row):
@@ -103,7 +116,7 @@ def proposal_lines(row,kind):
     if kind=='risks':
         if not patch:return 'There is no candidate change to assess yet. The inspection of '+target+' has not changed production code or run tests.'
         phases=(row.get('result') or {}).get('phases',{})
-        checked=phases.get('candidate_suite',{}).get('passed') is True
+        checked=phases.get('candidate_suite',{}).get('passed') is True and row.get('state') in ('review_required','released')
         return 'The change targets '+target+'. '+('Its recorded candidate tests passed, but they do not prove every behaviour is correct.' if checked else 'There is no passing full candidate check yet.')+(' Independent review has been recorded; real-world text checks can still reveal gaps.' if released else ' Existing behaviour outside those checks, unsupported answers and failure handling need independent review before release.')
     if not patch:return 'The next useful step is a concrete failing example for '+case_title(row)+', then a small candidate repair and a regression that reproduces it. This inspection alone has not established a defect.'
     if released:return 'Next, check this repair in real text conversations and investigate the next concrete failure from its source evidence. '+released+' Passing these tests does not establish a new defect to fix.'
