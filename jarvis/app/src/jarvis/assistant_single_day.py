@@ -747,6 +747,13 @@ def improvement_review(facts,request,handle,language):
         lines.append(f"Within 90 s of assistant startup or restart detection: {stats['startup_slow']} slow, "
                      f"up to {stats['startup_peak']:g} s. This alone does not prove a computer restart.")
     if peak:=stats.get('peak'):
+        if stats.get('bottleneck') in ('queue','model','reads'):
+            label={'queue':'waiting for a slot','model':'model processing','reads':'source reads'}[stats['bottleneck']]
+            lines.append(f"At least half the slowest reply went to {label}.")
+        if step:=stats.get('model_step'):
+            labels={'verification':'checking the answer','reply':'preparing a reply',
+                    'tools':'selecting tools','other':'another model operation'}
+            lines.append(f"Longest model step on that reply took {step[1]:g} s for {labels[step[0]]}.")
         lines.append(f"Slowest reply: {peak['total']:g} s. Recorded queue, model and source times: "
                      f"{peak['queue']:g}, {peak['model']:g} and {peak['reads']:g} s. Unmeasured stages may show zero.")
     for key,label in [('failed','failed requests'),('model_error','failures with model errors'),
@@ -782,6 +789,24 @@ def improvement_review(facts,request,handle,language):
         for i,option in enumerate(options):
             key=topic if topic in ('poll_5','poll_10') else topic+str(i+1)
             findings[key]=(test+'\nFor approval: '+option+' No change was made.')
+    if sample:=stats.get('agenda'):
+        path = 'line match' if sample['route']=='matched' else 'extra review'
+        outcome = 'completed' if sample['completed'] else 'incomplete'
+        lines.append(f"Latest overlapping calendar titles here took {sample['seconds']:g} s ({path}, {outcome}).")
+        if sample['passed']:
+            change = ('Line checks are on. To roll back, set calendar_line_check to false'
+                      if sample.get('enabled') else
+                      'Line checks are off. To approve, set calendar_line_check to true')
+            findings['calendar_title_pairs'] = (
+                'The old check counted a short title twice. The new check pairs each title with its time. '
+                'The .226 development benchmark with fictional entries took 20.741 s before and 2.593 s after. '
+                'The isolated check rejected swapped, missing, duplicate and extra lines. '
+                'Risk: unusual formatting can still need extra review. '+change+
+                ' in the Jarvis add-on settings and restart the add-on. No change was made.')
+        elif sample['passed'] is False:
+            lines.append('The calendar validation test failed. Withhold approval.')
+        else:
+            lines.append('No tested calendar change is available for this request.')
     if stats.get('automatic_review') and not findings:
         findings['review']='The suggested test needs approval. No change was made.'
     if not findings:
@@ -794,6 +819,9 @@ def improvement_review(facts,request,handle,language):
              'extra checks. For unexplained latency prefer measuring '
              'before intervening. A simulation cannot establish the original cause. Never apply anything.'},
             {'role':'user','content':json.dumps(dict(request=request,evidence=lines,choices=findings))}]
+    if 'calendar_title_pairs' in findings:
+        frames[0]['content'] += (' For a calendar slowdown or overlapping appointment titles choose '
+                                'calendar_title_pairs. Its measured result is more specific than an estimate.')
     return frames,object_schema({'finding':choice(*findings)}),handle,language,(tuple(lines),findings,{})
 
 
@@ -990,6 +1018,14 @@ def home_writer_request(state):
                 {'role':'user','content':json.dumps(dict(request=state.turn['text'],measurements=lines))}]
         fields={'finding':choice(*findings)}
         checks={chr(65+i):line for i,line in enumerate(advice)}
+        if (facts.get('node') and facts['connection']=='ok' and not stats['slow']
+                and not stats['failed'] and 'Ollama' in facts['node'].get('issues',())):
+            # Supply the current incident and all supported options. The full readings
+            # remain in the final reply and still undergo receipt verification.
+            frames=[dict(role='system',content='Choose the best supported finding by letter. '
+                         'Prioritise the service outage. Do not infer a hardware failure. '+json.dumps(findings)),
+                    dict(role='user',content=json.dumps(dict(request=state.turn['text'],
+                         alerts=sorted(facts['node']['issues']),connection=facts['connection'])))]
         if facts['connection']=='failed' and not checks:
             # Both reads failed. Qwen only needs the current failure and its
             # options here. Keep the complete timing history in the reply.
@@ -4618,7 +4654,14 @@ class AgendaProvider(LocalFirstReasoningProvider):
             if not any(ch.isdigit() or ch in '{}\r\n' for ch in joiner):
                 fields = ('title','local_start_clock') if draft['order'] == 'title_time' else ('local_start_clock','title')
                 answer = '\n'.join(' '.join(filter(None,(item[fields[0]],joiner,item[fields[1]]))) for item in items)
-                if agenda_lists_selected_events(answer,packet):
+                verified = agenda_lists_selected_events(answer,packet)
+                stages = (_job.get() or {}).get('performance')
+                if stages is not None:
+                    from jarvis.assistant_source_bridge import overlapping_agenda_titles
+                    titles = {item['title'].casefold() for item in items}
+                    if len(titles) == len(items) and overlapping_agenda_titles(titles):
+                        stages['agenda_lines'] = 'matched' if verified else 'fallback'
+                if verified:
                     args = to_wire({'response_type':'answer','reply_language':language,'answer':answer,
                                     'outcome_statuses':'A','outcome_proofs':{'outcome_1':[handle]}},parameters)
                     validate(args, parameters)

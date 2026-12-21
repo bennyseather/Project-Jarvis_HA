@@ -4197,6 +4197,27 @@ class FinishTests(unittest.IsolatedAsyncioTestCase):
 
 
 class RecoveryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_calendar_opt_out_without_recovery_watchdog(self):
+        from jarvis.core.application import JarvisApplication
+        from jarvis.assistant_runtime import _job
+        from jarvis.assistant_source_bridge import agenda_lists_selected_events
+        from types import SimpleNamespace as NS
+        from unittest.mock import Mock, patch
+        provider=NS(policy=NS(token='',url='http://127.0.0.1:11434',assistant_profile='qwen9b_primary_v10'),warm=Mock())
+        ctx=NS(logger=Mock(),local_reasoning_provider=provider,entity_registry=Mock(),
+               home_assistant_capability_context=NS(as_context=lambda:dict(read_entities=[],action_entities=[])))
+        with patch('pathlib.Path.read_bytes',return_value=b'{"calendar_line_check": false}'):
+            await JarvisApplication.startup_checks(NS(container=ctx))
+        self.assertFalse(hasattr(ctx,'local_recovery'))
+        self.assertIs(ctx.calendar_line_check,False)
+        token=_job.set(dict(calendar_line_check=ctx.calendar_line_check))
+        try:
+            packet=dict(data=dict(query_scope=dict(last_included_date='2026-12-22'),
+                events=[dict(title=t,start='2026-12-22T'+h+':00+01:00')
+                        for t,h in [('Plan','10:00'),('Plan review','12:00')]]))
+            self.assertFalse(agenda_lists_selected_events('Plan at 10:00\nPlan review at 12:00',packet))
+        finally:_job.reset(token)
+
     async def test_wording_endorsement_keeps_selected_wording_across_restart(self):
         from jarvis.core.application import ObservedRecovery
         from jarvis.request_timing import LocalRecovery
@@ -4861,5 +4882,70 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.provider.node_residency()[1],'resident')
             state['timestamp']='2020-01-01T00:00:00+00:00'
             with self.assertRaises(ValueError):self.provider.node_residency()
+
+class AgendaSpeedTests(unittest.TestCase):
+    def test_slow_preference_reply_uses_observed_output(self):
+        from jarvis.assistant_runtime import measured_model_step
+        from jarvis.assistant_single_day import AgendaProvider
+        from jarvis.request_timing import AssistantPerformance
+        def tool_chat():pass
+        answer=AgendaProvider._tool_call('reply_with_sources',dict(answer='Test preference'))
+        step=measured_model_step(tool_chat,answer)
+        history=AssistantPerformance(lambda:8.)
+        history.record('test',0.,'success',dict(model=7.,longest_part=step,longest_seconds=6.))
+        self.assertEqual(history.evaluation('test')['model_step'],('reply',6.))
+        self.assertEqual(measured_model_step(tool_chat,AgendaProvider._tool_call('memory_search',{})),'tools')
+        self.assertEqual(measured_model_step(tool_chat,{}),'other')
+        self.assertEqual(measured_model_step(tool_chat,None),'other')
+
+    def test_overlapping_line_proof(self):
+        from jarvis.assistant_source_bridge import agenda_line_trial, verify_agenda_lines
+        self.assertTrue(agenda_line_trial())
+        events = [('plan', '10:00'), ('plan review', '12:00')]
+        self.assertTrue(verify_agenda_lines('12:00 plan review\n10:00 plan', events))
+        for bad in ('plan at 10:00\nplan review at 12:00\nextra',
+                    'plan at 12:00\nplan review at 10:00',
+                    'plan at 10:00\nplan at 10:00', 'plan review at 12:00',
+                    'plan at 10:00\nplan review at 12:00:05'):
+            self.assertFalse(verify_agenda_lines(bad,events))
+        self.assertFalse(verify_agenda_lines('09:00 at 12:00\n12:00 at 09:00',
+                                            [('09:00','12:00'),('12:00','09:00')]))
+
+    def test_calendar_admin_opt_out_and_source_checks(self):
+        from jarvis.assistant_runtime import _job
+        from jarvis.assistant_source_bridge import agenda_lists_selected_events as verify
+        packet={'data':{'query_scope':{'last_included_date':'2026-12-22','member_ids':['a']},
+                        'events':[dict(members=['a'],title=t,start='2026-12-22T'+h+':00+01:00')
+                                  for t,h in [('Plan','10:00'),('Plan review','12:00')]]}}
+        text='Plan at 10:00\nPlan review at 12:00'
+        self.assertTrue(verify(text,packet))
+        token=_job.set(dict(calendar_line_check=False))
+        try:self.assertFalse(verify(text,packet))
+        finally:_job.reset(token)
+        row=packet['data']['events'][1]
+        for changes in (dict(all_day=True),dict(members=['b']),dict(start='2026-12-23T12:00:00+01:00'),
+                        dict(start='2026-12-22T12:00:00')):
+            altered=dict(packet['data'],events=[packet['data']['events'][0],dict(row,**changes)])
+            self.assertFalse(verify(text,dict(data=altered)))
+
+    def test_automatic_stage_attribution_scoped_and_bounded(self):
+        from jarvis.request_timing import AssistantPerformance
+        clock=[21.]
+        history=AssistantPerformance(lambda:clock[0])
+        for key in ('queue','model','reads'):
+            history.record(key,0.,'success',{key:20.,'agenda_lines':'fallback','title':'private'})
+            stats=history.evaluation(key)
+            self.assertEqual(stats['bottleneck'],key)
+            self.assertNotIn('private',repr(stats))
+            self.assertIsNone(stats['agenda']['passed'])
+        history.record('mixed',0.,'success',dict(queue=16.,model=17.))
+        history.record('delay',0.,'success',dict(model=18.,longest_part='verification',longest_seconds=8.01))
+        self.assertEqual(history.evaluation('delay')['model_step'],('verification',8.01))
+        history.record('invalid',0.,'success',dict(model=18.,longest_part='private',longest_seconds=8.01))
+        self.assertNotIn('model_step',history.evaluation('invalid'))
+        self.assertEqual(history.evaluation('mixed')['bottleneck'],'mixed')
+        self.assertNotIn('agenda',history.evaluation('other'))
+        clock[0]+=86400
+        self.assertNotIn('agenda',history.evaluation('model'))
 
 if __name__=='__main__':unittest.main()

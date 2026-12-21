@@ -584,7 +584,38 @@ def verified_empty_agenda(packet, member, expected_day, language, answer):
                 and sources and sources <= {r.get('source_id') for r in packet.get('sources',[])})
 
 
-def agenda_lists_selected_events(answer, packet):
+def overlapping_agenda_titles(titles):
+    return any(a != b and a in b for a in titles for b in titles)
+
+
+def verify_agenda_lines(body, entries):
+    """Check complete lines when one event name occurs within another."""
+    from collections import Counter
+    found = []
+    for line in body.splitlines():
+        matches = {(title, clock) for title, clock in entries
+                   if line in (f'{title} at {clock}', f'{title} {clock}',
+                               f'{clock} {title}', f'{clock} at {title}')}
+        if len(matches) != 1:
+            return False
+        found.append(matches.pop())
+    return bool(found) and Counter(found) == Counter(entries)
+
+
+def agenda_line_trial():
+    """Exercise the same source validator using only fictional, immutable events."""
+    packet = {'data': {'query_scope': {'last_included_date': '2026-12-22'},
+                       'events': [{'title': title, 'start': '2026-12-22T' + clock + ':00+01:00'}
+                                  for title, clock in [('Budget', '09:00'), ('Budget review', '11:00')]]}}
+    correct = 'Budget at 09:00\nBudget review at 11:00'
+    controls = ('Budget at 11:00\nBudget review at 09:00', 'Budget review at 11:00',
+                correct + '\nBudget at 09:00', correct + '\nextra')
+    return (not agenda_lists_selected_events(correct, packet, lines=False)
+            and agenda_lists_selected_events(correct, packet, lines=True)
+            and not any(agenda_lists_selected_events(bad, packet, lines=True) for bad in controls))
+
+
+def agenda_lists_selected_events(answer, packet, *, lines=None):
     from datetime import datetime
     from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
     import re
@@ -610,6 +641,11 @@ def agenda_lists_selected_events(answer, packet):
             return False
         entries.append((title, local.strftime('%H:%M')))
     titles = {title for title, _ in entries}
+    if lines is None:
+        from jarvis.assistant_runtime import _job
+        lines = (_job.get() or {}).get('calendar_line_check', True)
+    if lines and len(titles) == len(entries) and overlapping_agenda_titles(titles):
+        return verify_agenda_lines(body, entries)
     if len(titles) < len(entries):
         # With repeated titles require a separate, unambiguous title/time line for each occurrence.
         from collections import Counter

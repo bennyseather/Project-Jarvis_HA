@@ -884,6 +884,16 @@ class JarvisApplication:
         )
 
         self.container.logger.info("Provider startup checks are connectivity-only.")
+        # Calendar validation also applies on direct connections without a recovery task.
+        import json
+        from pathlib import Path
+        try:
+            options = json.loads(Path('/data/options.json').read_bytes())
+            self.container.calendar_line_check = options.get('calendar_line_check', True) is True
+        except FileNotFoundError:
+            self.container.calendar_line_check = True
+        except (OSError, ValueError, AttributeError):
+            self.container.calendar_line_check = False
         local_provider = self.container.local_reasoning_provider
         if local_provider is not None:
             policy = getattr(local_provider, "policy", None)

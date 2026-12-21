@@ -2211,6 +2211,8 @@ class SourceTools:
                         facts['observations']=None
                 return result(facts,sources=[self.source('local_performance',digest(facts))])
             stats=coordinator.performance.evaluation(scope,active_poll=monitor.interval if monitor else None)
+            if 'agenda' in stats:
+                stats['agenda']['enabled']=job.get('calendar_line_check',True)
             history = coordinator.performance
             if history.store and not stats.get('incomplete') and getattr(
                     getattr(self.container,'proactive_manager',None),'policy',None) and self.container.proactive_manager.policy.enabled:

@@ -1,5 +1,5 @@
 name: "Project Jarvis"
-version: "0.45.225"
+version: "0.45.226"
 slug: "jarvis"
 description: "Project Jarvis Home Assistant companion"
 arch: [amd64, aarch64]
@@ -67,6 +67,7 @@ schema:
   startup_recovery_approval: str?
   startup_wording_approval: str?
   startup_wording_review: str?
+  calendar_line_check: bool?
   local_voice_reasoning_model: str
   local_embedding_model: str
   local_reasoning_timeout: int(5,300)

@@ -362,6 +362,17 @@ class AssistantPerformance:
             model_error=bool(stages.get('model_error')),source_error=bool(stages.get('source_error')),
             home_failed=bool(stages.get('home_failed')),home_recovered=bool(stages.get('home_recovered')))
         probe=target is self.probes
+        if elapsed >= 5:
+            dominant = [k for k in ('queue','model','reads') if elapsed/2 <= row[k] <= elapsed]
+            row['bottleneck'] = dominant[0] if len(dominant)==1 else 'mixed'
+            if (row['bottleneck']=='model' and stages.get('longest_part') in
+                    ('verification','reply','tools','other') and 0<stages.get('longest_seconds',0)<=elapsed):
+                row['model_step']=(stages['longest_part'],round(stages['longest_seconds'],3))
+        if stages.get('agenda_lines') in ('matched', 'fallback'):
+            row['agenda_lines'] = stages['agenda_lines']
+            if stages['agenda_lines']=='matched':
+                from jarvis.assistant_source_bridge import agenda_line_trial
+                row['agenda_test'] = agenda_line_trial()
         if self.store is not None and (elapsed>=5 or row['failed'] or row['correction'] or row['reported']
                                        or (startup and probe)):
             phase=stages.get('phase','assistant') if startup else 'ordinary'
@@ -403,6 +414,14 @@ class AssistantPerformance:
         if slow:
             peak=max(slow,key=lambda r:r['total'])
             review['peak']={k:round(peak[k],3) for k in ('total','model','reads','queue')}
+            review['bottleneck']=peak.get('bottleneck','mixed')
+            if 'model_step' in peak:
+                review['model_step']=peak['model_step']
+        agenda = [r for r in jobs if r.get('agenda_lines')]
+        if agenda:
+            last = agenda[-1]
+            review['agenda'] = dict(seconds=round(last['total'],3),route=last['agenda_lines'],
+                                    passed=last.get('agenda_test'),completed=last['completed'])
         if early:review['startup_peak']=round(max(r['total'] for r in early),3)
         if self.store is not None:
             try:

@@ -100,6 +100,20 @@ class ModelSlots:
         self._value += 1
 
 
+def measured_model_step(method, result):
+    """Classify the observed output without retaining arguments or model text."""
+    name=getattr(method,'__name__','')
+    if name in ('extract_completion_claims','extract_document_completion_claims'):
+        return 'verification'
+    if name=='tool_chat':
+        match result:
+            case {'message': {'tool_calls': [{'function': {'name': 'reply_with_sources'}}]}}:
+                return 'reply'
+            case {'message': {'tool_calls': [{'function': {'name': 'calendar_lookup' | 'home_read' | 'memory_search'}}]}}:
+                return 'tools'
+    return 'other'
+
+
 def investigation_options(records):
     """Only measured recurrences. The model sees totals and fixed choices, never scopes or text."""
     from jarvis.request_timing import AssistantPerformance, improvement_trials
@@ -829,6 +843,7 @@ class AssistantCoordinator:
         _job.set(row)
         started=time.monotonic()
         stages=row['performance']={}
+        row['calendar_line_check']=getattr(self.owner.container,'calendar_line_check',True) is True
         from jarvis.request_timing import LocalRecovery
         monitor=getattr(self.owner.container,'local_recovery',None)
         if isinstance(monitor,LocalRecovery):
@@ -940,6 +955,27 @@ class AssistantCoordinator:
             now = self.performance.wall()
             if await investigate_wording(self,store,now):
                 return
+            if self.owner.policy.data.get('improvement_proposals'):
+                # One bounded local review of a slow overlapping-title request. No event data.
+                for stamp, _, sample in reversed(self.performance.samples):
+                    if self.performance.clock()-stamp>=86400:
+                        break
+                    if (sample.get('agenda_lines')!='fallback' or sample['total']<5
+                            or 'agenda_choice' in sample):
+                        continue
+                    sample['agenda_choice']=None
+                    options={'pairs': 'Overlapping calendar titles needed extra review. Test exact title and time pairs against partial title counts.',
+                             'timing': 'Measure other stages before attributing this delay to calendar validation.'}
+                    choices={k:f"Dominant stage: {sample['bottleneck']}. "+v for k,v in options.items()}
+                    selected=await self.inference(choose_investigation,owner=self.owner,
+                                                  provider=self.provider,options=choices)
+                    if (selected in options and investigation_idle(self.owner)
+                            and self.owner.policy.data.get('improvement_proposals')):
+                        sample['agenda_choice']=selected
+                        if selected=='pairs':
+                            from jarvis.assistant_source_bridge import agenda_line_trial
+                            sample['agenda_test']=agenda_line_trial()
+                    return
             for scope in store.review_scopes(now):
                 evidence, options = investigation_options(store.problem_history(scope, now))
                 if not options:
@@ -986,13 +1022,19 @@ class AssistantCoordinator:
             self.inferences.discard(future);self.inference_slots.release()
             if not future.cancelled():future.exception()
         task.add_done_callback(done)
+        result = None
         try:
-            return await asyncio.shield(task)
+            result = await asyncio.shield(task)
+            return result
         except (ConnectionError,TimeoutError):
             if stages is not None:stages['model_error']=True
             raise
         finally:
-            if stages is not None:stages['model']=stages.get('model',0.)+(time.monotonic()-running)
+            if stages is not None:
+                elapsed = time.monotonic()-running
+                stages['model']=stages.get('model',0.)+elapsed
+                if elapsed > stages.get('longest_seconds',0.):
+                    stages.update(longest_part=measured_model_step(method,result),longest_seconds=elapsed)
 
     async def admit_tool(self,name,args,state):
         job=_job.get()
