@@ -105,6 +105,112 @@ class WorkspaceTests(unittest.IsolatedAsyncioTestCase):
    self.assertFalse(row['result'])
    self.assertEqual(self.w.jobs()[0]['local_risk_flags'],local)
 
+ async def test_review_card_and_assist_only_record_same_owner_decision(self):
+  from jarvis.companion import Companion
+  self.owner.profile._data={'sharing_policy':dict(directory_enabled=True,knowledge_access=dict(mode='shared_household',source='fixture',recorded_on='2026-01-01'))}
+  self.owner.development=self.w
+  for choice in ('Approve','Decline'):
+   row,out=self.job_evidence()
+   row.update(inspection=inspect_source(snapshot(),'fixture',candidate()['path'],candidate()['symbol']),summary='Keep the separator.')
+   with patch.object(self.w,'request',return_value=out):await self.w.step(row)
+   report=' '.join(self.w.public(row)['test_summary'])
+   command=choice+' review '+row['id']+' '+row['review_fingerprint'][:16]
+   self.assertIn(command,report)
+   for term in ('failed as expected','backup','Risk','restore','independent review'):self.assertIn(term,report)
+   self.assertIsNone(self.w.review_decision('yes'))
+   self.assertIsNone(self.w.review_decision('Please '+command))
+   for actor,write in [('other',True),('owner',False)]:
+    with calendar_scope(dict(actor=actor,read=True,write=write)):
+     self.assertEqual(self.w.review_decision(command)['status'],'forbidden')
+   with calendar_scope(dict(actor='owner',read=True,write=True)):
+    self.w.save(dict(row,summary='changed'))
+    self.assertEqual(self.w.review_decision(command)['status'],'unavailable')
+    self.w.save(row)
+    self.assertEqual(self.w.review_decision(command[:-1]+('0' if command[-1]!='0' else '1'))['status'],'unavailable')
+    self.owner.policy.data['improvement_proposals']=False
+    self.assertEqual(self.w.review_decision(command)['status'],'forbidden')
+    self.owner.policy.data['improvement_proposals']=True
+    source=self.w.source_root/'jarvis/workshop_fixture.py'
+    source.write_text(SOURCE+'\n\n\n\n\ndef unrelated():\n return 42\n')
+    self.assertEqual(self.w.review_decision(command)['status'],'unavailable')
+    self.assertNotIn('review_decision',self.w.jobs()[0])
+    source.write_text(SOURCE)
+    output=await Companion.process_request(self.owner,None,command,'check','phone')
+    self.assertEqual(output['status'],'success')
+    self.assertEqual(self.w.review_decision(command)['status'],'unavailable')
+   saved=self.w.jobs()[0]
+   self.assertEqual(saved['review_decision']['decision'],choice.lower()+'d')
+   self.assertTrue(self.w.public(saved)['review_required'])
+   self.assertEqual(saved['state'],'review_required')
+   self.assertFalse(self.calls)
+
+ async def test_one_automatic_revision_retains_original_evidence_and_test(self):
+  row,out=self.job_evidence()
+  row.update(inspection=inspect_source(snapshot(),'fixture',candidate()['path'],candidate()['symbol']),
+             citations=[],revision_budget=1)
+  out['state']=out['result']['state']='needs_revision'
+  out['result']['phases']['candidate_suite'].update(exit_code=1,passed=False,assertion_failure=True)
+  with patch.object(self.w,'request',return_value=out):await self.w.step(row)
+  self.assertEqual(len(self.w.jobs()),2)
+  self.assertEqual(row['state'],'needs_revision')
+  self.assertFalse(self.w.reviewable(row))
+  child=next(r for r in self.w.jobs() if r['id']==row['revision_case'])
+  self.assertEqual(child['parent_case'],row['id'])
+  self.answers=[dict(old=candidate()['old'],new="return ', '.join(items)",summary='Use separators.')]
+  with patch.object(self.w,'model',side_effect=self.model):
+   await self.w.step(child)
+   await self.w.step(child)
+  self.assertEqual(child['state'],'submitting')
+  self.assertEqual(child['patch']['test_source'],candidate()['test_source'])
+  self.assertNotIn('FICTIONAL RUNNER TEXT',canonical(self.w.jobs()))
+  child.update(state='testing',result=row['result'])
+  self.w.queue_revision(child)
+  self.assertEqual(len(self.w.jobs()),2)
+  self.assertFalse(self.calls)
+
+ async def test_yielding_to_assist_does_not_spend_repair_attempts(self):
+  from jarvis.providers.local_first_provider import BackgroundDeferred
+  row=self.row('investigate')
+  self.owner.assist_pending=1
+  await self.w.step(row)
+  self.assertEqual(self.calls,[])
+  self.owner.assist_pending=0
+  self.owner.assist_generation=0
+  async def raced(*args):
+   self.owner.assist_generation+=1
+   raise ValueError('busy')
+  for error in (BackgroundDeferred(),raced):
+   with patch.object(self.w,'model',side_effect=error):await self.w.step(row)
+  self.assertEqual((row['state'],row['attempts']),('selecting',0))
+  with patch.object(self.w,'model',side_effect=ValueError('invalid result')):await self.w.step(row)
+  self.assertEqual(row['attempts'],1)
+
+ async def test_busy_slot_after_check_is_deferred_by_local_json(self):
+  from jarvis.companion import BackgroundReasoning
+  from unittest.mock import Mock
+  provider=Mock()
+  provider.policy.assistant_profile='qwen9b_primary_v10'
+  background=self.owner.background=BackgroundReasoning(self.owner,provider)
+  row=self.row('investigate')
+  row.update(state='drafting',inspection={'source':SOURCE})
+  with patch.object(background.slot,'acquire',return_value=False) as attempt:
+   for _ in range(2):await self.w.step(row)
+  self.assertEqual(attempt.call_count,2)
+  provider.reason_local.assert_not_called()
+  self.assertEqual((row['state'],row['attempts']),('drafting',0))
+  provider.reason_local.return_value=dict(status='unavailable')
+  await self.w.step(row)
+  self.assertEqual(row['attempts'],1)
+
+ async def test_cancelled_parent_cannot_queue_an_automatic_revision(self):
+  row,out=self.job_evidence()
+  row.update(revision_budget=1)
+  out['state']=out['result']['state']='needs_revision'
+  out['result']['phases']['candidate_suite'].update(exit_code=1,passed=False,assertion_failure=True)
+  self.w.save(dict(row,state='cancelled'))
+  with patch.object(self.w,'request',return_value=out):await self.w.step(row)
+  self.assertEqual([r['state'] for r in self.w.jobs()],['cancelled'])
+
  async def test_only_bound_evidence_reaches_review(self):
   row,out=self.job_evidence()
   with patch.object(self.w,'request',return_value=out):

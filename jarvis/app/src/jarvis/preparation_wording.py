@@ -27,7 +27,7 @@ def usual_preparation(activity,equipment,preparation,owner=None):
     # a whole, simple positive imperative can follow the grammatical "to".
     simple=bool(preparation and re.match(r'^(?:wear|bring|pack|check|take|put|have|collect|prepare|fill|charge|make|ensure)\b',preparation,re.I)
                 and not re.search(r'[.!?;:]',preparation.rstrip('.')))
-    if simple:
+    if simple and (not preparation.endswith('...') and not preparation.endswith('…')):
         clause=preparation.removesuffix('.')
         clause=clause[0].lower()+clause[1:]
         return 'For '+subject+', the usual routine is to '+clause+(', and bring '+gear if gear else '')+'.'

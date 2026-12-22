@@ -82,15 +82,15 @@ class BackgroundReasoning:
   self.primary=getattr(getattr(provider,'policy',None),'assistant_profile',None)=='qwen9b_primary_v10'
   self.slot=BackgroundSlot(owner)
  def reason_local(self,**kwargs):
-  if self.owner.foreground:return {'status':'unavailable','message':'Foreground conversation has priority'}
+  if self.owner.foreground:return {'status':'unavailable','message':'Foreground conversation has priority','deferred':True}
   if not self.primary:return self.provider.reason_local(**kwargs)
   # The inference may outlive a cancelled asyncio worker. Keep the slot until
   # the actual transport finishes, and never queue scans behind a conversation.
   if not self.slot.acquire(blocking=False):
-   return {'status':'unavailable','message':'Background model busy'}
+   return {'status':'unavailable','message':'Background model busy','deferred':True}
   try:
    if self.owner.foreground or self.owner.clock()-self.owner.last_activity<10:
-    return {'status':'unavailable','message':'Foreground conversation has priority'}
+    return {'status':'unavailable','message':'Foreground conversation has priority','deferred':True}
    return self.provider.reason_local(**kwargs)
   finally:self.slot.release()
 
@@ -142,6 +142,11 @@ class Companion:
    self.assist_pending-=1
    self.request_timing.record(started,status)
  async def process_request(self,operation,text,key,source):
+  # Only a literal case receipt from the supervised workspace can record a decision.
+  if (isinstance(text,str) and self.policy.data['enabled'] and hasattr(self,'development')
+      and shared_knowledge_enabled(self.profile._data)):
+   decision=self.development.review_decision(text)
+   if decision is not None:return decision
   # Run at the authenticated bridge boundary. In qwen_assistant mode the
   # bridge bypasses old generic confirmation parsing; Qwen receives the original
   # turn and its scoped coordinator owns review and confirmation.

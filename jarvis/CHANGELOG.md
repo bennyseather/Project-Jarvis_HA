@@ -1,3 +1,7 @@
+## 0.45.229
+
+- Keep unfinished instructions separate from kit, allow one isolated repair revision and record owner decisions for independent review.
+
 ## 0.45.228
 
 - Review repeated signals separately and offer scoped improvement trials with risk and rollback guidance.

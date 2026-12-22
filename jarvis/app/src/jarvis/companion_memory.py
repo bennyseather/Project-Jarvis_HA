@@ -40,7 +40,7 @@ For preference_intake, return the latest preference even when repeated; code ded
 Latest real input follows separately. At most two items. JSON only, all schema fields.
 """
 
-async def local_json(provider,instructions,data,schema,*,timeout=4,tokens=420):
+async def local_json(provider,instructions,data,schema,*,timeout=4,tokens=420,defer_busy=False):
     method=getattr(provider,'reason_local',None)
     if method is None:raise ValueError('Local assistant reasoning unavailable')
     content=json.dumps(data,ensure_ascii=False,separators=(',',':'))
@@ -50,6 +50,9 @@ async def local_json(provider,instructions,data,schema,*,timeout=4,tokens=420):
         try:return method(instructions=instructions,input_messages=[{'role':'user','content':content}],timeout_seconds=timeout,maximum_output_tokens=tokens,response_schema=schema,temperature=0)
         finally:sentence_sink.reset(token)
     result=await asyncio.wait_for(asyncio.to_thread(infer),timeout+0.8)
+    if defer_busy and result.get('deferred') is True and result.get('status')=='unavailable':
+        from jarvis.providers.local_first_provider import BackgroundDeferred
+        raise BackgroundDeferred('Background model slot unavailable')
     if result.get('status')!='success':raise ValueError('Local assistant reasoning is busy')
     from jarvis.calendar_membership import unique_json
     return unique_json(result['message'])

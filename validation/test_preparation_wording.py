@@ -6,6 +6,23 @@ from jarvis.household_activities import notes
 from jarvis.preparation_wording import activity_name,join_words,usual_preparation
 
 
+class TestUsualPreparation(unittest.TestCase):
+    def test_unfinished_instruction(self):
+        result = usual_preparation('cones', ['hat'], 'Pack the cones...')
+        self.assertIn('Pack the cones...', result)
+        self.assertIn('hat', result)
+        self.assertNotIn('bring hat', result)
+
+    def test_quoted_instruction_preserves_owner_gear_and_both_ellipsis_styles(self):
+        for end in ('...', '…'):
+            original='Bring tape'+end
+            result=usual_preparation('club',['hat','rope'],original,'Sam')
+            self.assertIn('“'+original+'”',result)
+            self.assertIn("Sam's club",result)
+            self.assertIn('hat and rope',result)
+            self.assertNotIn('routine is to',result)
+
+
 class WordingTests(unittest.TestCase):
     def test_full_equipment_list_survives_the_preparation_summary(self):
         event=self.event()
