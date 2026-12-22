@@ -4361,6 +4361,71 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('neither schedule reached readiness',row['state'])
         self.assertIn('speed cannot be compared',row['state'])
 
+    def test_review_requires_two_occurrences_of_the_same_signal(self):
+        now=50000
+        scope='a'*64
+        def record(**changes):
+            row=dict(total=1,failed=0,completed=0,correction=0,reported=0,queue=0,model=0,reads=0)
+            self.store.record_problem(scope,now,'ordinary',0,{**row,**changes},10)
+        for signal in (dict(failed=1),dict(correction=1),dict(reported=1),dict(total=5)):
+            self.store.clear()
+            record(failed=1,correction=1,reported=1,total=5)
+            record()
+            self.assertEqual(self.store.review_scopes(now),[])
+            record(**signal)
+            self.assertEqual(self.store.review_scopes(now),[scope])
+            self.store.note_investigation(scope,now,'test')
+            now+=1
+            record(**signal)
+            self.assertEqual(self.store.review_scopes(now+21598),[])
+            self.assertEqual(self.store.review_scopes(now+21599),[scope])
+
+    async def test_automatic_proposal_matches_only_reviewed_evidence_and_policy(self):
+        from jarvis.assistant_runtime import AssistantCoordinator, investigation_options, improvement_proposal
+        from jarvis.request_timing import AssistantPerformance
+        import threading
+        from types import SimpleNamespace as NS
+        from unittest.mock import AsyncMock
+        now=50000
+        history=AssistantPerformance(lambda:100,store=self.store,wall=lambda:now)
+        owner=NS(container=NS(proactive_manager=NS(policy=NS(enabled=True))),
+                 policy=NS(data=dict(enabled=True,conversation_mode='qwen_assistant',improvement_proposals=False)),
+                 foreground=0,clock=lambda:100,last_activity=0,background=NS(slot=threading.Lock()))
+        policy=NS(enabled=True,model='qwen3.5:9b-q4_K_M',assistant_profile='qwen9b_primary_v10',
+                  context_tokens=16384,fallback_to_openai=False)
+        c=NS(performance=history,owner=owner,active={},provider=NS(policy=policy),
+             inference=AsyncMock(return_value='model'),inference_slots=NS(locked=lambda:False))
+        scope='a'*64
+        def slow():
+            history.record(scope,93,'success',dict(model=5.2))
+        slow()
+        slow()
+        await AssistantCoordinator.investigate_one(c)
+        c.inference.assert_not_called()
+        owner.policy.data['improvement_proposals']=True
+        await AssistantCoordinator.investigate_one(c)
+        evidence,options=investigation_options(self.store.problem_history(scope,now))
+        key,receipt=self.store.investigation(scope,evidence,with_receipt=True)
+        expected,text=improvement_proposal(evidence,options,'model')
+        self.assertEqual((key,receipt),('model',expected))
+        self.assertIn('Risk',options[key])
+        self.assertIn('For approval',text)
+        self.assertIn('roll back',text)
+        self.assertNotEqual(improvement_proposal(evidence,options,'timing')[0],receipt)
+        self.assertIsNone(improvement_proposal(evidence,options,'unsupported'))
+        self.assertIsNone(self.store.investigation('b'*64,evidence))
+        now+=21601
+        slow()
+        changed,_=investigation_options(self.store.problem_history(scope,now))
+        self.assertIsNone(self.store.investigation(scope,changed))
+        def disable(*args,**kwargs):
+            owner.policy.data['improvement_proposals']=False
+            return 'model'
+        c.inference.side_effect=disable
+        await AssistantCoordinator.investigate_one(c)
+        self.assertEqual(c.inference.await_count,2)
+        self.assertIsNone(self.store.investigation(scope,changed))
+
     async def test_background_investigation_requires_recurrence_idle_and_local_policy(self):
         from jarvis.assistant_runtime import AssistantCoordinator, investigation_options
         from types import SimpleNamespace as NS

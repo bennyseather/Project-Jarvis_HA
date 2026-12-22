@@ -207,13 +207,15 @@ class SQLiteProactiveStore:
             LEFT JOIN performance_investigations i ON i.scope=p.scope
             WHERE (i.stamp IS NULL OR i.stamp<=?) AND
                   (p.failed OR p.correction OR p.reported OR p.seconds>=5)
-            GROUP BY p.scope HAVING count(*)>=2 AND max(p.stamp)>coalesce(i.stamp,0)
+            GROUP BY p.scope HAVING (SUM(failed) >= 2 OR SUM(correction) >= 2 OR SUM(reported) >= 2 OR SUM(CASE WHEN seconds >= 5 THEN 1 ELSE 0 END) >= 2) AND max(p.stamp)>coalesce(i.stamp,0)
             ORDER BY max(p.stamp) DESC""",(now-21600,))]
 
-    def investigation(self, scope, evidence):
+    def investigation(self, scope, evidence, *, with_receipt=False):
         row=self._connection.execute("SELECT choice FROM performance_investigations "
                                      "WHERE scope=? AND evidence=?",(scope,evidence)).fetchone()
-        return row[0] if row else None
+        # Older rows contain only the reviewed choice, never a proposal receipt.
+        key, _, receipt = (row[0] if row and row[0] else '').partition('#')
+        return (key or None, receipt) if with_receipt else key or None
 
     def note_investigation(self, scope, stamp, evidence, choice=None):
         with self._connection as db:

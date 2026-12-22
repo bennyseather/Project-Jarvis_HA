@@ -161,6 +161,30 @@ def investigation_options(records):
     return evidence, options
 
 
+def improvement_proposal(evidence, options, key):
+    """Bind the reviewed trial, limits and rollback to this exact evidence. Never execute a change."""
+    if key not in options:
+        return None
+    # Each option exists only after its isolated replay or receipt checks have passed.
+    trials = {
+        'queue': ('defer background work during interactive requests', 'restore the original schedule'),
+        'model': ('trim redundant context while checking answer accuracy', 'restore the full context'),
+        'reads': ('batch independent reads and compare every result', 'restore individual reads'),
+        'timing': ('measure each processing stage separately', 'remove the additional timing probes'),
+        'failures0': ('compare one read-only retry against no retry', 'disable the extra retry'),
+        'failures1': ('separate source and model failure counts', 'restore the combined counter'),
+        'reports0': ('compare answers against a redacted example', 'discard the trial example'),
+        'memory_corrections0': ('check fresh recall after a verified replacement', 'restore the test database'),
+        'memory_corrections1': ('reject ambiguous replacements in a duplicate test', 'restore the test database'),
+    }
+    if key not in trials:
+        return None
+    trial, rollback = trials[key]
+    proposal = (f"For approval in an isolated copy only, {trial}. "
+                f"To roll back, {rollback}. No live change was made.")
+    return digest((evidence, key, options[key], proposal)), proposal
+
+
 def investigation_idle(owner):
     return (owner.policy.data.get('enabled') and owner.policy.data.get('conversation_mode')=='qwen_assistant'
             and not owner.foreground and owner.clock()-owner.last_activity>=10
@@ -976,6 +1000,9 @@ class AssistantCoordinator:
                             from jarvis.assistant_source_bridge import agenda_line_trial
                             sample['agenda_test']=agenda_line_trial()
                     return
+            proposals = self.owner.policy.data.get('improvement_proposals')
+            if proposals is False:
+                return
             for scope in store.review_scopes(now):
                 evidence, options = investigation_options(store.problem_history(scope, now))
                 if not options:
@@ -984,9 +1011,12 @@ class AssistantCoordinator:
                 store.note_investigation(scope, now, evidence)
                 selected = await self.inference(choose_investigation, owner=self.owner,
                                                 provider=self.provider, options=options)
-                if selected in options and investigation_idle(self.owner):
-                    current, _ = investigation_options(store.problem_history(scope, self.performance.wall()))
-                    if current == evidence:
+                if (selected in options and not self.active and investigation_idle(self.owner)
+                        and self.owner.policy.data.get('improvement_proposals') is proposals):
+                    current, checked = investigation_options(store.problem_history(scope, self.performance.wall()))
+                    if current == evidence and checked.get(selected) == options[selected]:
+                        if proposals is True and (trial := improvement_proposal(current, checked, selected)):
+                            selected += '#' + trial[0]
                         store.note_investigation(scope, now, evidence, selected)
                 return
         except Exception as exc:

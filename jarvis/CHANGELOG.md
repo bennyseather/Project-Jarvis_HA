@@ -1,3 +1,7 @@
+## 0.45.228
+
+- Review repeated signals separately and offer scoped improvement trials with risk and rollback guidance.
+
 ## 0.45.227
 
 - Give Assist priority over background model calls, reduce dated packing latency, check repair evidence before review and retain every supplied equipment item.

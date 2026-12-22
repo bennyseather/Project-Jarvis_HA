@@ -2217,12 +2217,17 @@ class SourceTools:
             if history.store and not stats.get('incomplete') and getattr(
                     getattr(self.container,'proactive_manager',None),'policy',None) and self.container.proactive_manager.policy.enabled:
                 import sqlite3
-                from jarvis.assistant_runtime import investigation_options
+                from jarvis.assistant_runtime import improvement_proposal, investigation_options
                 try:
                     evidence, options = investigation_options(history.store.problem_history(scope,history.wall()))
-                    key = history.store.investigation(scope,evidence)
-                    if key in options:
+                    key, receipt = history.store.investigation(scope,evidence,with_receipt=True)
+                    proposals = coordinator.owner.policy.data.get('improvement_proposals')
+                    if key in options and proposals is not False:
                         stats['automatic_review'] = options[key]
+                        if proposals is True and receipt:
+                            trial = improvement_proposal(evidence, options, key)
+                            if trial and trial[0] == receipt:
+                                stats['automatic_review'] += ' ' + trial[1]
                 except sqlite3.Error:
                     stats['incomplete'] = True
             facts=dict(scope='review_performance',evaluation=stats,trials=improvement_trials(stats))
