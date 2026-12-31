@@ -1,3 +1,7 @@
+## 0.45.230
+
+- Include every outstanding preparation group in weekly summaries when the usual smart reply is unavailable. Recheck an active, approved startup interval without requesting the same proposal again. Distinguish standby from actual activation when checking startup reports.
+
 ## 0.45.229
 
 - Keep unfinished instructions separate from kit, allow one isolated repair revision and record owner decisions for independent review.

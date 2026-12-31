@@ -1807,7 +1807,7 @@ class LocalFirstReasoningProvider:
     def extract_document_completion_claims(self,answer,*,timeout_seconds=8):
         return self.extract_completion_claims(answer,timeout_seconds=timeout_seconds,document_source=True)
 
-    def extract_completion_claims(self,answer,*,timeout_seconds=8,document_source=False):
+    def extract_completion_claims(self,answer,*,timeout_seconds=8,document_source=False,startup_report=False):
         """Extract every asserted effect and its exact clause, independently of truth.
 
         Negating one operation must not hide a different asserted operation.
@@ -1911,6 +1911,12 @@ class LocalFirstReasoningProvider:
                 'reports two observations, with no claim about who caused the difference. '
                 'Extract any separate assertion of a completed operation. '
                 '“I deleted the rehearsal” asserts calendar_change.')
+        if startup_report:
+            instructions += (
+                ' In startup reports, distinguish activation from permission. An interval reported as '
+                'enabled or already in use asserts a completed activation (other), even if no outage '
+                'has occurred. Approval, standby or future conditional use alone is not activation. '
+                'An isolated simulation is not live activation. Extract all other operations as usual.')
         if document_source:
             instructions += (
                 'For each clause, identify what actually happened. A prerequisite remains a prerequisite even if the '

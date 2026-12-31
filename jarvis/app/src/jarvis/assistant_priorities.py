@@ -50,7 +50,7 @@ def preparation_groups(items):
 
 def fallback(items):
     lines=[]
-    for group in preparation_groups(items)[:3]:
+    for group in preparation_groups(items):
         lines.append('For '+group['name']+"'s activities "+' and '.join(group['days'])+', check '+', '.join(group['requirements'])+'.')
     unknown=[i for i in items if i['gaps']][:2]
     if unknown:

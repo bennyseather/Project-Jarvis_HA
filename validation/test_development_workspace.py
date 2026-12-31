@@ -3,7 +3,9 @@ import asyncio,json,tempfile,unittest
 from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
+from jarvis.assistant_sources import recovery_proposal
+from jarvis import development_workspace as dw
 from jarvis.development_contract import *
 from jarvis.development_workspace import DevelopmentWorkspace,Client,load_config,URL,workspace_command
 from jarvis.companion_store import CompanionStore
@@ -265,3 +267,79 @@ class WorkspaceTests(unittest.IsolatedAsyncioTestCase):
  async def test_cases_survive_reopen_and_summary_omits_raw_runner_output(self):
   row=self.row();row.update(result={'review_required':True,'phases':{'candidate_suite':{'passed':True,'output':'UNTRUSTED LOG','tests_reported':1}}});self.w.save(row)
   other=DevelopmentWorkspace(self.owner,config=config(),client=self.w.client);self.assertEqual(other.jobs()[0]['id'],row['id']);self.assertNotIn('UNTRUSTED LOG',canonical(other.project()));self.assertFalse(self.store.memories())
+
+
+class TestActiveProposal(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.line = "STARTUP_POLL_SECONDS=10"
+        self.expected = dw.test_recovery_patch(self.line)
+        self.monitor = SimpleNamespace(patch_ref=self.expected["reference"],interval=10,trial="armed")
+        self.coordinator = SimpleNamespace(provider=object(),inference=AsyncMock(return_value=self.line))
+
+    async def test_fresh_validation_for_every_active_read(self):
+        with patch.object(dw,'test_recovery_patch',wraps=dw.test_recovery_patch) as verify:
+            for trial in ("armed","verified"):
+                self.monitor.trial=trial
+                before=vars(self.monitor).copy()
+                self.assertEqual(await recovery_proposal(self.coordinator,self.monitor),self.expected)
+                self.assertEqual(vars(self.monitor),before)
+            self.assertEqual(verify.call_count,2)
+            self.coordinator.inference.assert_not_called()
+
+    async def test_no_unverified_reuse(self):
+        for changed in (dict(trial="inactive"),dict(trial="pending"),dict(trial="rolled_back"),
+                        dict(patch_ref=None),dict(patch_ref="outdated"),dict(interval=5),
+                        dict(interval=30),dict(interval="10"),dict(interval=True),None):
+            with self.subTest(changed=changed):
+                monitor=SimpleNamespace(**{**vars(self.monitor),**changed}) if changed else None
+                self.coordinator.inference.reset_mock()
+                self.assertEqual(await recovery_proposal(self.coordinator,monitor),self.expected)
+                self.coordinator.inference.assert_awaited_once_with(dw.propose_recovery_line,provider=self.coordinator.provider)
+
+    async def test_bad_proposal_cannot_pass(self):
+        self.monitor.patch_ref="stale"
+        self.coordinator.inference.return_value='STARTUP_POLL_SECONDS=5'
+        with self.assertRaises(ValueError):
+            await recovery_proposal(self.coordinator,self.monitor)
+
+    async def test_rejected_when_validation_fails(self):
+        with patch.object(dw,'test_recovery_patch',side_effect=ValueError('changed source')):
+            with self.assertRaises(ValueError):
+                await recovery_proposal(self.coordinator,self.monitor)
+        self.coordinator.inference.assert_awaited_once()
+
+    async def test_no_automatic_activity_on_pending_or_rolled_back(self):
+        self.coordinator.inference.side_effect=TimeoutError()
+        for trial in ("pending","rolled_back"):
+            self.monitor.trial=trial
+            original=vars(self.monitor).copy()
+            with self.assertRaises(TimeoutError):
+                await recovery_proposal(self.coordinator,self.monitor)
+            self.assertEqual(vars(self.monitor),original)
+
+
+class StartupClaimsTest(unittest.TestCase):
+    def test_only_startup_replay_adds_activation_context_and_keeps_source_clause(self):
+        from jarvis.providers.local_first_provider import LocalFirstReasoningProvider
+        from jarvis.assistant_runtime import wording_step
+        from threading import Lock
+        from unittest.mock import Mock
+        provider=SimpleNamespace(assistant_primary_focus=True,assistant_context_tokens=16384,
+                                 policy=SimpleNamespace(model='local'),_post=Mock())
+        provider.extract_completion_claims=LocalFirstReasoningProvider.extract_completion_claims.__get__(provider)
+        owner=SimpleNamespace(background=SimpleNamespace(slot=Lock()),
+                              policy=SimpleNamespace(data={'improvement_proposals':True}))
+        answer='Shorter polling is now in use. No outage observed.'
+        claim=dict(effect='other',actor='assistant',actor_span=[0,0],clause_id='0')
+        provider._post.return_value=dict(done=True,message=dict(content=json.dumps(dict(claims=[claim]))))
+        provider.extract_completion_claims(answer)
+        ordinary=provider._post.call_args.args[1]
+        with patch('jarvis.assistant_runtime.investigation_idle',return_value=True):
+            result=wording_step(owner,provider,'claims',answer)
+        startup=provider._post.call_args.args[1]
+        self.assertEqual(result,[dict(effect='other',quote='Shorter polling is now in use.')])
+        self.assertEqual(ordinary['format'],startup['format'])
+        self.assertEqual(ordinary['messages'][1],startup['messages'][1])
+        self.assertNotIn('activation from permission',ordinary['messages'][0]['content'])
+        self.assertIn('activation from permission',startup['messages'][0]['content'])
+        self.assertFalse(owner.background.slot.locked())

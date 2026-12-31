@@ -282,7 +282,7 @@ def wording_step(owner, provider, phase, text):
     try:
         if not investigation_idle(owner) or not owner.policy.data.get('improvement_proposals'):return None
         if phase=='claims':
-            return provider.extract_completion_claims(answer=text,timeout_seconds=4)
+            return provider.extract_completion_claims(answer=text,timeout_seconds=4,startup_report=True)
         if phase=='draft':
             prompt=('Rewrite the failed_branch in your own words. The shorter interval has prior approval '
                     'but is NOT active. The service has not yet had a qualifying outage. State these facts, '
@@ -2573,13 +2573,20 @@ class AssistantCoordinator:
         await self.review_current_outcome(args,state)
         receipts=[state.get(h,'receipt') for h in args['receipt_handles']]
         extractor=getattr(self.provider,'extract_completion_claims',None)
+        context={}
         if any(state.evidence_reads.get(handle,{}).get('tool')=='docs_read'
                 and state.get(handle,'evidence')['status']=='ok' for handle in args['evidence_handles']):
             extractor=getattr(self.provider,'extract_document_completion_claims',extractor)
+        elif state.turn.get('home_check')=='test_startup_patch' and any(
+                row.get('tool')=='home_read' and row.get('status')=='ok'
+                and (row.get('data') or {}).get('scope')=='test_startup_patch'
+                and (row.get('data') or {}).get('trial')=='armed'
+                for row in state.turn.get('outcome_observations',[])):
+            context['startup_report']=True
         claims=[]
         if callable(extractor):
             begun=time.monotonic()
-            try:claims=await self.inference(extractor,answer=args['answer'],timeout_seconds=12)
+            try:claims=await self.inference(extractor,answer=args['answer'],timeout_seconds=12,**context)
             except asyncio.CancelledError:raise
             except Exception as exc:
                 state.last_trace.append({'completion_claim_check':'unavailable','seconds':round(time.monotonic()-begun,4),'error':type(exc).__name__})

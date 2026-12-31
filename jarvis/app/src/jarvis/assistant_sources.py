@@ -2188,14 +2188,12 @@ class SourceTools:
                 return result(facts,sources=[self.source('local_performance',digest(facts))])
             patch=None
             if state.turn['home_check']=='test_startup_patch':
-                from jarvis.development_workspace import propose_recovery_line,test_recovery_patch
                 policy=getattr(coordinator.provider,'policy',None)
                 if (not policy or policy.model!='qwen3.5:9b-q4_K_M' or policy.context_tokens!=16384
                         or policy.fallback_to_openai or policy.assistant_profile!='qwen9b_primary_v10'):
                     raise ToolError('local_model_required','The approved local model is required.',status='unavailable')
                 try:
-                    line=await coordinator.inference(propose_recovery_line,provider=coordinator.provider)
-                    patch=test_recovery_patch(line)
+                    patch=await recovery_proposal(coordinator,monitor)
                 except (ValueError,KeyError,OSError,SyntaxError,AttributeError):
                     pass
                 self.require_household()
@@ -2873,3 +2871,18 @@ class SourceTools:
         return result(out,status='ok' if fits else 'partial',coverage={
             'qualification':'The service times were not shifted. A late or already departed itinerary '
                 'does not provide a recommended departure; query another dated itinerary.'})
+
+
+async def recovery_proposal(coordinator, monitor):
+    """Re-test the currently approved edit. Only a fresh exact match can be reused."""
+    from jarvis.development_workspace import propose_recovery_line, test_recovery_patch
+    if (monitor is not None and monitor.trial in ('armed','verified')
+            and monitor.patch_ref and type(monitor.interval) is int):
+        try:
+            active=test_recovery_patch(f'STARTUP_POLL_SECONDS={monitor.interval}')
+        except ValueError:
+            active=None
+        if active and active['reference']==monitor.patch_ref and active['interval']==monitor.interval:
+            return active
+    line=await coordinator.inference(propose_recovery_line,provider=coordinator.provider)
+    return test_recovery_patch(line)

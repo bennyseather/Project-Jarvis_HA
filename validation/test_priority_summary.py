@@ -84,4 +84,19 @@ class PriorityTests(unittest.IsolatedAsyncioTestCase):
   with patch('jarvis.assistant_priorities.local_json',return_value={'answer':'Confirm the venue.','item_ids':['unknown'],'memory_ids':[]}):answer,model=await compose(self.a,'What should the household prepare this week?',[known,unknown])
   self.assertFalse(model);self.assertIn('instrument',answer);self.assertIn('sheet music',answer)
 
+class Report(unittest.TestCase):
+    def test_report(self):
+        name='Sam'
+        activities=[('Monday', 'map'), ('Tuesday', 'helmet'), ('Wednesday', 'towel'), ('Thursday', 'badge')]
+        items=[dict(id=day,title=day,person=name.lower(),name=name,gaps=[],
+                    checklist=[dict(text=label,kind='equipment',ready=False)],
+                    followthrough=dict(day_label=day,reported_ready=[],remaining=[label],next_actions=['Check '+label]))
+               for day,label in activities]
+        text=fallback(items)
+        actual=[item for day,item in activities if item in text]
+        self.assertEqual(actual,['map', 'helmet', 'towel', 'badge'],'reported_omission_reproduced' if actual==['map', 'helmet', 'towel'] else 'unexpected_behavior')
+        for day,label in activities:
+            self.assertEqual(text.count(label),1)
+            self.assertTrue(any(name in sentence and day in sentence and label in sentence for sentence in text.split('.')))
+
 if __name__=='__main__':unittest.main()
