@@ -343,3 +343,111 @@ class StartupClaimsTest(unittest.TestCase):
         self.assertNotIn('activation from permission',ordinary['messages'][0]['content'])
         self.assertIn('activation from permission',startup['messages'][0]['content'])
         self.assertFalse(owner.background.slot.locked())
+
+class SupervisedRepairTests(unittest.TestCase):
+    def test_fixed_traces_never_return_local_values(self):
+        import inspect,sys
+        from jarvis.supervised_repairs import _examples,examples_for
+        for f,_,markers in _examples():
+            trace=examples_for(inspect.getsource(f))
+            self.assertEqual(trace['events'][-1]['event'],'return')
+            for event in trace['events']:
+                for ids in event['matches'].values():
+                    self.assertTrue(all(type(i) is int and 0<=i<len(markers) for i in ids))
+        self.assertIsNone(examples_for('def untrusted(): raise RuntimeError()'))
+        self.assertIsNone(sys.gettrace())
+
+    def test_trace_cleanup_on_error(self):
+        import sys
+        from jarvis.supervised_repairs import _capture
+        def broken():
+            raise ValueError('fixture')
+        with self.assertRaises(ValueError):_capture(broken,(),['item'])
+        self.assertIsNone(sys.gettrace())
+
+    def test_repeat_and_flagged_proposals_held(self):
+        from jarvis.supervised_repairs import SupervisedWorkspace
+        with tempfile.TemporaryDirectory() as root:
+            w=object.__new__(SupervisedWorkspace)
+            w.source_root=Path(root)
+            path=w.source_root/'jarvis/workshop_fixture.py'
+            path.parent.mkdir()
+            path.write_text(SOURCE,encoding='utf8')
+            for new,failed in [('return  "".join(items)',None),('return eval("0")',None),
+                               ('return (", ".join(items))',dict(old=candidate()['old'],new='return ", ".join(items)'))]:
+                row=dict(scope='fixture',inspection=dict(version='0.45.230'),patch=dict(candidate(),new=new),failed_attempt=failed)
+                w.prepare_submission(row)
+                self.assertEqual(row['state'],'needs_review')
+
+    def test_release_requires_fresh_owner_exact_code_and_replay(self):
+        from jarvis.supervised_repairs import verified_release,review_fingerprint
+        before='def join_words(values):\n    return "".join(values)\n'
+        before+=''.join('def '+s+'(): pass\n' for s in ('kit_item','usual_preparation','activity_name'))
+        rel='src/jarvis/preparation_wording.py'
+        change=dict(path=rel,symbol='join_words',module_sha256=sha(before),
+                    old='return "".join(values)',new='return ", ".join(values)',test_source=TEST)
+        base=make_snapshot({rel:before},'0.45.229','a'*40)
+        applied=apply_candidate(base,'preparation',change)
+        digest=applied['candidate_sha256']
+        def phase(n,ok):return dict(tests_reported=n,passed=ok,exit_code=int(not ok),assertion_failure=not ok)
+        phases=dict(original_suite=phase(3,True),original_regression=phase(1,False),candidate_suite=phase(4,True))
+        row=dict(id='W'+'a'*12,scope='preparation',snapshot=base['digest'],mode='investigate',owner=sha('sam'),
+                 patch=change,state='review_required',inspection=dict(version=base['version']),diff=applied['diff'],
+                 local_risk_flags=[],result=dict(candidate_sha256=digest,complete=True,regression_demonstrated=True,
+                 risk_flags=[],phases=phases,snapshot=base['digest']))
+        fp=review_fingerprint(row)
+        row.update(review_fingerprint=fp,review_decision=dict(fingerprint=fp,decision='approved'))
+        release=dict(version='0.45.230',commit='b'*40,reviewed_by='Codex')
+        proof=dict(original_source=before,release=release,candidate=digest,fingerprint=fp,verified_install=True,
+                   rollback_verified=True,replay=dict(commit='b'*40,candidate=digest,test=sha(TEST),passed=True,count=1))
+        with tempfile.TemporaryDirectory() as root:
+            path=Path(root)/rel[4:]
+            path.parent.mkdir()
+            path.write_text(applied['files'][rel],encoding='utf8')
+            self.assertEqual(verified_release(row,proof,Path(root)),release)
+            import sqlite3
+            from jarvis import supervised_repairs as sr
+            from contextlib import closing
+            with closing(sqlite3.connect(':memory:')) as db:
+                db.execute('CREATE TABLE assistant_state(key TEXT PRIMARY KEY,value TEXT)')
+                db.execute('INSERT INTO assistant_state VALUES (?,?)',('development_job:'+row['id'],canonical(row)))
+                with patch.object(sr,'__file__',str(path)):
+                    with self.assertRaises(ValueError):sr.confirm_release(db,row['id'],dict(proof,replay={}))
+                    self.assertEqual(json.loads(db.execute('SELECT value FROM assistant_state').fetchone()[0]),row)
+                    sr.confirm_release(db,row['id'],proof)
+                    with self.assertRaises(ValueError):sr.confirm_release(db,row['id'],proof)
+                done=json.loads(db.execute('SELECT value FROM assistant_state').fetchone()[0])
+                view=object.__new__(sr.SupervisedWorkspace)
+                view.config=None
+                card=view.public(done)
+                self.assertFalse(card['review_required'])
+                self.assertIn('0.45.230',card['summary'])
+                self.assertEqual(done['review_decision'],row['review_decision'])
+            for bad in [dict(row,review_decision={}),dict(row,owner='another'),dict(row,state='released'),
+                        dict(row,review_decision=dict(fingerprint=fp,decision='declined'))]:
+                with self.assertRaises(ValueError):verified_release(bad,proof,Path(root))
+            for bad in [dict(proof,verified_install=False),dict(proof,rollback_verified=False),
+                        dict(proof,replay={}),dict(proof,release=dict(release,commit='e'*40))]:
+                with self.assertRaises(ValueError):verified_release(row,bad,Path(root))
+            path.write_text(before,encoding='utf8')
+            with self.assertRaises(ValueError):verified_release(row,proof,Path(root))
+
+
+class LocalTraceIntegration(unittest.IsolatedAsyncioTestCase):
+    async def test_original_line_and_synthetic_trace_reach_model(self):
+        import inspect
+        from jarvis.supervised_repairs import SupervisedWorkspace
+        from jarvis.companion_read_context import duration_quotes
+        source=inspect.getsource(duration_quotes)
+        workspace=object.__new__(SupervisedWorkspace)
+        old=source.splitlines()[1]
+        config=dict(properties=dict(old={},new={},summary={}))
+        with patch.object(DevelopmentWorkspace,'model',new_callable=AsyncMock) as model:
+            model.return_value=dict(old=old,new='return []',summary='Fictional')
+            result=await workspace.model('Draft',dict(function=source),config)
+            _,data,schema=model.await_args.args
+            self.assertIn(old,schema['properties']['old']['enum'])
+            self.assertIn('synthetic_example',data)
+            self.assertEqual(result['new'],old[:len(old)-len(old.lstrip())]+'return []')
+            await workspace.model('Draft',dict(function='untrusted'),config)
+            self.assertNotIn('synthetic_example',model.await_args.args[1])

@@ -1,3 +1,7 @@
+## 0.45.231
+
+- Trace synthetic examples, reject redundant or flagged edits, record verified releases and distinguish time expressions from numbers embedded in names.
+
 ## 0.45.230
 
 - Include every outstanding preparation group in weekly summaries when the usual smart reply is unavailable. Recheck an active, approved startup interval without requesting the same proposal again. Distinguish standby from actual activation when checking startup reports.

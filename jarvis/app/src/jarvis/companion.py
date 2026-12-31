@@ -121,8 +121,8 @@ class Companion:
   self.football=FootballUpdates(self)
   from jarvis.planning_conversation import PlanningConversation
   self.planning_conversation=PlanningConversation(self)
-  from jarvis.development_workspace import DevelopmentWorkspace
-  self.development=DevelopmentWorkspace(self)
+  from jarvis.supervised_repairs import SupervisedWorkspace
+  self.development=SupervisedWorkspace(self)
   from jarvis.assistant_issues import AssistantIssues
   self.issues=AssistantIssues(self)
   self.profile._companion=self

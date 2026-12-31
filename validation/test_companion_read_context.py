@@ -8,7 +8,20 @@ from jarvis.companion_store import CompanionStore
 from jarvis.companion_context import current_observations
 from jarvis.calendar_context import calendar_scope
 from jarvis.household_speaker import speaker_scope
+
 from jarvis.companion_read_context import ReadDialogue,duration_quotes
+class TestDurationBoundaries(unittest.TestCase):
+    def test_report(self):
+        found=duration_quotes('Can I fit 20 minutes at Gym24Hours?')
+        self.assertEqual(found,['20 minutes'],'reported_duration_reproduced' if found==['20 minutes','24Hours'] else 'unexpected')
+
+    def test_additional_boundaries(self):
+        self.assertEqual(duration_quotes('Visit Studio30min or Room17hours'),[])
+        self.assertEqual(duration_quotes('Run (35 minutes), then 2-hour class'),['35 minutes','2-hour'])
+        self.assertEqual(duration_quotes('1.5 hours at Place2mins'),['1.5 hours'])
+        self.assertEqual(duration_quotes('45min and half an hour'),['45min','half an hour'])
+        self.assertEqual(duration_quotes('12345 minutes or 1.234 hours'),[])
+
 from jarvis.calendar_insights import duration_minutes
 from test_planning_preparation_bundle import profile
 from test_companion_coordinator import POLICY,NOW

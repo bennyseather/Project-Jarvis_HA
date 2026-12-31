@@ -85,7 +85,7 @@ SCHEMA={'type':'object','properties':{
  'required':['intent','subjects','date_quote','purpose','window','between','duration_quote'],'additionalProperties':False}
 
 def duration_quotes(text):
- return [m.group() for m in re.finditer(r'(?<![\d.])\d{1,3}(?:\.\d{1,2})?[ -]?(?:minutes?|mins?|hours?)\b|\b(?:half an hour|a half hour|a quarter of an hour)\b',text,re.I)]
+ return [m.group() for m in re.finditer(r'(?<![\d.])\b\d{1,3}(?:\.\d{1,2})?[ -]?(?:minutes?|mins?|hours?)\b|\b(?:half an hour|a half hour|a quarter of an hour)\b',text,re.I)]
 
 def preparation_goals(text):
  """Narrow clear question words; other wording remains for Qwen to interpret."""
