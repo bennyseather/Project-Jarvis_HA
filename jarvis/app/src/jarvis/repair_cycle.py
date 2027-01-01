@@ -35,15 +35,22 @@ def observations():
     return [(task, expected, fn(*args)) for task, expected, fn, args in probes()]
 
 
+def fixed_source(expected,fn,args):
+    return ('import unittest\n'
+            f'from {fn.__module__} import {fn.__name__}\n'
+            'class RepeatedCheck(unittest.TestCase):\n'
+            '    def test_original_example(self):\n'
+            f'        self.assertEqual({fn.__name__}(*{args!r}), {expected!r})\n')
+
+
 def regression(key):
+    if key.startswith('{'):
+        from jarvis.repair_examples import test_source, unpack
+        return test_source(unpack(key))
     for task, expected, fn, args in probes():
         actual = fn(*args)
         if actual != expected and sha(canonical((task, expected, actual))) == key:
-            return ('import unittest\n'
-                    f'from {fn.__module__} import {fn.__name__}\n'
-                    'class RepeatedCheck(unittest.TestCase):\n'
-                    '    def test_original_example(self):\n'
-                    f'        self.assertEqual({fn.__name__}(*{args!r}), {expected!r})\n')
+            return fixed_source(expected,fn,args)
     raise ValueError('The fictional failure is no longer reproducible')
 
 
@@ -106,14 +113,32 @@ class Discovery:
         if not binding:
             return
         generation = getattr(owner, 'assist_generation', 0)
+        from jarvis.repair_examples import check_releases, explore, journal, write
         samples = observations()
+        rows = w.jobs()
+        history = journal(w,binding)
+        ready = history.get('healthy',False)
+        check_releases(rows,binding,history,owner.now().timestamp())
+        if not early:
+            history['healthy'] = all(e==a for _,e,a in samples)
+        write(w,history)
         self.monitor.save_scan(samples, 'recurring' if early else 'scheduled')
         failures = {sha(canonical(row)): row for row in samples if row[1] != row[2]}
         self.last_failures = {k:self.last_failures.get(k, now) for k in failures}
         repeated = sorted(k for k in self.previous.intersection(failures)
                           if now-self.last_failures[k] >= 900)
         self.previous = set(failures)
-        if not repeated or not available(w.jobs(), binding):
+        if not available(rows, binding):
+            return
+        if not failures:
+            def current():
+                return (not w.closed and not busy(owner) and generation==getattr(owner,'assist_generation',0)
+                        and binding==self.binding() and available(w.jobs(),binding))
+            result=await explore(w,binding,self.monitor.evidence(),not early,ready,current)
+            if result and current():
+                self.open_case(binding,*result)
+            return
+        if not repeated:
             return
         choices = {str(i): failures[k] for i, k in enumerate(repeated)}
         selection = await w.model(
@@ -130,13 +155,24 @@ class Discovery:
                 or binding != self.binding() or not available(w.jobs(), binding)):
             return
         sample = choices[selection['example']]
-        problem = 'Repeated fictional check. Task, expected and actual outcomes: '+canonical(sample)
-        if len(problem) > 600:
+        self.open_case(binding,sha(canonical(sample)),sample,selection['scope'])
+
+    def open_case(self,binding,key,sample,scope):
+        w=self.workspace
+        problem='Repeated fictional check. Task, expected and actual outcomes: '+canonical(sample)
+        if key.startswith('{'):
+            from jarvis.repair_examples import unpack, journal, write
+            origin=unpack(key)['origin']
+            label='Proposed capability' if origin=='opportunity' else 'Recurring signal investigation'
+            problem=label+'. Fictional task, expected and actual outcomes: '+canonical(sample)+' #'+sha(key)
+            data=journal(w,binding)
+            data['status']=label+' reproduced twice. Isolated review only.'
+            write(w,data)
+        if len(problem)>600:
             return
-        w.save(dict(id='W'+secrets.token_hex(6), owner=binding['owner'], scope=selection['scope'],
-                    problem=problem, mode='investigate', state='selecting', created_at=stamp(owner.now()),
-                    snapshot=binding['snapshot'], attempts=0, revision_budget=1,
-                    discovery=sha(canonical(sample))))
+        w.save(dict(id='W'+secrets.token_hex(6), owner=binding['owner'], scope=scope,
+                    problem=problem, mode='investigate', state='selecting', created_at=stamp(w.owner.now()),
+                    snapshot=binding['snapshot'], attempts=0, revision_budget=1, discovery=key))
 
 
 def busy(owner):
@@ -249,6 +285,10 @@ def review_bundle(row, source_root):
     edit, inspection = row['patch'], row['inspection']
     if row.get('discovery') and edit['test_source'] != regression(row['discovery']):
         raise ValueError('Original check changed')
+    if row.get('discovery','').startswith('{'):
+        from jarvis.repair_examples import matches, unpack
+        if not matches(row,unpack(row['discovery'])):
+            raise ValueError('Changed example target')
     path = edit['path']
     version = inspection['version']
     if (path not in SCOPES[row['scope']]['files'] or inspection['snapshot'] != row['snapshot']

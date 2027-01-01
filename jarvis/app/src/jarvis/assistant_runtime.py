@@ -921,7 +921,8 @@ class AssistantCoordinator:
             self.performance.record(row['owner'],started,row['result_status'],stages)
             discovery = getattr(getattr(self.owner,'development',None),'discovery',None)
             if discovery is not None:
-                discovery.monitor.record(access.actor, time.monotonic()-started, row['result_status'], stages)
+                discovery.monitor.record(access.actor, time.monotonic()-started, row['result_status'], stages,
+                                         getattr(state, 'last_trace', ()))
         return out
 
     async def wait_work(self,work_id,key,source,*,timeout_seconds=25):

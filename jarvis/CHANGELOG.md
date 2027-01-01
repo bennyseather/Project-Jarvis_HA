@@ -1,3 +1,7 @@
+## 0.45.234
+
+- Design isolated examples, propose missing capabilities, and monitor approved repairs for regressions.
+
 ## 0.45.233
 
 - Show self-checks and verified proposals to the owner. Recheck repeated Assist errors with fictional examples.

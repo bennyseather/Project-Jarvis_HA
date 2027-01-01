@@ -135,8 +135,25 @@ class SupervisedWorkspace(DevelopmentWorkspace):
         monitor = self.discovery.monitor.view(actor, self.discovery.binding())
         if monitor is not None:
             result['monitor'] = monitor
+            from jarvis.repair_examples import journal
+            history=journal(self,self.discovery.binding())
+            result['mode']+=' '+history.get('status','')
+            watch=history.get('replays',{})
+        else:
+            watch={}
         for row in rows[:32]:
             card = self.public(row)
+            if watch and row['state']=='released':
+                status=watch.get(review_fingerprint(row),{}).get('status')
+                if status:
+                    message={'passed':'Installed example passed again.',
+                             'unverified':'Installed example could not be verified.',
+                             'recheck':'Installed example failed. Awaiting a second check.',
+                             'rollback_review':'Repeated regression. Review rollback before further changes.'}[status]
+                    card['test_summary'].append(message)
+                    if status!='passed':
+                        card['summary']=message
+                        result['mode']+=' '+message
             result['cases'].append(card)
             if (not row.get('discovery') or row.get('diagnostic')
                     or row.get('snapshot') != self.config['snapshot']):
@@ -191,10 +208,21 @@ class SupervisedWorkspace(DevelopmentWorkspace):
         lines = context['function'].splitlines()
         numbers = [i for i,s in enumerate(lines,1) if s in choices]
         from jarvis.repair_cycle import observations
-        task, expected, actual = next(row for row in observations()
-                                     if sha(canonical(row)) == context['fictional_check'] and row[1]!=row[2])
+        key=context['fictional_check']
+        if key.startswith('{'):
+            from jarvis.repair_examples import unpack, evaluate
+            task,expected,actual=evaluate(unpack(key))
+        else:
+            task, expected, actual = next(row for row in observations()
+                                         if sha(canonical(row)) == key and row[1]!=row[2])
         data = dict(task=task, expected=expected, actual=actual, selected_function=dict(enumerate(lines,1)),
                     previous=context.get('previous_test_outcomes', []))
+        if key.startswith('{') and unpack(key)['origin']=='opportunity':
+            from jarvis.repair_examples import test_source, SPOKEN
+            data['goal']=('Support all spoken forms '+canonical(SPOKEN)+' verbatim regardless of case. Preserve all existing matches and exclusions.'
+                          if unpack(key)['symbol']=='duration_quotes' else
+                          'Accept imported supplies. Trim surrounding spaces and ignore blank entries, preserving order and duplicates.')
+            data['contract']=test_source(unpack(key))
         if 'failed_attempt' in context:
             data['rejected_edit'] = {k:context['failed_attempt'][k] for k in ('old','new')}
         role = ('You are the sole developer. Independently repair the reproduced defect in this '
@@ -210,6 +238,25 @@ class SupervisedWorkspace(DevelopmentWorkspace):
             number = numbers[0]
         old = lines[number-1]
         data['your_selection'] = dict(line=number, original=old)
+        if key.startswith('{') and len(old)>100:
+            # Edit a string literal as data. Keep Python quoting and surrounding code intact.
+            literals=[n for n in ast.walk(ast.parse(old.strip())) if isinstance(n,ast.Constant)
+                      and isinstance(n.value,str) and len(n.value)>80]
+            if len(literals)==1:
+                token=literals[0]
+                original=ast.get_source_segment(old.strip(),token)
+                data['literal']=token.value
+                edit=await super().model(role+'Edit only the content of literal. Choose an exact small unique '
+                    'fragment of that content and replace it. Do not include Python quotes, prefixes or surrounding code. '
+                    'Preserve unrelated alternatives. Include the change and remaining risk in summary.',data,
+                    object_schema(dict(summary=dict(type='string'),fragment=dict(type='string'),replacement=dict(type='string'))))
+                fragment=edit['fragment']
+                replacement=edit['replacement']
+                if (not fragment.strip() or token.value.count(fragment)!=1 or not replacement.strip()
+                        or len(replacement.splitlines())!=1 or old.count(original)!=1):
+                    raise ValueError('Invalid fragment')
+                changed=token.value.replace(fragment,replacement,1)
+                return dict(old=old,new=old.replace(original,repr(changed),1),summary=edit['summary'])
         edit = await super().model(role+'Identify what is missing or incorrect by comparing actual with '
             'expected. Return exactly one nonempty Python source line replacing your_selection.original. '
             'Every other line stays unchanged. No markdown, comments or line numbers. '
@@ -225,7 +272,7 @@ class SupervisedWorkspace(DevelopmentWorkspace):
     async def model(self, prompt, data, schema):
         if 'old' in schema.get('properties', {}) and 'function' in data:
             sample = await asyncio.to_thread(examples_for, data['function'])
-            if sample:
+            if sample or data.get('fictional_check','').startswith('{'):
                 source = data['function']
                 first = ast.parse(textwrap.dedent(source)).body[0].body[0].lineno
                 choices = [s for s in source.splitlines()[first-1:] if s.strip() and source.count(s)==1]
@@ -257,6 +304,10 @@ class SupervisedWorkspace(DevelopmentWorkspace):
         if row['local_risk_flags']:
             row['state'] = 'needs_review'
             return
+        if row.get('discovery','').startswith('{'):
+            from jarvis.repair_examples import matches, unpack
+            if not matches(row,unpack(row['discovery'])):
+                raise ValueError('Mismatched test and change')
         change = row['patch']
         source = (self.source_root/change['path'].removeprefix('src/')).read_text(encoding='utf8')
         def syntax(before, after):

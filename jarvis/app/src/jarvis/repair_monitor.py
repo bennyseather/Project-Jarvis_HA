@@ -31,7 +31,7 @@ class RepairMonitor:
             self.recent.popleft()
         return {key: sum(key in flags for _,flags in self.recent) for key in SIGNALS}
 
-    def record(self, actor, seconds, status, stages):
+    def record(self, actor, seconds, status, stages, trace=()):
         # Invoked after a scoped foreground request. Do no I/O on the answer path.
         if (not self.binding or not actor or not self.workspace.enabled
                 or self.binding['owner'] != sha(actor)
@@ -46,10 +46,20 @@ class RepairMonitor:
             flags.add('unsuccessful')
         now = self.workspace.owner.clock()
         before = self._counts(now)
+        if flags:
+            from jarvis.repair_examples import TOOLS
+            flags.update(event['tool'] for event in (trace or ()) if isinstance(event,dict)
+                         and event.get('tool') in TOOLS)
         self.recent.append((now, flags))
         after = self._counts(now)
-        if any(before[k] < 2 <= after[k] for k in flags):
+        if any(before[k] < 2 <= after[k] for k in SIGNALS):
             self.trigger = True
+
+    def evidence(self):
+        from jarvis.repair_examples import TOOLS
+        counts=self._counts(self.workspace.owner.clock())
+        counts.update({name:sum(name in flags for _,flags in self.recent) for name in TOOLS})
+        return {k:v for k,v in counts.items() if v>=2}
 
     def save_scan(self, samples, reason):
         if not self.binding:

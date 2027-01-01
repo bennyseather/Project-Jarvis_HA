@@ -1,5 +1,5 @@
 name: "Project Jarvis"
-version: "0.45.233"
+version: "0.45.234"
 slug: "jarvis"
 description: "Project Jarvis Home Assistant companion"
 arch: [amd64, aarch64]

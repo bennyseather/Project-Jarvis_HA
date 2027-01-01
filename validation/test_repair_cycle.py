@@ -244,5 +244,112 @@ class CycleTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ValueError):self.w.bundle(bad)
 
 
+
+    def advance(self,seconds=901):
+        from datetime import timedelta
+        self.clock+=seconds
+        self.owner.now=lambda:NOW+timedelta(seconds=self.clock)
+
+    async def test_recurring_example_uses_only_safe_counts_and_rate_limit(self):
+        self.command()
+        self.samples.return_value=[('fixed',1,1)]*5
+        await self.scan()
+        for i in range(2):
+            self.scanner.monitor.record('owner',6,'error',{},[dict(tool='calendar_lookup',question='private-example'),
+                                                               dict(tool='private-example')])
+        self.w.model.side_effect=[dict(symbol='phase_line'),dict(phase='original_regression',count=0,result='assertion')]
+        await self.w.idle_check()
+        self.assertEqual(self.w.model.await_count,2)
+        self.assertEqual(self.w.model.await_args_list[0].args[1]['recent_aggregate'],
+                         dict(slow=2,unsuccessful=2,calendar_lookup=2))
+        self.assertNotIn('private-example',repr(self.w.model.await_args_list)+str(list(self.store.db.iterdump())))
+        self.assertFalse(self.w.jobs())
+        self.assertIn('passed',self.w.project_for('owner')['mode'])
+        self.assertNotIn('passed',self.w.project_for('other')['mode'])
+
+    async def test_generated_case_and_confirmation(self):
+        from jarvis.repair_examples import unpack, test_source, journal
+        self.command()
+        self.samples.return_value=[('fixed',1,1)]*5
+        self.w.model.side_effect=[dict(symbol='join_words'),dict(parts=['  bag','map',''])]
+        await self.scan()
+        self.w.model.assert_not_called()
+        self.advance()
+        await self.w.idle_check()
+        self.assertFalse(self.w.jobs())
+        self.assertIn('pending',journal(self.w,self.scanner.binding()))
+        self.advance(899)
+        self.scanner.monitor.trigger=True
+        await self.w.idle_check()
+        self.assertFalse(self.w.jobs())
+        self.advance(2)
+        await self.w.idle_check()
+        row,=self.w.jobs()
+        self.assertEqual(row['scope'],'preparation')
+        self.assertEqual(row['state'],'selecting')
+        self.assertEqual(self.w.fixed_regression(row),test_source(unpack(row['discovery'])))
+        self.assertNotIn('pending_review',self.w.project_for('owner'))
+        self.assertNotIn('Proposed capability',self.w.project_for('other')['mode'])
+        with self.assertRaises(ValueError):
+            unpack(row['discovery'].replace('map','hat'))
+        await self.scan()
+        self.assertEqual(self.w.model.await_count,2)
+
+    async def test_abstain_revoke_and_interrupt(self):
+        self.samples.return_value=[('fixed',1,1)]*5
+        self.command()
+        self.w.model.return_value=dict(symbol='none')
+        for _ in range(4):await self.scan()
+        self.w.model.assert_awaited_once()
+        async def interrupt(*_):
+            self.command(enable=False)
+            return dict(symbol='join_words')
+        self.w.model.side_effect=interrupt
+        self.advance(86401)
+        await self.w.idle_check()
+        self.assertEqual(self.w.model.await_count,2)
+        self.assertIsNone(self.scanner.binding())
+        self.assertFalse(self.w.jobs())
+
+    def test_released_recheck_uses_only_trusted_examples(self):
+        from jarvis.repair_examples import key_for,evaluate,test_source,check_releases
+        row=self.proposal()
+        recipe=dict(origin='opportunity',symbol='join_words',parts=[' map ','','hat'])
+        row['discovery']=key_for(recipe,evaluate(recipe))
+        row['problem']+=' #'+sha(row['discovery'])
+        row['patch']['test_source']=test_source(recipe)
+        row['result']['candidate_sha256']=sha(canonical({k:row[k] for k in ('snapshot','scope','patch')}))
+        fp=review_fingerprint(row)
+        row.update(review_fingerprint=fp,review_decision=dict(decision='approved',fingerprint=fp),
+                   state='released',release=dict(reviewed_by='Codex'),verified_replay=True)
+        data={}
+        binding=dict(owner=row['owner'])
+        def check(n):
+            check_releases([row],binding,data,n)
+            return data['replays'][fp]['status']
+        self.assertEqual(check(100),'recheck')
+        self.assertEqual(check(999),'recheck')
+        self.assertEqual(check(1000),'rollback_review')
+        from jarvis.preparation_wording import join_words
+        def repaired(items):
+            return join_words([s.strip() for s in items if s.strip()])
+        with patch('jarvis.preparation_wording.join_words',repaired):
+            repaired.__module__=join_words.__module__
+            repaired.__name__=join_words.__name__
+            self.assertEqual(check(1050),'passed')
+        self.assertEqual(check(1100),'recheck')
+        check_releases([row],dict(owner=sha('other')),data,1200)
+        self.assertFalse(data['replays'])
+        row['patch']['test_source']='raise AssertionError()'
+        check_releases([row],binding,data,1300)
+        self.assertFalse(data['replays'])
+
+    def test_fictional_inputs_fail_closed(self):
+        from jarvis.repair_examples import inputs
+        for symbol,parts in [('join_words',['unknown']),('duration_quotes',['secret']),('phase_line',['bad']),
+                             ('join_words',['hat']*13),('other',['map']),('join_words',[''])]:
+            with self.assertRaises(ValueError):
+                inputs(dict(origin='opportunity',symbol=symbol,parts=parts))
+
 if __name__=='__main__':
     unittest.main()
