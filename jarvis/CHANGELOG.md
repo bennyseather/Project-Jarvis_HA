@@ -1,3 +1,7 @@
+## 0.45.232
+
+- Offer opt-in fictional checks, reuse verified repair outcomes, prepare review packages and account for hr and hrs in availability checks.
+
 ## 0.45.231
 
 - Trace synthetic examples, reject redundant or flagged edits, record verified releases and distinguish time expressions from numbers embedded in names.

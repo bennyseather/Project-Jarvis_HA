@@ -9,7 +9,9 @@ import textwrap
 from pathlib import Path
 
 from jarvis.development_contract import PUBLIC_SCOPES, SCOPES, apply_candidate, canonical, make_snapshot, sha
-from jarvis.development_workspace import DevelopmentWorkspace, review_fingerprint
+from jarvis.development_workspace import DevelopmentWorkspace, review_fingerprint, response
+from jarvis.calendar_context import current_calendar_access
+from jarvis.repair_cycle import Discovery, lessons, same_failure, review_bundle
 
 
 def _examples():
@@ -83,12 +85,109 @@ def examples_for(source):
 
 
 class SupervisedWorkspace(DevelopmentWorkspace):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.discovery = Discovery(self)
+
+    def review_decision(self, text):
+        command = text.strip().casefold()
+        if command not in ('enable isolated repair checks', 'disable isolated repair checks'):
+            return super().review_decision(text)
+        access = current_calendar_access.get()
+        enable = command.startswith('enable')
+        if not (access.read and access.write and self.discovery.configure(access.actor, enable)):
+            return response('The workspace or control account is unavailable.', 'forbidden')
+        if enable:
+            self.start()
+            return response('Fictional checks enabled for this build. One isolated investigation is allowed. No installation.')
+        return response('Automatic checks disabled. Existing cases remain available for review.')
+
+    async def idle_check(self):
+        from jarvis.providers.local_first_provider import BackgroundDeferred
+        try:
+            await self.discovery.scan()
+        except (BackgroundDeferred, ValueError, KeyError, TypeError, OSError, RuntimeError):
+            self.status = 'check_deferred'
+
+    def draft_context(self, row):
+        history = lessons(row, self.jobs())
+        context = {'previous_test_outcomes': history} if history else {}
+        if row.get('discovery'):
+            context['fictional_check'] = row['discovery']
+        return context
+
+    def bundle(self, row):
+        if not super().reviewable(row):
+            raise ValueError('Review is not current')
+        return review_bundle(row, self.source_root)
+
+    def reviewable(self, row):
+        if not super().reviewable(row):
+            return False
+        if row.get('discovery'):
+            try:
+                self.bundle(row)
+            except (ValueError, KeyError, SyntaxError, TypeError, OSError):
+                return False
+        return True
+
     def public(self, row):
         card = super().public(row)
+        if row.get('discovery'):
+            card['test_summary'].append('Found in repeated fictional checks. No household messages were sampled.')
+        if self.reviewable(row) and (row.get('review_decision') or {}).get('decision') != 'declined':
+            try:
+                package = self.bundle(row)
+                card['test_summary'].extend([package['risk'], package['rollback'],
+                    'Review package '+package['digest'][:16]+'. Full release checks and independent review still required.'])
+            except (ValueError, KeyError, SyntaxError, TypeError, OSError):
+                card['test_summary'].append('Review package unavailable. Recheck source and evidence.')
         if card.get('release_note') and row.get('verified_replay') is True:
             card['summary'] = card['release_note']+' The original test passed on the installed version.'
             card['test_summary'].append('The installed code matches the approved repair. Isolated replay passed.')
         return card
+
+    def fixed_regression(self, row):
+        from jarvis.repair_cycle import regression
+        if row.get('discovery'):
+            test = regression(row['discovery'])
+            if 'parent_case' in row and test != row['failed_attempt']['test_source']:
+                raise ValueError('Regression changed')
+            return test
+
+    async def draft_line(self, context, choices):
+        from jarvis.development_workspace import object_schema
+        lines = context['function'].splitlines()
+        numbers = [i for i,s in enumerate(lines,1) if s in choices]
+        from jarvis.repair_cycle import observations
+        task, expected, actual = next(row for row in observations()
+                                     if sha(canonical(row)) == context['fictional_check'] and row[1]!=row[2])
+        data = dict(task=task, expected=expected, actual=actual, selected_function=dict(enumerate(lines,1)),
+                    previous=context.get('previous_test_outcomes', []))
+        if 'failed_attempt' in context:
+            data['rejected_edit'] = {k:context['failed_attempt'][k] for k in ('old','new')}
+        role = ('You are the sole developer. Independently repair the reproduced defect in this '
+                'Python function. Preserve unrelated behaviour. No imports, I/O, shell, network, '
+                'permission changes or hard-coded examples. Use a minimal general fix. ')
+        if len(numbers)>1:
+            decision = await super().model(role+'Select one source line to change.', data,
+                object_schema(dict(line=dict(type='integer',enum=numbers))))
+            number = decision['line']
+            if type(number) is not int or number not in numbers:
+                raise ValueError('Invalid selection')
+        else:
+            number = numbers[0]
+        old = lines[number-1]
+        data['your_selection'] = dict(line=number, original=old)
+        edit = await super().model(role+'Identify what is missing or incorrect by comparing actual with '
+            'expected. State the defect and remaining risk in one short sentence. Return the complete '
+            'corrected line of Python without the line number. Preserve the other supported cases.', data,
+            object_schema(dict(summary=dict(type='string'),replacement_text=dict(type='string'))))
+        replacement = edit['replacement_text'].strip()
+        if len(replacement.splitlines()) != 1:
+            raise ValueError('One line required')
+        new = old[:len(old)-len(old.lstrip())]+replacement
+        return dict(old=old,new=new,summary=edit['summary'])
 
     async def model(self, prompt, data, schema):
         if 'old' in schema.get('properties', {}) and 'function' in data:
@@ -101,7 +200,9 @@ class SupervisedWorkspace(DevelopmentWorkspace):
                 guide = (' The fictional example shows marker indices in local variables before '
                          'a numbered line when matches change, and in the return value. '
                          'It is not proof of the report. Use the independent regression test.')
-                if choices and 'failed_attempt' not in data and len(canonical(context))+len(prompt)<9000:
+                if choices and (data.get('fictional_check') or 'failed_attempt' not in data) and len(canonical(context))+len(prompt)<9000:
+                    if data.get('fictional_check'):
+                        return await self.draft_line(context, choices)
                     fields = dict(schema['properties'], old=dict(type='string', enum=['', *choices]))
                     answer = await super().model(
                         prompt+guide+' Select an exact original line and supply its complete replacement. '
@@ -128,6 +229,9 @@ class SupervisedWorkspace(DevelopmentWorkspace):
         def syntax(before, after):
             return ast.dump(ast.parse(source.replace(before, after, 1)), include_attributes=False)
         candidate = syntax(change['old'], change['new'])
+        if row.get('owner') and same_failure(row, self.jobs()):
+            row.update(state='needs_review', summary='This repair already failed a verified test on this build.')
+            return
         prior = row.get('failed_attempt')
         if candidate == ast.dump(ast.parse(source), include_attributes=False) or (
                 prior and candidate == syntax(prior['old'], prior['new'])):

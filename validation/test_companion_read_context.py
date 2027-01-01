@@ -37,6 +37,25 @@ class Provider(AgentProvider):
    self.calls.append(kw);return {'status':'success','message':json.dumps(self.frames.pop(0))}
   return super().reason_local(**kw)
 class ReadTests(unittest.IsolatedAsyncioTestCase):
+ async def test_hour_abbreviation_in_availability_window(self):
+  from jarvis.calendar_insights import insights
+  from test_calendar_insights import event,evidence
+  with calendar_scope({'actor':'u','read':True,'write':True}):
+   self.prior(purpose='availability',between=True,task='Can we fit dinner between those appointments?')
+  r=await self.resolve('About 2 hrs',frame(purpose='availability',between=True,duration_quote='2 hrs'))
+  self.assertEqual(r['requested_duration'],120)
+  self.assertTrue(r['between'])
+  for opening,fits in [('11:59',False),('12:00',True)]:
+   facts=evidence(event(),event('F2',start='2026-10-22T'+opening+':00+02:00',end='2026-10-22T13:00:00+02:00'))
+   facts['between_requested']=True
+   board=insights(facts,'About 2 hrs','benny',goal='availability',duration_override=r['requested_duration'])
+   self.assertEqual(board['requested_minutes_fit_recorded_gap'],fits)
+   self.assertEqual(bool(board['candidate_calendar_gaps']),fits)
+
+ def test_hour_abbreviation_units_and_bounds(self):
+  for phrase,minutes in [('1 hr',60),('1.5 HRS',90),('2-hr',120),('2hrs',120),('12 hrs',720),
+                         ('13 hrs',None),('0hr',None),('Club2hrs',None),('2hrx',None),('1.234 hrs',None)]:
+   self.assertEqual(duration_minutes(phrase),minutes,phrase)
  async def test_sorting_followup_keeps_current_appointment_instead_of_weekly_queue(self):
   with calendar_scope({'actor':'u','read':True,'write':True}):
    self.prior();self.provider.plans=[plan('appointments',members=['mia'])]
@@ -196,3 +215,9 @@ class ReadTests(unittest.IsolatedAsyncioTestCase):
   for value,want in [('Could we fit half an hour for dinner?',30),('a quarter of an hour',15),('about 45 minutes',45),('1.5 hours',90)]:self.assertEqual(duration_minutes(value),want)
   self.assertEqual(duration_quotes('About 45 minutes'),['45 minutes'])
 if __name__=='__main__':unittest.main()
+
+import unittest
+from jarvis.companion_read_context import duration_quotes
+class RepeatedCheck(unittest.TestCase):
+    def test_original_example(self):
+        self.assertEqual(duration_quotes(*('Allow 2 hrs for rehearsal and 10 minutes to walk.',)), ['2 hrs', '10 minutes'])

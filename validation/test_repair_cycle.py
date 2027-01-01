@@ -1,0 +1,172 @@
+"""Synthetic checks and proposals stay separate from household data and installation."""
+import asyncio
+import unittest
+from copy import deepcopy
+from types import SimpleNamespace as NS
+from unittest.mock import AsyncMock, patch
+
+from jarvis.calendar_context import calendar_scope
+from jarvis.companion_store import CompanionStore
+from jarvis.development_contract import canonical, make_snapshot, sha, inspect_source
+from jarvis.development_workspace import review_fingerprint
+from jarvis.repair_cycle import lessons, same_failure
+from jarvis.supervised_repairs import SupervisedWorkspace
+from test_companion_memory import NOW
+
+
+class CycleTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.store = CompanionStore(now=lambda:NOW)
+        self.addCleanup(self.store.close)
+        self.clock = 100
+        self.owner = NS(profile=None, store=self.store, now=lambda:NOW, clock=lambda:self.clock,
+                        foreground=0, last_activity=0, background=None,
+                        policy=NS(data=dict(enabled=True, improvement_proposals=True)))
+        self.w = SupervisedWorkspace(self.owner, config=dict(enabled=True, snapshot='a'*64), client=NS())
+        self.w.start = lambda: None
+        self.addAsyncCleanup(self.w.close)
+        self.w.model = AsyncMock(return_value=dict(example='0', scope='conversation'))
+        self.scanner = self.w.discovery
+        self.survey = patch('jarvis.repair_cycle.observations', return_value=[('fictional', 1, 2)])
+        self.samples = self.survey.start()
+        self.addCleanup(self.survey.stop)
+
+    def command(self, actor='owner', write=True, enable=True):
+        with calendar_scope(dict(actor=actor, read=True, write=write)):
+            return self.w.review_decision(('enable' if enable else 'disable')+' isolated repair checks')['status']
+
+    async def scan(self):
+        self.clock += 901
+        await self.w.idle_check()
+
+    async def test_consent_and_snapshot(self):
+        self.assertEqual(self.command(write=False),'forbidden')
+        await self.scan()
+        self.assertFalse(self.samples.called)
+        self.assertEqual(self.command(),'success')
+        self.assertEqual(self.command('other',enable=False),'forbidden')
+        self.w.config['snapshot']='b'*64
+        await self.scan()
+        self.assertFalse(self.samples.called)
+
+    async def test_recurring_only_one_even_after_restart(self):
+        self.command()
+        await self.scan()
+        await self.w.idle_check()
+        self.assertFalse(self.w.jobs())
+        self.assertFalse(self.w.model.called)
+        await self.scan()
+        row,=self.w.jobs()
+        self.assertEqual((row['state'],row['owner']),('selecting',sha('owner')))
+        row['state']='cancelled'
+        self.w.save(row)
+        from jarvis.repair_cycle import Discovery
+        self.w.discovery=Discovery(self.w)
+        await self.scan()
+        await self.scan()
+        self.assertEqual(len(self.w.jobs()),1)
+        self.w.model.assert_awaited_once()
+
+    async def test_transient_and_different_failures(self):
+        self.command()
+        for actual in (2,1,2,3):
+            self.samples.return_value=[('fictional',1,actual)]
+            await self.scan()
+        self.assertFalse(self.w.model.called)
+
+    async def test_defer_foreground_and_ignore_stale_answer(self):
+        self.command()
+        self.owner.assist_pending=1
+        await self.scan()
+        self.assertFalse(self.samples.called)
+        self.owner.assist_pending=0
+        await self.scan()
+        async def interrupted(*args):
+            self.command(enable=False)
+            return dict(example='0',scope='conversation')
+        self.w.model.side_effect=interrupted
+        await self.scan()
+        self.assertFalse(self.w.jobs())
+
+    async def test_deferral_and_invalid_selection(self):
+        from jarvis.providers.local_first_provider import BackgroundDeferred
+        self.command()
+        await self.scan()
+        self.w.model.side_effect=BackgroundDeferred()
+        await self.scan()
+        self.assertEqual(self.w.status,'check_deferred')
+        self.w.model.side_effect=None
+        for answer in [dict(example='none',scope='memory'),dict(example='0',scope='fixture')]:
+            self.w.model.return_value=answer
+            await self.scan()
+        self.assertFalse(self.w.jobs())
+
+    def proposal(self):
+        path='src/jarvis/preparation_wording.py'
+        code=(self.w.source_root/'jarvis/preparation_wording.py').read_text(encoding='utf8')
+        base=make_snapshot({path:code},'0.45.231','a'*40)
+        self.w.config['snapshot']=base['digest']
+        inspected=inspect_source(base,'preparation',path,'join_words')
+        edit=dict(path=path,symbol='join_words',module_sha256=sha(code),old='values=list(values)',
+                  new='values=[str(v) for v in values]',
+                  test_source='import unittest\nclass Test(unittest.TestCase):\n def test_case(self):self.assertTrue(True)\n')
+        row=dict(owner=sha('owner'),id='W'+'b'*12,mode='investigate',created_at='now',
+                 scope='preparation',snapshot=base['digest'],inspection=inspected,patch=edit,
+                 problem='private example',summary='private note',state='regression')
+        self.w.prepare_submission(row)
+        def phase(n,ok):
+            return dict(passed=ok,assertion_failure=not ok,exit_code=int(not ok),tests_reported=n)
+        row.update(state='review_required',result=dict(complete=True,regression_demonstrated=True,
+                   risk_flags=[],snapshot=base['digest'],candidate_sha256=sha(canonical(
+                       {k:row[k] for k in ('snapshot','scope','patch')})),
+                   phases=dict(original_suite=phase(5,True),original_regression=phase(1,False),
+                               candidate_suite=phase(6,True))))
+        row['review_fingerprint']=review_fingerprint(row)
+        return row
+
+    def test_journal_remembers_failed_and_verified_only(self):
+        row=self.proposal()
+        other=dict(row,id='W'+'c'*12)
+        self.assertFalse(lessons(other,[row]))
+        row.update(state='released',verified_replay=True)
+        self.w.save(row)
+        note,=self.w.draft_context(other)['previous_test_outcomes']
+        self.assertEqual(note['outcome'],'released')
+        self.assertIn('ListComp',note['structure']['added'])
+        self.assertNotIn('private',canonical(note))
+        self.assertFalse(lessons(dict(other,owner='different'),[row]))
+        row.update(state='needs_revision')
+        row['result']['phases']['candidate_suite'].update(passed=False,exit_code=1,assertion_failure=True)
+        self.w.save(row)
+        self.assertEqual(lessons(other,[row])[0]['outcome'],'failed')
+        self.assertTrue(same_failure(other,[row]))
+        self.w.prepare_submission(other)
+        self.assertEqual(other['state'],'needs_review')
+        self.assertFalse(lessons(other,[dict(row,diagnostic=True)]))
+        self.assertFalse(same_failure(dict(other,snapshot='d'*64),[row]))
+
+    def test_review_bundle_only_and_no_household_context(self):
+        row=self.proposal()
+        bundle=self.w.bundle(row)
+        self.assertEqual(sha(canonical({k:v for k,v in bundle.items() if k!='digest'})),bundle['digest'])
+        self.assertNotIn('private',canonical(bundle))
+        self.assertFalse(bundle['release_authorized'])
+        self.assertIn(bundle['digest'][:16],str(self.w.public(row)['test_summary']))
+        self.assertIn('0.45.231',bundle['rollback'])
+        self.assertEqual(bundle['tests']['candidate_suite']['tests_reported'],6)
+
+    def test_stale_rejected_or_incomplete_bundle(self):
+        row=self.proposal()
+        for bad in [dict(row, review_decision=dict(decision='declined')),dict(row, diagnostic=True),
+                    dict(row, snapshot='b'*64),dict(row,diff='edited'),dict(row, discovery='d'*64),
+                    dict(row, inspection=dict(row['inspection'],snapshot='e'*64))]:
+            with self.assertRaises(ValueError):self.w.bundle(bad)
+        for name in ('original_suite','original_regression','candidate_suite'):
+            bad=deepcopy(row)
+            bad['result']['phases'][name]['tests_reported']=0
+            bad['review_fingerprint']=review_fingerprint(bad)
+            with self.assertRaises(ValueError):self.w.bundle(bad)
+
+
+if __name__=='__main__':
+    unittest.main()

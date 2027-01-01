@@ -29,9 +29,9 @@ def duration_minutes(question):
     value=question.casefold().strip(' .?!')
     if re.search(r'\b(?:half an hour|a half hour)\b',value):return 30
     if re.search(r'\ba quarter of an hour\b',value):return 15
-    match=re.search(r'(?<![\d.])(\d{1,3}(?:\.\d{1,2})?)[ -]?(minute|min|hour)\w*\b',value)
+    match=re.search(r'(?<![\w.])(\d{1,3}(?:\.\d{1,2})?)[ -]?(minute|min|hour|hr(?=s?\b))\w*\b',value)
     if not match:return None
-    minutes=float(match[1])*(60 if match[2]=='hour' else 1)
+    minutes=float(match[1])*(60 if match[2] in ('hour','hr') else 1)
     return (int(minutes) if minutes.is_integer() else minutes) if 0<minutes<=720 else None
 
 
