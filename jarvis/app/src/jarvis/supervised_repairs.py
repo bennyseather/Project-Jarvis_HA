@@ -121,6 +121,34 @@ class SupervisedWorkspace(DevelopmentWorkspace):
             raise ValueError('Review is not current')
         return review_bundle(row, self.source_root)
 
+    def project_for(self, actor):
+        """The authenticated HA projection is the handover. Never copy a case into another DB."""
+        from jarvis.development_workspace import ACTIVE
+        owner = sha(actor) if actor else None
+        rows = [r for r in self.jobs() if owner and r.get('owner') == owner]
+        result = dict(enabled=self.enabled, status=self.status,
+                      mode='Supervised local tests. Installation requires a separate release review.',
+                      diagnostic_count=sum(bool(r.get('diagnostic')) for r in rows), cases=[])
+        if not self.enabled or not owner:
+            return result
+        result['monitor_available'] = True
+        monitor = self.discovery.monitor.view(actor, self.discovery.binding())
+        if monitor is not None:
+            result['monitor'] = monitor
+        for row in rows[:32]:
+            card = self.public(row)
+            result['cases'].append(card)
+            if (not row.get('discovery') or row.get('diagnostic')
+                    or row.get('snapshot') != self.config['snapshot']):
+                continue
+            if row['state'] in ACTIVE and monitor is not None:
+                monitor.setdefault('investigating', card['title'])
+            if (row['state']=='review_required' and not row.get('review_decision')
+                    and self.reviewable(row)):
+                # Publish the original case and reference only after the bound bundle validates.
+                result.setdefault('pending_review',row['id'])
+        return result
+
     def reviewable(self, row):
         if not super().reviewable(row):
             return False
@@ -134,7 +162,10 @@ class SupervisedWorkspace(DevelopmentWorkspace):
     def public(self, row):
         card = super().public(row)
         if row.get('discovery'):
-            card['test_summary'].append('Found in repeated fictional checks. No household messages were sampled.')
+            card['test_summary'].append('Reproduced on fictional data. No household messages were sampled.')
+            if row['state']=='review_required' and not row.get('review_decision') and not self.reviewable(row):
+                card['state_label'] = 'Verification needed'
+                card['test_summary'].append('This evidence no longer matches the active build. Review is unavailable.')
         if self.reviewable(row) and (row.get('review_decision') or {}).get('decision') != 'declined':
             try:
                 package = self.bundle(row)
@@ -180,9 +211,11 @@ class SupervisedWorkspace(DevelopmentWorkspace):
         old = lines[number-1]
         data['your_selection'] = dict(line=number, original=old)
         edit = await super().model(role+'Identify what is missing or incorrect by comparing actual with '
-            'expected. State the defect and remaining risk in one short sentence. Return the complete '
-            'corrected line of Python without the line number. Preserve the other supported cases.', data,
-            object_schema(dict(summary=dict(type='string'),replacement_text=dict(type='string'))))
+            'expected. Return exactly one nonempty Python source line replacing your_selection.original. '
+            'Every other line stays unchanged. No markdown, comments or line numbers. '
+            'Describe the defect and remaining risk briefly in summary only.', data,
+            object_schema(dict(summary=dict(type='string'),
+                               replacement_text=dict(type='string',pattern=r'^[^\r\n]+$'))))
         replacement = edit['replacement_text'].strip()
         if len(replacement.splitlines()) != 1:
             raise ValueError('One line required')

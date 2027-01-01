@@ -449,7 +449,7 @@ class Companion:
    'retention':'Until corrected or deleted','transport_preference':'Driving first, public transport alternatives',
    'people':{p['id']:p['preferred_name'] for p in self.profile._data['members']},'memories':self.store.memories(include_historical=True)[:30],'learning_jobs':self.store.job_counts(),'football':self.football.project(),'travel_briefs':self.store.briefs()[:8],
    'household_planning':self.agenda.project(),'planning_followthrough':self.followups.project(),'travel_status':self.travel.status if self.travel else 'not_configured','improvements':self.store.improvements()[:10],
-   'request_timing':self.request_timing.project(),'conversation_work':self.coordinator.project(actor=work_actor) if hasattr(self,'coordinator') and work_actor else [],'development_workspace':self.development.project(),'answer_problems':self.issues.project(),'development_mode':'Supervised source inspection and isolated tests; production releases require independent review','read_only':True}
+   'request_timing':self.request_timing.project(),'conversation_work':self.coordinator.project(actor=work_actor) if hasattr(self,'coordinator') and work_actor else [],'development_workspace':self.development.project_for(work_actor),'answer_problems':self.issues.project(),'development_mode':'Supervised source inspection and isolated tests; production releases require independent review','read_only':True}
 
 def create_companion(container):
  profile=getattr(container,'household_profile',None);source=getattr(profile,'_source_path',None)

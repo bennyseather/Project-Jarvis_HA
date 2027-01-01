@@ -1,3 +1,7 @@
+## 0.45.233
+
+- Show self-checks and verified proposals to the owner. Recheck repeated Assist errors with fictional examples.
+
 ## 0.45.232
 
 - Offer opt-in fictional checks, reuse verified repair outcomes, prepare review packages and account for hr and hrs in availability checks.

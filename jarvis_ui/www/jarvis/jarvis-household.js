@@ -27,11 +27,11 @@ const HOUSEHOLD_HUD_CSS=`
 `;
 
 class JarvisHouseholdCard extends HTMLElement{
- get uiRevision(){return 2026110204;}
+ get uiRevision(){return 2026123101;}
  setConfig(config){this.config=config||{};this.toggleAttribute?.('data-standalone',this.config.layout==='standalone');this.section=['assistant','overview'].includes(this.config.initial_section)?this.config.initial_section:'planner';this.render();}
  getCardSize(){return 8;}
  constructor(){super();this.attachShadow({mode:'open'});this.section='planner';this.period='today';this.agendaDay='today';this.agendaPerson='all';this.page=0;this.serial=0;this.error='';this.loading=false;}
- set hass(hass){const previousRevision=this._plannerUiRevision,upgrade=previousRevision!==2026110204;this._plannerUiRevision=2026110204;if(upgrade&&!previousRevision&&!this.shadowRoot.querySelector?.('jarvis-planner-card'))this.section=['assistant','overview'].includes(this.config?.initial_section)?this.config.initial_section:'planner';const changed=this._hass?.user?.id!==hass?.user?.id;this._hass=hass;if(changed){this.data=null;this.serial++;this.loading=false;}if(upgrade)this.render();if(!this.data&&!this.loading&&hass)this.load();}
+ set hass(hass){const previousRevision=this._plannerUiRevision,upgrade=previousRevision!==2026123101;this._plannerUiRevision=2026123101;if(upgrade&&!previousRevision&&!this.shadowRoot.querySelector?.('jarvis-planner-card'))this.section=['assistant','overview'].includes(this.config?.initial_section)?this.config.initial_section:'planner';const changed=this._hass?.user?.id!==hass?.user?.id;this._hass=hass;if(changed){this.data=null;this.serial++;this.loading=false;}if(upgrade)this.render();if(!this.data&&!this.loading&&hass)this.load();}
  connectedCallback(){this.render();this.timer=setInterval(()=>{if(!document.hidden)this.load();},60000);}
  disconnectedCallback(){clearInterval(this.timer);this.serial++;this.data=null;this.loading=false;}
  async load(){if(!this._hass||this.loading||!this.isConnected)return;const serial=++this.serial;this.loading=true;this.error='';this.render();try{const data=await this._hass.callWS({type:'jarvis_conversation/household',period:this.period});if(serial!==this.serial||!this.isConnected)return;if(data.schema_version!==1||data.read_only!==true||(this.period!=='today'&&data.planning?.period!==this.period))throw Error('Invalid response');this.data=data;}catch{if(serial!==this.serial)return;this.data=null;this.error='Household information unavailable. Nothing has been changed. Try Refresh.';}finally{if(serial===this.serial){this.loading=false;this.render();}}}
@@ -55,6 +55,37 @@ class JarvisHouseholdCard extends HTMLElement{
   if(t?.sample_count&&valid(t.median_seconds)&&valid(t.p95_seconds)&&valid(t.last_seconds))cards.push({title:'Conversation response times',lines:['Latest '+t.last_seconds.toFixed(1)+' s · Median '+t.median_seconds.toFixed(1)+' s · 95% within '+t.p95_seconds.toFixed(1)+' s',t.scope,t.retention]});
   return cards;
  }
+ maintenanceCards(workspace){
+  if(!workspace?.enabled||(!workspace.monitor_available&&!workspace.monitor&&!workspace.pending_review))return [];
+  const cards=[],health=workspace.monitor,last=health?.last;
+  const pending=workspace.pending_review;
+  if(pending){
+   const proposal=this.developmentCards(workspace).find(c=>c.devId===pending);
+   if(proposal)cards.push({...proposal,title:'Ready for your review · '+proposal.title.split(' · ')[0]});
+  }
+  if(!health){
+   cards.push({title:'Automatic checks',lines:['No checks linked to this account on this build.','To opt in with control access, say “Enable isolated repair checks” in Assist.']});
+   return cards;
+  }
+  const lines=[];
+  if(last){
+   const time=new Date(last.at).toLocaleString('en-GB',{timeZone:'Europe/Oslo',day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'});
+   lines.push('Last check · '+time+' Norway time · '+(last.reason==='recurring'?'Follow-up':'Scheduled'));
+   lines.push(last.passed+' of '+last.total+' fictional checks passed.');
+   if(last.failed.length)lines.push('Failed · '+last.failed.join(', '));
+   if(last.successful?.length)lines.push('Passed · '+last.successful.join(', '));
+  }else lines.push('Waiting for the first idle check on this build.');
+  if(health.investigating)lines.push('Investigating · '+health.investigating);
+  else if(health.queued)lines.push('A follow-up check is queued for idle time.');
+  else lines.push('Checks run every 15 minutes when Jarvis is idle.');
+  cards.push({title:'Jarvis self-checks',lines});
+  const labels={slow:'Replies taking 5 seconds or more',unsuccessful:'Unsuccessful requests',model_error:'Model errors',source_error:'Source errors',home_failed:'Home Assistant errors'};
+  const repeated=Object.entries(labels).filter(([key])=>health.recurring?.[key]>=2)
+   .map(([key,label])=>label+' · '+health.recurring[key]);
+  cards.push({title:'Recurring issues',lines:[...(repeated.length?repeated:['No repeated issues detected.']),
+   'Your last 100 Assist requests within 24 hours of monitoring, since restart. Categories may overlap.']});
+  return cards;
+ }
  developmentCards(workspace){
   if(!workspace?.enabled)return [];
   const all=workspace.cases||[],shown=all.filter(r=>this._devHistory||!r.diagnostic);
@@ -72,7 +103,7 @@ class JarvisHouseholdCard extends HTMLElement{
  cards(){const d=this.data;if(!d)return [];let cards=[];
  if(this.section==='assistant'){
   const a=d.assistant;if(!a)return [{title:'Assistant',lines:['Assistant learning and preparation have not been enabled on this server.']}];
-  cards=[{title:'Your assistant',lines:[a.learning_enabled?'Learning useful details from conversations.':'Automatic learning is paused.',a.retention+' · '+a.transport_preference,
+  cards=[...this.maintenanceCards(a.development_workspace),{title:'Your assistant',lines:[a.learning_enabled?'Learning useful details from conversations.':'Automatic learning is paused.',a.retention+' · '+a.transport_preference,
    (a.learning_jobs?.failed?'Some recent details need another check. ':'')+((a.learning_jobs?.queued||a.learning_jobs?.processing)?'Recent conversation details are being checked.':'Ask Jarvis what he has learned, or quote a memory ID to correct or forget it.')]},
    ...this.initiativeCards(a),
    ...this.agendaCards(a.household_planning,a.people||{}),
@@ -82,7 +113,7 @@ class JarvisHouseholdCard extends HTMLElement{
     r.kind==='hint'?'Possible inference: '+(r.interpretation||'Not confirmed.'):r.currently_applicable?'Reported in conversation.':'Retained as history or awaiting a date clarification.',
     r.id+' · learned '+new Date(r.created_at).toLocaleDateString('en-GB',{timeZone:'Europe/Oslo'})]})),
    ...(a.answer_problems||[]).map(r=>({title:'Reported answer problem · '+r.status.replaceAll('_',' '),lines:[r.summary,'Original question: '+r.question,'Previous answer: '+r.answer,'Your report: '+r.report,r.development_case?'Investigation '+r.development_case+' · '+(r.development_state||'awaiting review'):'Knowledge corrections require their own confirmation.']})),
-   ...this.developmentCards(a.development_workspace),
+   ...this.developmentCards(a.development_workspace).filter(c=>!c.devId||c.devId!==a.development_workspace?.pending_review),
    ...(a.improvements||[]).map(r=>({title:'Improvement idea for review',lines:[r.proposal||r.quote,'Proposed only — no code has been changed or executed.']}))];
   return cards;
  }
@@ -121,7 +152,7 @@ if(this.section==='changes')cards=(d.changes||[]).map(c=>({title:'Revision '+c.r
 customElements.whenDefined('ha-card').then(()=>{
  const active=customElements.get('jarvis-household-card');
  if(!active)customElements.define('jarvis-household-card',JarvisHouseholdCard);
- else if((active.prototype.uiRevision||0)<2026110204){
+ else if((active.prototype.uiRevision||0)<2026123101){
   // HA can announce this module to a still-open companion WebView. Upgrade its
   // existing compatible element instead of silently retaining the cached class.
   for(const name of Object.getOwnPropertyNames(JarvisHouseholdCard.prototype)){

@@ -919,6 +919,9 @@ class AssistantCoordinator:
         access=current_calendar_access.get()
         if access.actor and access.read and row['owner']==self.work_scope(self.binding(key,source)):
             self.performance.record(row['owner'],started,row['result_status'],stages)
+            discovery = getattr(getattr(self.owner,'development',None),'discovery',None)
+            if discovery is not None:
+                discovery.monitor.record(access.actor, time.monotonic()-started, row['result_status'], stages)
         return out
 
     async def wait_work(self,work_id,key,source,*,timeout_seconds=25):

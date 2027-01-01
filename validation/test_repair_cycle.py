@@ -155,6 +155,82 @@ class CycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('0.45.231',bundle['rollback'])
         self.assertEqual(bundle['tests']['candidate_suite']['tests_reported'],6)
 
+    async def test_scan_receipt_bound_to_owner_build_and_consent(self):
+        self.assertEqual(self.command(),'success')
+        self.samples.return_value=[('private marker',1,1)]*4+[('other',1,2)]
+        await self.scan()
+        last=self.w.project_for('owner')['monitor']['last']
+        self.assertEqual((last['passed'],last['total'],last['failed']),(4,5,['Long supply list']))
+        self.assertEqual(len(last['successful']),4)
+        self.assertNotIn('private marker',str(list(self.store.db.iterdump())))
+        from jarvis.repair_cycle import Discovery
+        self.w.discovery=Discovery(self.w)
+        self.assertEqual(self.w.project_for('owner')['monitor']['last'],last)
+        for user in ('other',None):
+            self.assertNotIn('monitor',self.w.project_for(user))
+        self.w.config['snapshot']='c'*64
+        self.assertNotIn('monitor',self.w.project_for('owner'))
+        self.w.config['snapshot']='a'*64
+        self.assertEqual(self.command(enable=False),'success')
+        self.assertNotIn('monitor',self.w.project_for('owner'))
+        self.assertEqual(self.command(),'success')
+        self.assertIsNone(self.w.project_for('owner')['monitor']['last'])
+
+    async def test_recurring_flags_recheck_when_idle_without_shortening_confirmation(self):
+        self.command()
+        self.samples.return_value=[('fixed',1,1)]*4+[('fictional',1,2)]
+        await self.scan()
+        monitor=self.scanner.monitor
+        for user,stage in [('other',{}),('owner',dict(review=True)),('owner',dict(probe=True))]:
+            monitor.record(user,9,'error',stage)
+        monitor.record('owner',9,'forbidden',{})
+        monitor.record('owner',5,'error',dict(source_error=True,question='never-store'))
+        self.assertFalse(monitor.trigger)
+        monitor.record('owner',6,'timeout',dict(source_error=True))
+        self.assertNotIn('never-store',str(monitor.recent))
+        view=self.w.project_for('owner')['monitor']
+        self.assertEqual(view['recurring'],dict(slow=2,unsuccessful=2,source_error=2))
+        self.assertTrue(view['queued'])
+        self.clock+=20
+        self.owner.foreground=1
+        await self.w.idle_check()
+        self.assertTrue(monitor.trigger)
+        self.owner.foreground=0
+        await self.w.idle_check()
+        self.assertEqual(self.w.project_for('owner')['monitor']['last']['reason'],'recurring')
+        self.assertFalse(monitor.trigger)
+        self.w.model.assert_not_called()
+        self.clock+=880
+        await self.w.idle_check()
+        self.w.model.assert_awaited_once()
+
+    async def test_recurring_signals_expire_and_do_not_open_cases_on_their_own(self):
+        self.command()
+        self.samples.return_value=[('fixed',1,1)]*5
+        await self.scan()
+        monitor=self.scanner.monitor
+        for _ in range(2):
+            monitor.record('owner',4.9,'success',dict(home_failed=True,model_error=True))
+        await self.w.idle_check()
+        self.assertEqual(self.w.project_for('owner')['monitor']['recurring'],dict(home_failed=2,model_error=2))
+        self.assertFalse(self.w.jobs())
+        self.w.model.assert_not_called()
+        self.clock+=86400
+        self.assertEqual(self.w.project_for('owner')['monitor']['recurring'],{})
+        for _ in range(102):
+            monitor.record('owner',1,'success',{})
+        self.assertEqual(len(monitor.recent),100)
+
+    def test_unverified_or_foreign_proposal_never_promoted(self):
+        row=self.proposal()
+        row['discovery']='c'*64
+        self.w.save(row)
+        self.assertEqual(self.w.project_for('other')['cases'],[])
+        view=self.w.project_for('owner')
+        self.assertNotIn('pending_review',view)
+        self.assertNotIn('Approve review',str(view['cases']))
+        self.assertEqual(view['cases'][0]['state_label'],'Verification needed')
+
     def test_stale_rejected_or_incomplete_bundle(self):
         row=self.proposal()
         for bad in [dict(row, review_decision=dict(decision='declined')),dict(row, diagnostic=True),

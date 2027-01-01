@@ -8,6 +8,7 @@ from jarvis.companion_store import stamp
 from jarvis.development_contract import (PUBLIC_SCOPES, SCOPES, apply_candidate, canonical,
                                          make_snapshot, sha)
 from jarvis.development_workspace import ACTIVE, object_schema, review_fingerprint
+from jarvis.repair_monitor import RepairMonitor
 
 
 def probes():
@@ -24,6 +25,9 @@ def probes():
          ['2 hrs', '10 minutes'], duration_quotes, ('Allow 2 hrs for rehearsal and 10 minutes to walk.',)),
         ('Quote the durations in “Meet at Studio7hours for half an hour.”',
          ['half an hour'], duration_quotes, ('Meet at Studio7hours for half an hour.',)),
+        ('List the supplies map, torch, rope, flask, jacket and whistle',
+         'map, torch, rope, flask, jacket, and whistle',
+         join_words, (['map','torch','rope','flask','jacket','whistle'],)),
     ]
 
 
@@ -51,6 +55,8 @@ class Discovery:
         self.workspace = workspace
         self.next_scan = 0
         self.previous = set()
+        self.monitor = RepairMonitor(workspace)
+        self.last_failures = {}
 
     def binding(self):
         w = self.workspace
@@ -75,6 +81,8 @@ class Discovery:
             else:
                 db.execute('DELETE FROM assistant_state WHERE key=?', (self.key,))
         self.previous.clear()
+        self.last_failures.clear()
+        self.monitor.bind(record if enable else None)
         self.next_scan = 0
         return True
 
@@ -82,18 +90,30 @@ class Discovery:
         w = self.workspace
         owner = w.owner
         now = owner.clock()
-        if now < self.next_scan or not w.enabled or busy(owner):
+        if not w.enabled:
+            self.monitor.bind(None)
             return
-        self.next_scan = now + 900
+        early = now < self.next_scan
+        if (early and not self.monitor.trigger) or busy(owner):
+            return
         binding = self.binding()
-        if not binding or not available(w.jobs(), binding):
+        if self.monitor.binding != binding:
+            self.previous.clear()
+            self.last_failures.clear()
+            self.monitor.bind(binding)
+        if not early:
+            self.next_scan = now + 900
+        if not binding:
             return
         generation = getattr(owner, 'assist_generation', 0)
         samples = observations()
+        self.monitor.save_scan(samples, 'recurring' if early else 'scheduled')
         failures = {sha(canonical(row)): row for row in samples if row[1] != row[2]}
-        repeated = sorted(self.previous.intersection(failures))
+        self.last_failures = {k:self.last_failures.get(k, now) for k in failures}
+        repeated = sorted(k for k in self.previous.intersection(failures)
+                          if now-self.last_failures[k] >= 900)
         self.previous = set(failures)
-        if not repeated:
+        if not repeated or not available(w.jobs(), binding):
             return
         choices = {str(i): failures[k] for i, k in enumerate(repeated)}
         selection = await w.model(
