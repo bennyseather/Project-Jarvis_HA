@@ -22,7 +22,7 @@ async def household(hass, connection, msg):
         # Reject malformed/oversized reads before touching either source.
         period_bounds(msg.get('period','today'),datetime.now(ZONE),msg.get('start_date'),msg.get('end_date'))
         async with async_get_clientsession(hass).get(url.rstrip('/')+'/v1/household',
-                headers={'Authorization':'Bearer '+key}, timeout=ClientTimeout(total=10)) as response:
+                headers={'Authorization':'Bearer '+key,'X-Jarvis-Actor':str(connection.user.id)}, timeout=ClientTimeout(total=10)) as response:
             response.raise_for_status()
             data=await response.json()
         if data.get('schema_version')!=1 or data.get('read_only') is not True:
